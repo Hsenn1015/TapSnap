@@ -115,6 +115,69 @@ Check(Settings.Defaults().ContainsKey("quickTranslate") &&
       Math.Abs(oldSettings.RecordEffectScale - 1.0) < 0.001,
     "新版设置默认值包含截图秒译快捷键与边框和录屏动效配置");
 
+// v0.2.16 同步验证：保存并复制主确认标题、自定义文件命名、防覆盖原子写入、选区 1px 微调/精确宽高与贴底工具栏上翻
+Check(SelectionToolbarModel.ConfirmationTitle(true, true, false) == "保存并复制" &&
+      SelectionToolbarModel.ConfirmationTitle(true, true, true) == "检查后保存并复制" &&
+      SelectionToolbarModel.ConfirmationTitle(false, true, false) == "保存" &&
+      SelectionToolbarModel.ConfirmationTitle(false, true, true) == "检查后保存" &&
+      SelectionToolbarModel.ConfirmationTitle(true, false, false) == "复制" &&
+      SelectionToolbarModel.ConfirmationTitle(true, false, true) == "检查后复制",
+    "框选确认按钮标题随自动保存、自动复制与隐私检查动态同步");
+
+var fixedTime = new DateTime(2026, 11, 27, 16, 50, 0);
+string stamp = FileNaming.TimestampString(fixedTime);
+Check(FileNaming.ResolveFileName(CaptureFileNamingMode.DefaultTimestamp, "", "", "png", null, fixedTime) == $"TapSnap_{stamp}" &&
+      FileNaming.ResolveFileName(CaptureFileNamingMode.TimestampOnly, "", "", "png", null, fixedTime) == stamp &&
+      FileNaming.ResolveFileName(CaptureFileNamingMode.SourceAppTimestamp, "", "", "png", "Chrome/Beta:1", fixedTime) == $"Chrome-Beta-1_{stamp}" &&
+      FileNaming.ResolveFileName(CaptureFileNamingMode.SourceAppTimestamp, "", "", "png", null, fixedTime) == stamp,
+    "自定义文件命名支持默认、去前缀、来源应用清洗与空值回退");
+
+string tempNamingDir = Path.Combine(Path.GetTempPath(), "tapsnap-naming-" + Guid.NewGuid().ToString("N"));
+try
+{
+    string f1 = FileNaming.WriteUniqueBytes(tempNamingDir, "TapSnap_2026-11-27_16-50-00", "png", [1, 2, 3]);
+    string f2 = FileNaming.WriteUniqueBytes(tempNamingDir, "TapSnap_2026-11-27_16-50-00", "png", [4, 5, 6]);
+    string f3 = FileNaming.WriteUniqueBytes(tempNamingDir, "TapSnap_2026-11-27_16-50-00", "png", [7, 8, 9]);
+    Check(Path.GetFileName(f1) == "TapSnap_2026-11-27_16-50-00.png" &&
+          Path.GetFileName(f2) == "TapSnap_2026-11-27_16-50-00_2.png" &&
+          Path.GetFileName(f3) == "TapSnap_2026-11-27_16-50-00_3.png" &&
+          File.ReadAllBytes(f1).SequenceEqual(new byte[] { 1, 2, 3 }) &&
+          File.ReadAllBytes(f2).SequenceEqual(new byte[] { 4, 5, 6 }) &&
+          File.ReadAllBytes(f3).SequenceEqual(new byte[] { 7, 8, 9 }),
+        "同秒连续自动保存原子写入不覆盖，按 _2/_3 递增并保留各自内容");
+
+    string seq1 = FileNaming.ResolveFileName(CaptureFileNamingMode.CustomPrefixSequence, "退款/流程:v1", tempNamingDir, "png");
+    FileNaming.WriteUniqueBytes(tempNamingDir, seq1, "png", [1]);
+    string seq2 = FileNaming.ResolveFileName(CaptureFileNamingMode.CustomPrefixSequence, "退款/流程:v1", tempNamingDir, "png");
+    FileNaming.WriteUniqueBytes(tempNamingDir, seq2, "png", [2]);
+    string seq3 = FileNaming.ResolveFileName(CaptureFileNamingMode.CustomPrefixSequence, "退款/流程:v1", tempNamingDir, "png");
+    Check(seq1 == "退款-流程-v1-001" && seq2 == "退款-流程-v1-002" && seq3 == "退款-流程-v1-003",
+        "自定义前缀 + 序号模式清洗非法字符并连续递增");
+}
+finally { if (Directory.Exists(tempNamingDir)) Directory.Delete(tempNamingDir, true); }
+
+var nudgeBase = new Rectangle(100, 120, 200, 150);
+Check(SelectionGeometry.Nudge(nudgeBase, rightMonitor, 1, 0, resize: false) == new Rectangle(101, 120, 200, 150) &&
+      SelectionGeometry.Nudge(nudgeBase, rightMonitor, 0, -10, resize: false) == new Rectangle(100, 110, 200, 150) &&
+      SelectionGeometry.Nudge(nudgeBase, rightMonitor, 1, 1, resize: true) == new Rectangle(100, 120, 201, 151) &&
+      SelectionGeometry.ApplyPixelSize(nudgeBase, rightMonitor, 800, 600) == new Rectangle(100, 120, 800, 600) &&
+      SelectionGeometry.ApplyPixelSize(new Rectangle(3700, 2000, 100, 100), rightMonitor, 800, 600) == new Rectangle(3040, 1560, 800, 600),
+    "选区支持 1px/10px 方向键微调、Alt 精确缩放及现场输入精确像素宽高");
+
+double flippedTop = SelectionGeometry.PlaceToolbarTop(rimTop: 960, rimBottom: 1004, toolbarHeight: 44,
+    availableTop: 0, availableBottom: 1040, showsSizeLabel: true);
+double insideTop = SelectionGeometry.PlaceToolbarTop(rimTop: 10, rimBottom: 1020, toolbarHeight: 44,
+    availableTop: 0, availableBottom: 1040, showsSizeLabel: true);
+Check(flippedTop == 960 - 44 - 28 && insideTop == 1020 - 44 - 10,
+    "贴底小选区工具栏优先翻到上方并避开尺寸胶囊，全高选区才退回选区内部");
+
+oldSettings.NamingMode = CaptureFileNamingMode.CustomPrefixSequence;
+oldSettings.FileNamePrefix = "演示步骤";
+var namingReloaded = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(oldSettings))!;
+Check(namingReloaded.NamingMode == CaptureFileNamingMode.CustomPrefixSequence &&
+      namingReloaded.FileNamePrefix == "演示步骤",
+    "自定义文件命名模式与前缀持久化正常");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

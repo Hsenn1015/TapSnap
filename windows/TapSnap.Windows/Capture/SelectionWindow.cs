@@ -24,6 +24,7 @@ internal sealed record Selection(BitmapSource Image, DrawingRect ScreenRegion, C
     public DateTime CapturedAt { get; init; } = DateTime.Now;
     public AnnotationTool? InitialTool { get; init; }
     public bool RequiresPrivacy { get; init; }
+    public string? SourceAppName { get; init; }
 }
 
 internal sealed class SelectionWindow : Window
@@ -46,6 +47,11 @@ internal sealed class SelectionWindow : Window
     private readonly bool copyOnConfirm;
     private (int Slots, bool SingleScreen)? dockLayout;
     private bool ShowsEditorDock => action is CaptureAction.Edit or CaptureAction.Privacy;
+    private bool ConfirmsOnRelease => action is CaptureAction.QuickCapture or CaptureAction.QuickOcr or CaptureAction.QuickTranslate;
+    private bool CanEditSizeLabel => settings.ShowSelectionSize && locked && !windowsOnly && !ConfirmsOnRelease;
+    private readonly Border sizeEditor;
+    private readonly TextBox widthInput;
+    private readonly TextBox heightInput;
     private readonly Border lens;
     private readonly Image zoomed = new() { Width = 100, Height = 100, Stretch = Stretch.Fill };
     private readonly byte[] pixel = new byte[4];
@@ -90,7 +96,60 @@ internal sealed class SelectionWindow : Window
 
         tag = Badge(dimensions);
         tag.IsHitTestVisible = false;
+        tag.ToolTip = "点击输入精确像素宽高";
+        tag.MouseLeftButtonDown += (_, e) =>
+        {
+            if (!CanEditSizeLabel || region is not { } current) return;
+            e.Handled = true;
+            OpenSizeEditor(current);
+        };
         canvas.Children.Add(tag);
+
+        widthInput = new TextBox
+        {
+            Width = 52, Height = 22, FontSize = 11.5, Padding = new Thickness(4, 1, 4, 1),
+            HorizontalContentAlignment = HorizontalAlignment.Right, VerticalContentAlignment = VerticalAlignment.Center
+        };
+        heightInput = new TextBox
+        {
+            Width = 52, Height = 22, FontSize = 11.5, Padding = new Thickness(4, 1, 4, 1),
+            HorizontalContentAlignment = HorizontalAlignment.Right, VerticalContentAlignment = VerticalAlignment.Center
+        };
+        var sizeApply = new Button
+        {
+            Content = "确定", Height = 22, Padding = new Thickness(8, 0, 8, 0), Margin = new Thickness(4, 0, 0, 0),
+            FontSize = 11, Cursor = Cursors.Hand
+        };
+        sizeApply.SetResourceReference(StyleProperty, "SnapPrimary");
+        sizeApply.Click += (_, _) => CommitSizeEditor();
+        void HandleSizeEditorKey(object _, KeyEventArgs ke)
+        {
+            if (ke.Key == Key.Enter) { ke.Handled = true; CommitSizeEditor(); }
+            else if (ke.Key == Key.Escape) { ke.Handled = true; CloseSizeEditor(); }
+        }
+        widthInput.PreviewKeyDown += HandleSizeEditorKey;
+        heightInput.PreviewKeyDown += HandleSizeEditorKey;
+        var sizeRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        sizeRow.Children.Add(widthInput);
+        sizeRow.Children.Add(new TextBlock
+        {
+            Text = " × ", Foreground = Brushes.White, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center
+        });
+        sizeRow.Children.Add(heightInput);
+        sizeRow.Children.Add(sizeApply);
+        sizeEditor = new Border
+        {
+            Background = SnapTheme.Brush(0x1c1f26u, 244),
+            BorderBrush = SnapTheme.Brush(0xffffffu, 56),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7),
+            Padding = new Thickness(6, 4, 6, 4),
+            Child = sizeRow,
+            Visibility = Visibility.Collapsed,
+            Cursor = Cursors.Arrow
+        };
+        sizeEditor.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        canvas.Children.Add(sizeEditor);
         buttons = ShowsEditorDock ? new StackPanel { Orientation = Orientation.Horizontal } : new WrapPanel();
         toolbar = Badge(buttons);
         toolbar.CornerRadius = new CornerRadius(9);
@@ -161,14 +220,53 @@ internal sealed class SelectionWindow : Window
         canvas.MouseLeave += (_, _) => { lens.Visibility = Visibility.Collapsed; };
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == Key.Escape) { e.Handled = true; session.End(); return; }
-            if (e.Key == Key.Tab && action == CaptureAction.QuickTranslate)
+            var actualKey = e.Key == Key.System ? e.SystemKey : e.Key;
+            if (sizeEditor.Visibility == Visibility.Visible)
+            {
+                if (actualKey == Key.Escape) { e.Handled = true; CloseSizeEditor(); }
+                return;
+            }
+            if (actualKey == Key.Escape) { e.Handled = true; session.End(); return; }
+            if (actualKey == Key.Tab && action == CaptureAction.QuickTranslate)
             {
                 e.Handled = true;
                 CycleQuickTranslateTarget();
                 return;
             }
             if (start.HasValue || session.Finishing) return;
+
+            // 尚未框选时按 R 恢复上次选区（已有选区后再按 R 仍走矩形标注快捷键）。
+            if (region is null && !windowsOnly && !ConfirmsOnRelease &&
+                actualKey == Key.R && Keyboard.Modifiers == ModifierKeys.None &&
+                session.LastSelection is { Width: >= 2, Height: >= 2 } previous)
+            {
+                var bounds = CanSpan ? session.Bounds : monitor;
+                var restored = DrawingRect.Intersect(bounds, previous);
+                if (restored.Width >= 2 && restored.Height >= 2)
+                {
+                    e.Handled = true;
+                    region = restored;
+                    locked = true;
+                    PublishSelection();
+                    return;
+                }
+            }
+
+            // 方向键按 1px / 10px（Shift）微调选区位置；Alt + 方向键以左上角为锚点精确增减宽高。
+            if (locked && region is { } currentRect && !windowsOnly && !ConfirmsOnRelease &&
+                actualKey is Key.Left or Key.Right or Key.Up or Key.Down)
+            {
+                int step = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? 10 : 1;
+                bool resize = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
+                int dx = actualKey == Key.Left ? -step : actualKey == Key.Right ? step : 0;
+                int dy = actualKey == Key.Up ? -step : actualKey == Key.Down ? step : 0;
+                var bounds = CanSpan ? session.Bounds : monitor;
+                region = SelectionGeometry.Nudge(currentRect, bounds, dx, dy, resize);
+                e.Handled = true;
+                PublishSelection();
+                return;
+            }
+
             var operation = ShowsEditorDock ? OperationShortcut.Match(Shortcuts.FromEvent(e), settings.OperationHotkeys) : null;
             if (locked && region.HasValue && operation?.Tool is { } tool)
             {
@@ -177,9 +275,10 @@ internal sealed class SelectionWindow : Window
                 return;
             }
             CaptureAction? output = operation?.Output;
-            if (output is null && e.Key != Key.Enter) return;
+            if (output is null && actualKey != Key.Enter) return;
             e.Handled = true;
-            if (region.HasValue && (output is null || !e.IsRepeat)) _ = Finish(output ?? action);
+            if (region.HasValue && (output is null || !e.IsRepeat))
+                _ = Finish(output ?? (copyOnConfirm ? CaptureAction.Confirm : action));
             else if (region is null && output is null) session.End();
         };
     }
@@ -196,6 +295,8 @@ internal sealed class SelectionWindow : Window
         public readonly DispatcherFrame Frame = new();
         public readonly List<SelectionWindow> Windows = [];
         public DrawingRect Bounds;
+        public DrawingRect? LastSelection;
+        public string? SourceAppName;
         public readonly DateTime CapturedAt = DateTime.Now;
         public Selection? Result;
         public bool Finishing;
@@ -212,6 +313,7 @@ internal sealed class SelectionWindow : Window
             foreach (var window in Windows)
             {
                 if (window == owner) continue;
+                window.CloseSizeEditor();
                 window.region = null;
                 window.locked = false;
                 window.snapGeneration++;
@@ -220,9 +322,10 @@ internal sealed class SelectionWindow : Window
         }
     }
 
-    public static Selection? Select(CaptureAction action, Settings settings, bool windowsOnly = false, bool preset = false)
+    public static Selection? Select(CaptureAction action, Settings settings, bool windowsOnly = false, bool preset = false,
+        DrawingRect? lastSelection = null, string? sourceAppName = null)
     {
-        var session = new CaptureSession();
+        var session = new CaptureSession { LastSelection = lastSelection, SourceAppName = sourceAppName };
         var screens = Desktop.Monitors();
         if (screens.Count == 0) return null;
         session.Bounds = screens.Select(screen => screen.Bounds).Aggregate(DrawingRect.Union);
@@ -249,6 +352,7 @@ internal sealed class SelectionWindow : Window
     private void Begin(object sender, MouseButtonEventArgs args)
     {
         if (session.Finishing) return;
+        if (sizeEditor.Visibility == Visibility.Visible) CloseSizeEditor();
         Activate();
         Keyboard.Focus(this);
         session.ClearOthers(this);
@@ -257,7 +361,7 @@ internal sealed class SelectionWindow : Window
         var pointer = Desktop.Cursor;
         if (args.ClickCount == 2 && locked && region?.Contains(pointer) == true)
         {
-            _ = Finish(action);
+            _ = Finish(copyOnConfirm ? CaptureAction.Confirm : action);
             args.Handled = true;
             return;
         }
@@ -349,9 +453,49 @@ internal sealed class SelectionWindow : Window
         {
             locked = region.HasValue;
             PublishSelection();
-            if (action == CaptureAction.QuickTranslate && region is { Width: >= 8, Height: >= 8 })
-                _ = Finish(CaptureAction.QuickTranslate);
+            if (ConfirmsOnRelease && region is { Width: >= 4, Height: >= 4 })
+                _ = Finish(action);
         }
+    }
+
+    private void OpenSizeEditor(DrawingRect current)
+    {
+        widthInput.Text = current.Width.ToString();
+        heightInput.Text = current.Height.ToString();
+        sizeEditor.Visibility = Visibility.Visible;
+        sizeEditor.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double left = Canvas.GetLeft(tag);
+        double top = Canvas.GetTop(tag);
+        if (double.IsNaN(left)) left = 8;
+        if (double.IsNaN(top)) top = 8;
+        Canvas.SetLeft(sizeEditor, ClampPosition(left, ActualWidth, sizeEditor.DesiredSize.Width));
+        Canvas.SetTop(sizeEditor, ClampPosition(top, ActualHeight, sizeEditor.DesiredSize.Height));
+        widthInput.Focus();
+        widthInput.SelectAll();
+    }
+
+    private void CommitSizeEditor()
+    {
+        if (region is { } current &&
+            int.TryParse(widthInput.Text.Trim(), out int w) &&
+            int.TryParse(heightInput.Text.Trim(), out int h) &&
+            w >= 2 && h >= 2)
+        {
+            var bounds = CanSpan ? session.Bounds : monitor;
+            region = SelectionGeometry.ApplyPixelSize(current, bounds, w, h);
+            locked = true;
+            CloseSizeEditor();
+            PublishSelection();
+            return;
+        }
+        CloseSizeEditor();
+    }
+
+    private void CloseSizeEditor()
+    {
+        if (sizeEditor.Visibility != Visibility.Visible) return;
+        sizeEditor.Visibility = Visibility.Collapsed;
+        Keyboard.Focus(this);
     }
 
     private void CycleQuickTranslateTarget()
@@ -484,17 +628,19 @@ internal sealed class SelectionWindow : Window
         var rect = new Rect(Local(new DrawingPoint(r.Left, r.Top)), Local(new DrawingPoint(r.Right, r.Bottom)));
         var rim = Outline(r);
         shade.Data = new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(full), new RectangleGeometry(rect));
-        border.Update(rim, locked && !windowsOnly);
+        border.Update(rim, locked && !windowsOnly && !ConfirmsOnRelease);
         dimensions.Text = $"{r.Width:N0} × {r.Height:N0}";
         if (rim.IsEmpty) rim = rect;
         if (settings.ShowSelectionSize && showsToolbar)
         {
             tag.Visibility = Visibility.Visible;
+            tag.IsHitTestVisible = CanEditSizeLabel;
+            tag.Cursor = CanEditSizeLabel ? Cursors.Hand : Cursors.Cross;
             tag.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(tag, ClampPosition(rim.Left, ActualWidth, tag.DesiredSize.Width));
             Canvas.SetTop(tag, ClampPosition(rim.Top - 24, ActualHeight, tag.DesiredSize.Height));
         }
-        if (!locked || !showsToolbar) return;
+        if (!locked || !showsToolbar || ConfirmsOnRelease) return;
         rim.Intersect(full);
         if (rim.IsEmpty) return;
         Rect available = full;
@@ -512,12 +658,8 @@ internal sealed class SelectionWindow : Window
         toolbar.Visibility = Visibility.Visible;
         toolbar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
         double height = toolbar.DesiredSize.Height;
-        double top = rim.Bottom + 10;
-        if (top + height > available.Bottom - 8)
-        {
-            double above = rim.Top - height - (settings.ShowSelectionSize ? 28 : 10);
-            top = !ShowsEditorDock && above >= available.Top + 8 ? above : rim.Bottom - height - 10;
-        }
+        double top = SelectionGeometry.PlaceToolbarTop(rim.Top, rim.Bottom, height,
+            available.Top, available.Bottom, settings.ShowSelectionSize);
         Canvas.SetLeft(toolbar, available.Left + ClampPosition(rim.Left + (rim.Width - toolbar.DesiredSize.Width) / 2 - available.Left,
             available.Width, toolbar.DesiredSize.Width));
         Canvas.SetTop(toolbar, available.Top + ClampPosition(top - available.Top, available.Height, height));
@@ -562,9 +704,15 @@ internal sealed class SelectionWindow : Window
         buttons.Children.Add(more);
         buttons.Children.Add(ToolbarGlyph.Divider(palette));
         Add("取消框选 Esc", "×", session.End);
-        var title = copyOnConfirm ? Shortcuts.WithHint(RecognitionService.ShouldScanAutomatically ? "检查后复制" : "复制",
-            OperationShortcut.Copy.Binding(settings.OperationHotkeys) is { } copyKey ? Shortcuts.Display(copyKey) : null) : "编辑 ↵";
-        var confirm = Add(title, "✓", () => _ = Finish(copyOnConfirm ? CaptureAction.Copy : action));
+        string baseConfirmTitle = SelectionToolbarModel.ConfirmationTitle(
+            settings.CopyAfterConfirm, settings.SaveAfterConfirm, RecognitionService.ShouldScanAutomatically);
+        var title = copyOnConfirm
+            ? (settings.SaveAfterConfirm
+                ? baseConfirmTitle
+                : Shortcuts.WithHint(baseConfirmTitle,
+                    OperationShortcut.Copy.Binding(settings.OperationHotkeys) is { } copyKey ? Shortcuts.Display(copyKey) : null))
+            : "编辑 ↵";
+        var confirm = Add(title, "✓", () => _ = Finish(copyOnConfirm ? CaptureAction.Confirm : action));
         confirm.Background = palette.Primary;
         confirm.Foreground = palette.PrimaryForeground;
     }
@@ -609,8 +757,13 @@ internal sealed class SelectionWindow : Window
                 combined.Freeze();
                 image = combined;
             }
-            session.Result = new Selection(image, rect, act) { CapturedAt = session.CapturedAt,
-                InitialTool = initialTool, RequiresPrivacy = action == CaptureAction.Privacy || initialTool == AnnotationTool.Privacy };
+            session.Result = new Selection(image, rect, act)
+            {
+                CapturedAt = session.CapturedAt,
+                InitialTool = initialTool,
+                RequiresPrivacy = action == CaptureAction.Privacy || initialTool == AnnotationTool.Privacy,
+                SourceAppName = session.SourceAppName
+            };
         }
         catch (Exception error)
         {

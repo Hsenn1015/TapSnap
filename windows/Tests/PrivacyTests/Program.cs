@@ -190,3 +190,46 @@ Require(TranslationProtocol.DeepLEndpoint(new TranslationApiProfile(), "abc:fx")
     TranslationProtocol.TencentAuthorization("id", "key", System.Text.Encoding.UTF8.GetBytes("{}"), 1700000000)
         .StartsWith("TC3-HMAC-SHA256 Credential=id/2023-11-14/tmt/tc3_request, SignedHeaders=content-type;host, Signature="),
     "DeepL Free/Pro 端点与腾讯云 TC3-HMAC-SHA256 鉴权头格式正确");
+
+Require(TranslationProtocol.IsQwenMTModel("qwen-mt-plus") &&
+    TranslationProtocol.IsQwenMTModel("Qwen-MT-Turbo") &&
+    !TranslationProtocol.IsQwenMTModel("qwen-plus") &&
+    TranslationProtocol.IsQwen3ThinkingModel("qwen3-8b") &&
+    !TranslationProtocol.IsQwen3ThinkingModel("qwen-mt-plus"),
+    "准确区分 qwen-mt 专用翻译模型与 qwen3 推理模型");
+
+using (var qwenMtDoc = System.Text.Json.JsonDocument.Parse(
+    TranslationProtocol.BuildModelTranslationPayload("Hello", "auto", "zh-Hans", "qwen-mt-plus", true)))
+{
+    var root = qwenMtDoc.RootElement;
+    var msgs = root.GetProperty("messages");
+    var opts = root.GetProperty("translation_options");
+    Require(msgs.GetArrayLength() == 1 &&
+        msgs[0].GetProperty("role").GetString() == "user" &&
+        opts.GetProperty("source_lang").GetString() == "auto" &&
+        opts.GetProperty("target_lang").GetString() == "Chinese" &&
+        !root.TryGetProperty("enable_thinking", out _),
+        "qwen-mt-* 构造单条 user 消息 + translation_options，不发 system 或 enable_thinking");
+}
+
+using (var qwen3Doc = System.Text.Json.JsonDocument.Parse(
+    TranslationProtocol.BuildModelTranslationPayload("Hello", "en", "zh-Hant", "qwen3-14b", true)))
+{
+    var root = qwen3Doc.RootElement;
+    Require(root.GetProperty("messages").GetArrayLength() == 2 &&
+        root.GetProperty("messages")[0].GetProperty("role").GetString() == "system" &&
+        root.TryGetProperty("enable_thinking", out var think) && !think.GetBoolean(),
+        "qwen3 模型保留 system 提示并关闭 enable_thinking");
+}
+
+string merged = "";
+foreach (var chunk in new[] { "你", "你好", "你好世界", "你好世界" })
+    merged = TranslationProtocol.MergeStreamDelta(merged, chunk, deduplicateCumulative: true);
+Require(merged == "你好世界" &&
+    TranslationProtocol.MergeStreamDelta("你好", "世界", deduplicateCumulative: false) == "你好世界",
+    "流式合并兼容 qwen-mt-plus 累计块去重与普通增量拼接");
+
+Require(TranslationProtocol.ExtractApiErrorMessage("{\"error\":{\"message\":\"Invalid model name\"}}") == "Invalid model name" &&
+    TranslationProtocol.ExtractApiErrorMessage("{\"message\":\"quota exceeded\"}") == "quota exceeded" &&
+    TranslationProtocol.ExtractApiErrorMessage("not json") is null,
+    "服务端错误响应提取真实 error.message");

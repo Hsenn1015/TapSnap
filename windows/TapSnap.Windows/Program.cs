@@ -67,11 +67,14 @@ internal sealed class TapSnapHost : IDisposable
         hotkeyActions = new()
         {
             ["capture"] = ("截图", () => Select(CaptureAction.Edit)),
+            ["quickCapture"] = ("极速截图（松手即输出）", () => Select(CaptureAction.QuickCapture)),
+            ["repeatLastSelection"] = ("重截上次区域", RepeatLastSelection),
             ["capturePin"] = ("截图并贴图", () => Select(CaptureAction.Pin)),
             ["clipboardPin"] = ("贴图（剪贴板）", PinClipboard),
             ["longShot"] = ("滚动长截图", () => Select(CaptureAction.LongShot)),
             ["record"] = ("屏幕录制", ToggleRecording),
             ["ocr"] = ("文字识别", () => Select(CaptureAction.Text)),
+            ["quickOcr"] = ("极速取字（静默 OCR）", () => Select(CaptureAction.QuickOcr)),
             ["quickTranslate"] = ("截图秒译", () => Select(CaptureAction.QuickTranslate)),
             ["history"] = ("剪贴板历史", ToggleHistory),
             ["ocrFull"] = ("全屏文字识别", () => RecognitionService.OpenResult(Desktop.Capture(Desktop.CursorMonitor), RecognitionMode.Text)),
@@ -92,6 +95,8 @@ internal sealed class TapSnapHost : IDisposable
         }
         void Separator() => menu.Items.Add(new Forms.ToolStripSeparator());
         Shortcut("capture");
+        Shortcut("quickCapture");
+        Shortcut("repeatLastSelection");
         Add("隐私截图", () => Select(CaptureAction.Privacy));
         Shortcut("capturePin");
         Add("窗口截图", () => Select(CaptureAction.Edit, windowOnly: true));
@@ -111,6 +116,7 @@ internal sealed class TapSnapHost : IDisposable
         Shortcut("longShot");
         Shortcut("record");
         Add("最近录制／复制 GIF…", () => { if (recent == null) Info("当前还没有录制。"); else recent.Show(); });
+        Shortcut("quickOcr");
         Shortcut("ocr");
         Shortcut("ocrFull");
         Add("二维码 / 条形码", () => Select(CaptureAction.Barcode));
@@ -185,13 +191,15 @@ internal sealed class TapSnapHost : IDisposable
         if (selecting) return;
         if (action is CaptureAction.Translation or CaptureAction.QuickTranslate)
             TranslationEngine.Prewarm(RecognitionService.Settings);
+        string? sourceApp = Desktop.ForegroundAppName();
         selecting = true;
         Selection? selection;
         try
         {
             Desktop.Flush();
             toast.Dismiss();
-            selection = SelectionWindow.Select(action, settings, windowOnly, preset: accept != null);
+            selection = SelectionWindow.Select(action, settings, windowOnly, preset: accept != null,
+                lastSelection: lastSelection, sourceAppName: sourceApp);
         }
         finally { selecting = false; }
         if (selection == null) return;
@@ -200,10 +208,58 @@ internal sealed class TapSnapHost : IDisposable
         else Complete(selection);
     }
 
+    private void RepeatLastSelection()
+    {
+        if (lastSelection is not { Width: >= 2, Height: >= 2 } region)
+        {
+            toast.Show("还没有上次框选区域");
+            return;
+        }
+        if (!Desktop.Monitors().Any(m => m.Bounds.IntersectsWith(region)))
+        {
+            toast.Show("上次框选区域已不在当前显示器内");
+            return;
+        }
+        string? sourceApp = Desktop.ForegroundAppName();
+        toast.Dismiss();
+        Desktop.Flush();
+        var image = Desktop.CaptureDesktop(region, settings.HideDesktopIcons);
+        Complete(new Selection(image, region, CaptureAction.Confirm) { SourceAppName = sourceApp });
+    }
+
     private void Capture(DrawingRect region, CapturePreset? preset = null)
     {
+        string? sourceApp = Desktop.ForegroundAppName();
         toast.Dismiss();
-        Complete(new Selection(Desktop.CaptureDesktop(region, settings.HideDesktopIcons), region, CaptureAction.Edit), preset);
+        Complete(new Selection(Desktop.CaptureDesktop(region, settings.HideDesktopIcons), region, CaptureAction.Edit)
+        {
+            SourceAppName = sourceApp
+        }, preset);
+    }
+
+    private string ResolvedFileName(string? formatOverride = null, string? sourceAppName = null)
+    {
+        string format = formatOverride ?? settings.SaveFormat;
+        return FileNaming.ResolveFileName(settings.NamingMode, settings.FileNamePrefix, settings.OutputFolder, format, sourceAppName);
+    }
+
+    private void CompleteOutputs(BitmapSource output, CapturePreset? preset = null, string? sourceAppName = null)
+    {
+        bool autoCopy = settings.CopyAfterConfirm;
+        bool autoSave = preset?.AutoSave ?? settings.SaveAfterConfirm;
+        string? savedName = null;
+        if (autoSave)
+        {
+            string format = preset?.SaveFormat ?? settings.SaveFormat;
+            string stem = ResolvedFileName(format, sourceAppName);
+            string savedPath = Images.SaveUnique(output, settings.OutputFolder, stem, format);
+            savedName = Path.GetFileName(savedPath);
+        }
+        if (autoCopy) Images.Copy(output);
+
+        if (savedName is not null && autoCopy) toast.Show($"已保存并复制 {savedName}");
+        else if (savedName is not null) toast.Show($"已保存 {savedName}");
+        else if (autoCopy) toast.Show("已复制");
     }
 
     private void CopyImage(BitmapSource image)
@@ -231,7 +287,7 @@ internal sealed class TapSnapHost : IDisposable
                 {
                     CaptureAction.Text => "文字识别", CaptureAction.Barcode => "二维码／条码", CaptureAction.Table => "表格识别",
                     CaptureAction.Translation => "翻译", CaptureAction.Formula => "公式识别", _ => "完成"
-                }, captureID: captureSequence, capturedAt: shot.CapturedAt);
+                }, captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
             else RecognitionService.OpenResult(shot.Image, mode);
         }
         switch (shot.Action)
@@ -239,39 +295,62 @@ internal sealed class TapSnapHost : IDisposable
             case CaptureAction.Edit:
             case CaptureAction.Privacy:
                 OpenEditor(shot.Image, shot.ScreenRegion, shot.Action == CaptureAction.Privacy || autoPrivacy, preset: preset,
-                    captureID: captureSequence, capturedAt: shot.CapturedAt, initialTool: shot.InitialTool);
+                    captureID: captureSequence, capturedAt: shot.CapturedAt, initialTool: shot.InitialTool, sourceAppName: shot.SourceAppName);
+                break;
+            case CaptureAction.Confirm:
+            case CaptureAction.QuickCapture:
+                if (autoPrivacy)
+                {
+                    string confirmLabel = SelectionToolbarModel.ConfirmationTitle(
+                        settings.CopyAfterConfirm, preset?.AutoSave ?? settings.SaveAfterConfirm, autoPrivacy: true);
+                    OpenEditor(shot.Image, shot.ScreenRegion, true,
+                        output => CompleteOutputs(output, preset, shot.SourceAppName),
+                        preset: preset, completionTitle: confirmLabel,
+                        captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
+                }
+                else
+                {
+                    CompleteOutputs(shot.Image, preset, shot.SourceAppName);
+                }
                 break;
             case CaptureAction.Copy:
                 if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true, CopyImage, completionTitle: "复制",
-                    captureID: captureSequence, capturedAt: shot.CapturedAt);
+                    captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
                 else CopyImage(shot.Image);
                 break;
             case CaptureAction.Pin:
                 if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true, img => pins.Add(img, shot.ScreenRegion), completionTitle: "贴图",
-                    captureID: captureSequence, capturedAt: shot.CapturedAt);
+                    captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
                 else pins.Add(shot.Image, shot.ScreenRegion);
                 break;
             case CaptureAction.Save:
-                if (autoPrivacy || !Images.SaveWithDialog(shot.Image, settings.OutputFolder, preset?.SaveFormat ?? settings.SaveFormat))
+                string suggested = ResolvedFileName(preset?.SaveFormat, shot.SourceAppName);
+                if (autoPrivacy || !Images.SaveWithDialog(shot.Image, settings.OutputFolder, preset?.SaveFormat ?? settings.SaveFormat, suggested))
                     OpenEditor(shot.Image, shot.ScreenRegion, autoPrivacy, preset: preset,
                         completionTitle: autoPrivacy ? "保存…" : null, captureID: captureSequence, capturedAt: shot.CapturedAt,
-                        saveOnConfirm: autoPrivacy);
+                        saveOnConfirm: autoPrivacy, sourceAppName: shot.SourceAppName);
                 break;
             case CaptureAction.Print:
                 if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true, i => EditorWindow.PrintImage(i, "TapSnap"),
-                    completionTitle: "打印", captureID: captureSequence, capturedAt: shot.CapturedAt);
+                    completionTitle: "打印", captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
                 else EditorWindow.PrintImage(shot.Image, "TapSnap");
                 break;
             case CaptureAction.LongShot: StartLongShot(shot.ScreenRegion, shot.RequiresPrivacy); break;
             case CaptureAction.Record: StartRecording(shot.ScreenRegion); break;
             case CaptureAction.Text: Recognize(RecognitionMode.Text); break;
+            case CaptureAction.QuickOcr:
+                if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true,
+                    output => _ = RecognitionService.RunQuickOcrAsync(output, toast),
+                    completionTitle: "极速取字", captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
+                else _ = RecognitionService.RunQuickOcrAsync(shot.Image, toast);
+                break;
             case CaptureAction.Barcode: Recognize(RecognitionMode.Barcode); break;
             case CaptureAction.Table: Recognize(RecognitionMode.Table); break;
             case CaptureAction.Translation: Recognize(RecognitionMode.Translation); break;
             case CaptureAction.QuickTranslate:
                 if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true,
                     output => RecognitionService.OpenQuickTranslate(output, shot.ScreenRegion),
-                    completionTitle: "秒译", captureID: captureSequence, capturedAt: shot.CapturedAt);
+                    completionTitle: "秒译", captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
                 else RecognitionService.OpenQuickTranslate(shot.Image, shot.ScreenRegion);
                 break;
             case CaptureAction.Formula: Recognize(RecognitionMode.Formula); break;
@@ -290,7 +369,8 @@ internal sealed class TapSnapHost : IDisposable
 
     private void OpenEditor(BitmapSource image, DrawingRect? region, bool scan, Action<BitmapSource>? reviewedOutput = null,
         CapturePreset? preset = null, string? completionTitle = null, bool longImage = false, long? captureID = null,
-        DateTime? capturedAt = null, EditorWindow.Draft? restoring = null, bool saveOnConfirm = false, AnnotationTool? initialTool = null)
+        DateTime? capturedAt = null, EditorWindow.Draft? restoring = null, bool saveOnConfirm = false, AnnotationTool? initialTool = null,
+        string? sourceAppName = null)
     {
         EditorWindow editor = null!;
         void Transfer(Action<DrawingRect> run, CaptureAction fallback)
@@ -310,7 +390,12 @@ internal sealed class TapSnapHost : IDisposable
             else { editor.Close(); Select(fallback); }
         }
         editor = new EditorWindow(image, i => Invoke(() => CopyImage(i)),
-            i => Invoke(() => { if (Images.SaveWithDialog(i, settings.OutputFolder, preset?.SaveFormat ?? settings.SaveFormat)) toast.Show("已保存"); }),
+            i => Invoke(() =>
+            {
+                string fmt = preset?.SaveFormat ?? settings.SaveFormat;
+                if (Images.SaveWithDialog(i, settings.OutputFolder, fmt, ResolvedFileName(fmt, sourceAppName)))
+                    toast.Show("已保存");
+            }),
             i => Invoke(() => pins.Add(i)), () => Transfer(r => StartLongShot(r, scan || editor.LocalScanCompleted), CaptureAction.LongShot),
             () => Transfer(StartRecording, CaptureAction.Record), i => Scan(editor, i), settings.DarkTheme,
             settings.DefaultLineWidth, settings.DefaultFontSize, settings.DefaultMosaicBlockSize, settings.AutoMosaicFaces);
@@ -341,17 +426,13 @@ internal sealed class TapSnapHost : IDisposable
         {
             try
             {
-                if (saveOnConfirm) return Images.SaveWithDialog(output, settings.OutputFolder, preset?.SaveFormat ?? settings.SaveFormat);
-                if (reviewedOutput is not null) reviewedOutput(output);
-                else if (settings.CopyAfterConfirm) Images.Copy(output);
-                if (reviewedOutput is null && (preset?.AutoSave ?? settings.SaveAfterConfirm))
+                if (saveOnConfirm)
                 {
-                    Directory.CreateDirectory(settings.OutputFolder);
-                    var format = preset?.SaveFormat ?? settings.SaveFormat;
-                    Images.Save(output, Path.Combine(settings.OutputFolder, $"TapSnap-{DateTime.Now:yyyy-MM-dd-HHmmss-fff}.{format}"));
-                    toast.Show(settings.CopyAfterConfirm ? "已复制并保存" : "已保存");
+                    string fmt = preset?.SaveFormat ?? settings.SaveFormat;
+                    return Images.SaveWithDialog(output, settings.OutputFolder, fmt, ResolvedFileName(fmt, sourceAppName));
                 }
-                else if (reviewedOutput is null && settings.CopyAfterConfirm) toast.Show("已复制");
+                if (reviewedOutput is not null) reviewedOutput(output);
+                else CompleteOutputs(output, preset, sourceAppName);
                 return true;
             }
             catch (Exception error) { Info(error.Message, error: true); return false; }
@@ -489,9 +570,17 @@ internal sealed class TapSnapHost : IDisposable
 
     private void PinClipboard()
     {
-        var image = Clipboard.GetImage();
-        if (image == null) Info("剪贴板中没有图片。");
-        else pins.Add(image);
+        if (Images.ClipboardImage() is { } image)
+        {
+            pins.Add(image);
+            return;
+        }
+        if (Clipboard.ContainsText() && Clipboard.GetText() is { } text && pins.AddText(text, settings.DarkTheme))
+        {
+            toast.Show("已贴图（纯文字）");
+            return;
+        }
+        Info("剪贴板中没有图片或文字。");
     }
 
     private void ToggleHistory()
@@ -834,7 +923,53 @@ internal sealed class TapSnapHost : IDisposable
         Option(assist, "显示放大镜", settings.ShowMagnifier, v => settings.ShowMagnifier = v);
         Option(assist, "显示选区尺寸", settings.ShowSelectionSize, v => settings.ShowSelectionSize = v);
         var output = SettingsLayout.Group(captureOptions, "输出");
-        AddChoice(output, "保存格式", Settings.SaveFormats, settings.SaveFormat, choice => settings.SaveFormat = choice);
+        var namingPreview = new TextBlock
+        {
+            FontSize = 11, Margin = new Thickness(13, 0, 13, 10), TextWrapping = TextWrapping.Wrap
+        };
+        namingPreview.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        void UpdateNamingPreview() =>
+            namingPreview.Text = $"命名示例：{FileNaming.ExampleFileName(settings.NamingMode, settings.FileNamePrefix, settings.SaveFormat)}";
+
+        AddChoice(output, "保存格式", Settings.SaveFormats, settings.SaveFormat, choice =>
+        {
+            settings.SaveFormat = choice;
+            UpdateNamingPreview();
+        });
+        var namingLabels = FileNaming.Modes.Select(m => m.DisplayName).ToArray();
+        var namingBox = new ComboBox
+        {
+            ItemsSource = namingLabels,
+            SelectedItem = FileNaming.DisplayName(settings.NamingMode),
+            Width = 170
+        };
+        var prefixBox = new TextBox { Text = settings.FileNamePrefix, Width = 170 };
+        var prefixContainer = new StackPanel();
+        SettingsLayout.Row(prefixContainer, "自定义前缀", prefixBox);
+        void SyncPrefixVisibility() =>
+            prefixContainer.Visibility = settings.NamingMode == CaptureFileNamingMode.CustomPrefixSequence
+                ? Visibility.Visible : Visibility.Collapsed;
+        namingBox.SelectionChanged += (_, _) =>
+        {
+            if (namingBox.SelectedIndex >= 0 && namingBox.SelectedIndex < FileNaming.Modes.Length)
+            {
+                settings.NamingMode = FileNaming.Modes[namingBox.SelectedIndex].Mode;
+                settings.Save();
+                SyncPrefixVisibility();
+                UpdateNamingPreview();
+            }
+        };
+        prefixBox.TextChanged += (_, _) =>
+        {
+            settings.FileNamePrefix = prefixBox.Text.Trim();
+            settings.Save();
+            UpdateNamingPreview();
+        };
+        SettingsLayout.Row(output, "文件命名", namingBox);
+        output.Children.Add(prefixContainer);
+        output.Children.Add(namingPreview);
+        SyncPrefixVisibility();
+        UpdateNamingPreview();
         var folder = new StackPanel { Orientation = Orientation.Horizontal };
         var path = new TextBlock { Text = settings.OutputFolder, ToolTip = settings.OutputFolder, MaxWidth = 190,
             TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 11, VerticalAlignment = VerticalAlignment.Center,

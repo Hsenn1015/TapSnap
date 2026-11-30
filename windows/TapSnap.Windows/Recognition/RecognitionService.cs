@@ -216,6 +216,30 @@ public static class RecognitionService
         window.Show();
     }
 
+    /// 极速取字：后台静默 OCR 并按段落复制到剪贴板，不弹结果窗、不抢键盘焦点；Toast 保留「查看结果」按钮。
+    internal static async Task RunQuickOcrAsync(BitmapSource image, StatusToast toast)
+    {
+        image = RecognitionEngine.Freeze(image);
+        try
+        {
+            var lines = await ReadTextAsync(image, Settings.OcrLanguages, CancellationToken.None);
+            var document = OcrTextDocument.From(lines);
+            string text = document.CopyText(originalLines: false).Trim();
+            if (text.Length == 0)
+            {
+                toast.Show("没有识别到文字");
+                return;
+            }
+            Clipboard.SetText(text);
+            toast.Show($"已复制 {text.Length} 个字符", actionTitle: "查看结果",
+                onAction: () => OpenResult(image, RecognitionMode.Text), durationSeconds: 3.5);
+        }
+        catch (Exception error)
+        {
+            toast.Show($"识别失败：{error.Message}", durationSeconds: 3.0);
+        }
+    }
+
     public static async Task<string> FormulaAsync(BitmapSource source, CancellationToken cancellationToken = default)
     {
         string interpreter = Settings.FormulaPython;

@@ -179,6 +179,20 @@ internal static class Desktop
     public static void RemoveFromCapture(Window window)
         => SetWindowDisplayAffinity(new WindowInteropHelper(window).EnsureHandle(), 0);
 
+    public static string? ForegroundAppName()
+    {
+        try
+        {
+            IntPtr window = GetForegroundWindow();
+            if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out uint pid) == 0 || pid == Environment.ProcessId)
+                return null;
+            using var process = System.Diagnostics.Process.GetProcessById((int)pid);
+            string name = process.ProcessName;
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+        catch { return null; }
+    }
+
     public static void Flush() => DwmFlush();
 
     [StructLayout(LayoutKind.Sequential)]
@@ -200,6 +214,8 @@ internal static class Desktop
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out NativeRect result, int size);
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int result, int size);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]
     private static extern IntPtr GetTopWindow(IntPtr window);
     [DllImport("user32.dll")]

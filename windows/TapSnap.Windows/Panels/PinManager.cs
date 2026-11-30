@@ -18,7 +18,7 @@ namespace TapSnap.Windows;
 
 internal sealed record PinInfo(Guid Id, string Group, int X, int Y, double Width, double Height, double Opacity,
     bool Topmost, bool ClickThrough, long ContentBytes = 0, int QuarterTurns = 0, bool FlipHorizontal = false,
-    bool FlipVertical = false);
+    bool FlipVertical = false, string? SourceText = null);
 
 internal static class PinShadowCatalog
 {
@@ -124,9 +124,22 @@ internal sealed class PinManager
         catch (JsonException) { }
     }
 
-    public void Add(BitmapSource image) => Add(image, null);
+    public void Add(BitmapSource image) => Add(image, null, null);
 
-    public void Add(BitmapSource image, DrawingRect? screenRegion)
+    public void Add(BitmapSource image, DrawingRect? screenRegion) => Add(image, screenRegion, null);
+
+    public bool AddText(string text, bool isDark)
+    {
+        string trimmed = text.Trim();
+        if (trimmed.Length == 0) return false;
+        double scale = Desktop.ScaleForMonitor(Desktop.CursorMonitor);
+        var rendered = PinTextRenderer.Render(trimmed, isDark, Math.Max(2.0, scale));
+        if (rendered is null) return false;
+        Add(rendered, null, trimmed);
+        return true;
+    }
+
+    public void Add(BitmapSource image, DrawingRect? screenRegion, string? sourceText)
     {
         var bytes = ContentBytes(image);
         Directory.CreateDirectory(folder);
@@ -144,14 +157,17 @@ internal sealed class PinManager
         else
         {
             var cursor = Desktop.Cursor;
-            double fit = Math.Min(1, Math.Min(680d / image.PixelWidth, 540d / image.PixelHeight));
-            width = Math.Max(32, image.PixelWidth * fit);
-            height = Math.Max(32, image.PixelHeight * fit);
+            double logicalW = image.DpiX > 0 ? image.PixelWidth * 96d / image.DpiX : image.PixelWidth;
+            double logicalH = image.DpiY > 0 ? image.PixelHeight * 96d / image.DpiY : image.PixelHeight;
+            double fit = Math.Min(1, Math.Min(680d / Math.Max(1, logicalW), 540d / Math.Max(1, logicalH)));
+            int pad = preferences.Shadow ? 24 : 0;
+            width = Math.Max(32, logicalW * fit + pad);
+            height = Math.Max(32, logicalH * fit + pad);
             x = cursor.X;
             y = cursor.Y;
         }
         var item = new PinInfo(Guid.NewGuid(), "默认", x, y, width, height,
-            preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes);
+            preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes, SourceText: sourceText);
         if (bytes <= MaximumContentBytes) Images.Save(image, PathFor(item.Id));
         MakeRoom(bytes);
         Show(item, image);
@@ -584,7 +600,24 @@ internal sealed class PinWindow : Window
             Changed?.Invoke();
         };
         ContextMenu = new ContextMenu();
-        Add("复制", () => Images.Copy(Image));
+        if (!string.IsNullOrEmpty(info.SourceText))
+        {
+            Add("复制文字", () => Clipboard.SetText(Info.SourceText!));
+            Add("复制为图片", () => Images.Copy(Image));
+        }
+        else
+        {
+            Add("复制", () => Images.Copy(Image));
+        }
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                if (!string.IsNullOrEmpty(Info.SourceText)) Clipboard.SetText(Info.SourceText);
+                else Images.Copy(Image);
+            }
+        };
         Add("保存", () => Images.SaveWithDialog(Image));
         Add("向右旋转", () => Rotate(1));
         Add("向左旋转", () => Rotate(-1));

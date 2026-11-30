@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace TapSnap.Windows;
 
-internal enum CaptureAction { Edit, Copy, Save, Pin, LongShot, Record, Privacy, Text, Barcode, Table, Translation, QuickTranslate, Formula, Print }
+internal enum CaptureAction { Edit, Copy, Confirm, QuickCapture, QuickOcr, Save, Pin, LongShot, Record, Privacy, Text, Barcode, Table, Translation, QuickTranslate, Formula, Print }
 internal enum AnnotationTool
 {
     Arrow, Rectangle, Ellipse, Line, Pen, Text, Mosaic, Highlight, Number, Polygon,
@@ -69,6 +69,14 @@ internal static class SelectionToolbarModel
 
     // Two dividers, outer padding, More, Cancel and Confirm use fixed space.
     internal static int Slots(double width) => Math.Max(0, (int)((width - 30) / 29) - 3);
+
+    /// 普通框选工具栏主确认按钮标题：随自动保存、自动复制与隐私检查动态同步。
+    internal static string ConfirmationTitle(bool autoCopy, bool autoSave, bool autoPrivacy)
+    {
+        if (autoCopy && autoSave) return autoPrivacy ? "检查后保存并复制" : "保存并复制";
+        if (!autoCopy && autoSave) return autoPrivacy ? "检查后保存" : "保存";
+        return autoPrivacy ? "检查后复制" : "复制";
+    }
 
     internal static ToolbarItem[] PinnedActions(IEnumerable<string> identifiers) =>
         identifiers.Select(id => Array.Find(AvailableActions, item => item.Id == id)).OfType<ToolbarItem>().Distinct().ToArray();

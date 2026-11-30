@@ -364,6 +364,40 @@ public sealed partial class EditorWindow
             Choice("序号格式", style.Number, new[] { (NumberStyle.Arabic, "1, 2, 3"), (NumberStyle.Circled, "①, ②, ③"),
                 (NumberStyle.Lowercase, "a, b, c"), (NumberStyle.Uppercase, "A, B, C") }, (last, value) => last with { Number = value });
             Flag("空心徽标", style.NumberOutlined, (last, value) => last with { NumberOutlined = value });
+            var nextBox = new TextBox
+            {
+                Text = NextNumber().ToString(CultureInfo.InvariantCulture),
+                Width = 48, Height = 24, HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0)
+            };
+            void ApplyNext(int value)
+            {
+                SetNextNumber(value);
+                nextBox.Text = NextNumber().ToString(CultureInfo.InvariantCulture);
+            }
+            nextBox.LostFocus += (_, _) =>
+            {
+                if (int.TryParse(nextBox.Text.Trim(), out int parsed)) ApplyNext(parsed);
+                else nextBox.Text = NextNumber().ToString(CultureInfo.InvariantCulture);
+            };
+            nextBox.PreviewKeyDown += (_, ke) =>
+            {
+                if (ke.Key == Key.Enter && int.TryParse(nextBox.Text.Trim(), out int parsed))
+                {
+                    ke.Handled = true;
+                    ApplyNext(parsed);
+                }
+            };
+            var nextRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var minus = OptionAction("−", () => ApplyNext(NextNumber() - 1));
+            var plus = OptionAction("+", () => ApplyNext(NextNumber() + 1));
+            var resetNext = OptionAction("重置", () => { ResetNextNumber(); nextBox.Text = NextNumber().ToString(CultureInfo.InvariantCulture); });
+            resetNext.Margin = new Thickness(6, 0, 0, 0);
+            nextRow.Children.Add(minus);
+            nextRow.Children.Add(nextBox);
+            nextRow.Children.Add(plus);
+            nextRow.Children.Add(resetNext);
+            stack.Children.Add(Labeled("下一编号", nextRow));
         }
         if (kind == AnnotationTool.Watermark)
         {

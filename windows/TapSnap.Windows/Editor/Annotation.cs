@@ -313,7 +313,9 @@ internal static class AnnotationDrawing
             _ => item.Number.ToString(CultureInfo.InvariantCulture)
         };
         FormattedText text = Text(item, label, outlined ? ink : Brushes.White);
-        if (text.Width > radius * 1.75) text.SetFontSize(item.Style.FontSize * radius * 1.75 / text.Width);
+        double maxWidth = radius * (label.Length >= 3 ? 1.56 : label.Length == 2 ? 1.64 : 1.75);
+        if (text.Width > maxWidth)
+            text.SetFontSize(Math.Max(7, item.Style.FontSize * maxWidth / text.Width));
         context.DrawText(text, new Point(center.X - text.Width / 2, center.Y - text.Height / 2));
     }
 

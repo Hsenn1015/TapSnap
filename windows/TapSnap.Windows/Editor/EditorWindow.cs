@@ -54,6 +54,7 @@ public sealed partial class EditorWindow : Window
     private readonly Stack<DocumentState> undo = new(), redo = new();
     private AnnotationTool? tool;
     private int selected = -1;
+    private int? customNextNumber;
     private Rect? crop;
     private double cropRatio;
     private bool scanning;
@@ -88,7 +89,7 @@ public sealed partial class EditorWindow : Window
         }
     }
 
-    private sealed record DocumentState(Annotation[] Items, Rect? Crop, PendingRedaction[] Candidates, Rect[] Ignored);
+    private sealed record DocumentState(Annotation[] Items, Rect? Crop, PendingRedaction[] Candidates, Rect[] Ignored, int? CustomNextNumber = null);
     internal sealed record Draft(BitmapSource Image, DateTime CapturedAt, Annotation[] Items, Rect? Crop);
     internal DateTime CapturedAt { get; set; } = DateTime.Now;
     internal event Action? ProtectOriginal;
@@ -593,8 +594,30 @@ public sealed partial class EditorWindow : Window
         };
     }
 
-    private int NextNumber() => items.Where(item => item.Tool == AnnotationTool.Number)
-        .Select(item => item.Number).DefaultIfEmpty(0).Max() + 1;
+    private int NextNumber() => customNextNumber is { } custom
+        ? Math.Clamp(custom, 1, 999)
+        : Math.Clamp(items.Where(item => item.Tool == AnnotationTool.Number)
+            .Select(item => item.Number).DefaultIfEmpty(0).Max() + 1, 1, 999);
+
+    private void SetNextNumber(int value)
+    {
+        customNextNumber = Math.Clamp(value, 1, 999);
+        if (tool == AnnotationTool.Number && draft is { Tool: AnnotationTool.Number } current)
+        {
+            draft = current with { Number = NextNumber() };
+            RefreshSurface();
+        }
+    }
+
+    private void ResetNextNumber()
+    {
+        customNextNumber = 1;
+        if (tool == AnnotationTool.Number && draft is { Tool: AnnotationTool.Number } current)
+        {
+            draft = current with { Number = NextNumber() };
+            RefreshSurface();
+        }
+    }
 
     private void CanvasDown(object sender, MouseButtonEventArgs args)
     {
@@ -865,6 +888,8 @@ public sealed partial class EditorWindow : Window
         if (item.IsPrivacyMask) ProtectOriginal?.Invoke();
         Remember();
         items.Add(item);
+        if (item.Tool == AnnotationTool.Number && customNextNumber.HasValue)
+            customNextNumber = Math.Clamp(item.Number + 1, 1, 999);
         selected = items.Count - 1;
         UpdateButtons();
     }
@@ -922,7 +947,7 @@ public sealed partial class EditorWindow : Window
     private static Annotation FromRect(AnnotationTool kind, Rect rect, AnnotationStyle style)
         => new(kind, new[] { rect.TopLeft, rect.BottomRight }, style);
 
-    private DocumentState Snapshot() => new(items.ToArray(), crop, candidates.ToArray(), ignoredPrivacyBounds.ToArray());
+    private DocumentState Snapshot() => new(items.ToArray(), crop, candidates.ToArray(), ignoredPrivacyBounds.ToArray(), customNextNumber);
 
     private void Remember(DocumentState? state = null)
     {
@@ -939,6 +964,7 @@ public sealed partial class EditorWindow : Window
         ignoredPrivacyBounds.Clear();
         ignoredPrivacyBounds.AddRange(state.Ignored);
         crop = state.Crop;
+        customNextNumber = state.CustomNextNumber;
         selected = -1;
     }
 
@@ -980,7 +1006,10 @@ public sealed partial class EditorWindow : Window
         else if (args.Key is (Key.Delete or Key.Back) && selected >= 0)
         {
             Remember();
+            var removed = items[selected];
             items.RemoveAt(selected);
+            if (removed.Tool == AnnotationTool.Number && customNextNumber == removed.Number + 1)
+                customNextNumber = Math.Clamp(removed.Number, 1, 999);
             Select(-1);
         }
         else return;

@@ -266,11 +266,22 @@ jobs:
         run: |
           if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
           $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
-          if (!(Test-Path (Join-Path $nsis 'makensis.exe'))) {
-            choco install nsis --yes --no-progress
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $makensis = Join-Path $nsis 'makensis.exe'
+          if (!(Test-Path $makensis)) {
+            for ($attempt = 1; $attempt -le 2; $attempt++) {
+              choco install nsis --yes --no-progress
+              if ($LASTEXITCODE -eq 0 -and (Test-Path $makensis)) { break }
+              Start-Sleep -Seconds 5
+            }
           }
-          if (!(Test-Path (Join-Path $nsis 'makensis.exe'))) { throw 'NSIS is missing.' }
+          if (!(Test-Path $makensis) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
+            winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
+          }
+          if (!(Test-Path $makensis)) {
+            $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
+            if ($found) { exit 0 }
+            throw 'NSIS is missing.'
+          }
           $nsis >> $env:GITHUB_PATH
       - name: Publish and verify the Windows packages
         shell: pwsh

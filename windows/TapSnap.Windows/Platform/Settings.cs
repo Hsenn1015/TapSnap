@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace TapSnap.Windows;
 
@@ -43,6 +44,14 @@ internal sealed class Settings
     public string SelectionBorderPalette { get; set; } = "冰川白晶";
     public string[]? SelectionToolbarActions { get; set; }
     public string SaveFormat { get; set; } = "png";
+    public string FileNamingMode { get; set; } = nameof(CaptureFileNamingMode.DefaultTimestamp);
+    public string FileNamePrefix { get; set; } = "";
+    [JsonIgnore]
+    public CaptureFileNamingMode NamingMode
+    {
+        get => FileNaming.ParseMode(FileNamingMode);
+        set => FileNamingMode = value.ToString();
+    }
     public bool LongShotAutoScroll { get; set; } = true;
     public int LongShotStepPixels { get; set; } = 200;
     public int LongShotIntervalMilliseconds { get; set; } = 500;

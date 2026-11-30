@@ -15,9 +15,10 @@ internal sealed class StatusToast
 {
     private Window? current;
 
-    public void Show(string message)
+    public void Show(string message, string? actionTitle = null, Action? onAction = null, double durationSeconds = 1.45)
     {
         Dismiss();
+        bool hasAction = !string.IsNullOrWhiteSpace(actionTitle) && onAction is not null;
         var monitor = Desktop.CursorMonitor;
         var area = Forms.Screen.FromPoint(new System.Drawing.Point(monitor.Left + 1, monitor.Top + 1)).WorkingArea;
         double dpi = Desktop.ScaleForMonitor(monitor);
@@ -40,6 +41,33 @@ internal sealed class StatusToast
         var row = new DockPanel();
         DockPanel.SetDock(icon, Dock.Left);
         row.Children.Add(icon);
+        Window? window = null;
+        if (hasAction)
+        {
+            var actionButton = new Button
+            {
+                Content = actionTitle,
+                Margin = new Thickness(10, 0, 0, 0),
+                Padding = new Thickness(9, 3, 9, 3),
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = SnapTheme.Brush(dark ? 0x60a5fau : 0x0071e3u),
+                Background = SnapTheme.Brush(dark ? 0x60a5fau : 0x0071e3u, dark ? (byte)36 : (byte)22),
+                BorderThickness = new Thickness(0),
+                Cursor = System.Windows.Input.Cursors.Hand,
+                Focusable = false,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            actionButton.Click += (_, _) =>
+            {
+                var callback = onAction;
+                onAction = null;
+                window?.Close();
+                callback?.Invoke();
+            };
+            DockPanel.SetDock(actionButton, Dock.Right);
+            row.Children.Add(actionButton);
+        }
         row.Children.Add(label);
         var movement = new TranslateTransform();
         var card = new Border
@@ -51,45 +79,47 @@ internal sealed class StatusToast
             Margin = new Thickness(14), Child = row, RenderTransform = movement,
             Effect = new DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Direction = 270, Opacity = .19 }
         };
-        card.Measure(new Size(Math.Min(408, Math.Max(80, area.Width / dpi - 24)), double.PositiveInfinity));
-        var window = new Window
+        card.Measure(new Size(Math.Min(460, Math.Max(80, area.Width / dpi - 24)), double.PositiveInfinity));
+        var toastWindow = new Window
         {
             WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
             ShowActivated = false, Topmost = true, Width = Math.Ceiling(card.DesiredSize.Width),
             Height = Math.Ceiling(card.DesiredSize.Height), Focusable = false,
-            AllowsTransparency = true, Background = Brushes.Transparent, IsHitTestVisible = false,
+            AllowsTransparency = true, Background = Brushes.Transparent, IsHitTestVisible = hasAction,
             WindowStartupLocation = WindowStartupLocation.Manual, Content = card
         };
+        window = toastWindow;
         bool animate = SystemParameters.ClientAreaAnimation;
-        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1.45) };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(Math.Max(0.8, durationSeconds)) };
         timer.Tick += (_, _) =>
         {
             timer.Stop();
-            if (!animate) { window.Close(); return; }
+            if (!animate) { toastWindow.Close(); return; }
             var exit = new DoubleAnimation(1, 0, TimeSpan.FromMilliseconds(160));
-            exit.Completed += (_, _) => { if (current == window) window.Close(); };
-            window.BeginAnimation(UIElement.OpacityProperty, exit);
+            exit.Completed += (_, _) => { if (current == toastWindow) toastWindow.Close(); };
+            toastWindow.BeginAnimation(UIElement.OpacityProperty, exit);
         };
-        window.Closed += (_, _) => { timer.Stop(); if (current == window) current = null; };
-        window.SourceInitialized += (_, _) =>
+        toastWindow.Closed += (_, _) => { timer.Stop(); if (current == toastWindow) current = null; };
+        toastWindow.SourceInitialized += (_, _) =>
         {
-            var handle = new WindowInteropHelper(window).Handle;
+            var handle = new WindowInteropHelper(toastWindow).Handle;
             int style = GetWindowLongW(handle, -20);
-            _ = SetWindowLongW(handle, -20, style | 0x08000000 | 0x20);
-            Desktop.Exclude(window);
-            int width = (int)Math.Round(window.Width * dpi), height = (int)Math.Round(window.Height * dpi);
-            Desktop.Place(window, new DrawingRect(area.Left + (area.Width - width) / 2,
+            int extra = hasAction ? 0x08000000 : (0x08000000 | 0x20);
+            _ = SetWindowLongW(handle, -20, style | extra);
+            Desktop.Exclude(toastWindow);
+            int width = (int)Math.Round(toastWindow.Width * dpi), height = (int)Math.Round(toastWindow.Height * dpi);
+            Desktop.Place(toastWindow, new DrawingRect(area.Left + (area.Width - width) / 2,
                 area.Bottom - height - (int)Math.Round(22 * dpi), width, height));
         };
-        current = window;
+        current = toastWindow;
         if (animate)
         {
             var duration = TimeSpan.FromMilliseconds(200);
-            window.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, duration));
+            toastWindow.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(0, 1, duration));
             movement.BeginAnimation(TranslateTransform.YProperty, new DoubleAnimation(7, 0, duration)
                 { EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
         }
-        window.Show();
+        toastWindow.Show();
         timer.Start();
     }
 

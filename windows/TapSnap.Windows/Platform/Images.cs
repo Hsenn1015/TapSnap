@@ -36,11 +36,13 @@ internal static class Images
         Clipboard.SetDataObject(data, true);
     }
 
-    public static bool SaveWithDialog(BitmapSource image, string? directory = null, string format = "png")
+    public static bool SaveWithDialog(BitmapSource image, string? directory = null, string format = "png", string? suggestedFileName = null)
     {
         var picker = new SaveFileDialog
         {
-            FileName = "TapSnap-" + DateTime.Now.ToString("yyyy-MM-dd-HHmmss"),
+            FileName = string.IsNullOrWhiteSpace(suggestedFileName)
+                ? FileNaming.DefaultFileName()
+                : suggestedFileName,
             Filter = "PNG 图片|*.png|JPEG 图片|*.jpg|WebP 图片|*.webp|AVIF 图片|*.avif|HEIC 图片|*.heic|TIFF 图片|*.tiff|BMP 图片|*.bmp|GIF 图片|*.gif",
             AddExtension = true
         };
@@ -53,6 +55,15 @@ internal static class Images
             MessageBox.Show(ex.Message, "无法保存图片", MessageBoxButton.OK, MessageBoxImage.Warning);
             return false;
         }
+    }
+
+    /// 原子排他保存截图到目标目录；遇重名自动按 _2、_3 递增，返回最终文件路径。
+    public static string SaveUnique(BitmapSource image, string directory, string baseName, string format)
+    {
+        string ext = FileNaming.NormalizeExtension(format);
+        using var encoded = new MemoryStream();
+        Encode(image, encoded, ext);
+        return FileNaming.WriteUniqueBytes(directory, baseName, ext, encoded.ToArray());
     }
 
     public static void Save(BitmapSource image, string path)

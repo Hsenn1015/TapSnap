@@ -32,6 +32,43 @@ internal static class SelectionGeometry
         return selection;
     }
 
+    /// 方向键按精确物理像素微调位置，或按住 Alt 以左上角为锚点精确增减宽高。
+    public static Rectangle Nudge(Rectangle selection, Rectangle display, int dx, int dy, bool resize)
+    {
+        if (!resize) return Move(selection, display, dx, dy);
+        int maxWidth = Math.Max(2, display.Right - selection.Left);
+        int maxHeight = Math.Max(2, display.Bottom - selection.Top);
+        int width = Math.Clamp(selection.Width + dx, 2, maxWidth);
+        int height = Math.Clamp(selection.Height + dy, 2, maxHeight);
+        return new Rectangle(selection.Left, selection.Top, width, height);
+    }
+
+    /// 现场输入精确像素宽高：优先以左上角为锚点缩放，必要时微移回显示区域内。
+    public static Rectangle ApplyPixelSize(Rectangle selection, Rectangle display, int pixelWidth, int pixelHeight)
+    {
+        int width = Math.Clamp(pixelWidth, 2, Math.Max(2, display.Width));
+        int height = Math.Clamp(pixelHeight, 2, Math.Max(2, display.Height));
+        int left = Math.Clamp(selection.Left, display.Left, Math.Max(display.Left, display.Right - width));
+        int top = Math.Clamp(selection.Top, display.Top, Math.Max(display.Top, display.Bottom - height));
+        return new Rectangle(left, top, width, height);
+    }
+
+    /// 工具栏垂直定位：优先放选区下方，下方放不下时优先翻到选区上方并避让左上角尺寸胶囊，上下都放不下再退回选区内部底部。
+    public static double PlaceToolbarTop(double rimTop, double rimBottom, double toolbarHeight,
+        double availableTop, double availableBottom, bool showsSizeLabel)
+    {
+        const double gap = 10;
+        const double margin = 8;
+        double below = rimBottom + gap;
+        if (below + toolbarHeight <= availableBottom - margin)
+            return below;
+        double above = rimTop - toolbarHeight - (showsSizeLabel ? 28 : gap);
+        if (above >= availableTop + margin)
+            return above;
+        double inside = rimBottom - toolbarHeight - gap;
+        return Math.Clamp(inside, availableTop + margin, Math.Max(availableTop + margin, availableBottom - toolbarHeight - margin));
+    }
+
     public static Rectangle PlaceRecordingControls(Rectangle workArea, Rectangle selection, Size size, int inset)
     {
         int lastLeft = Math.Max(workArea.Left, workArea.Right - size.Width);
