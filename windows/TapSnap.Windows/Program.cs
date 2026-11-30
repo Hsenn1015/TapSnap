@@ -335,7 +335,7 @@ internal sealed class TapSnapHost : IDisposable
                     completionTitle: "打印", captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName);
                 else EditorWindow.PrintImage(shot.Image, "TapSnap");
                 break;
-            case CaptureAction.LongShot: StartLongShot(shot.ScreenRegion, shot.Image, shot.RequiresPrivacy); break;
+            case CaptureAction.LongShot: StartLongShot(shot.ScreenRegion, shot.RequiresPrivacy, shot.Image); break;
             case CaptureAction.Record: StartRecording(shot.ScreenRegion); break;
             case CaptureAction.Text: Recognize(RecognitionMode.Text); break;
             case CaptureAction.QuickOcr:
@@ -537,12 +537,27 @@ internal sealed class TapSnapHost : IDisposable
         else editor.Dispatcher.Invoke(Apply);
     }
 
-    private void StartLongShot(DrawingRect region, BitmapSource? initialImage = null, bool forcePrivacy = false)
+    private void StartLongShot(DrawingRect region, bool forcePrivacy = false, BitmapSource? initialImage = null)
     {
         if (longShot != null) { longShot.Activate(); return; }
         Desktop.Flush();
-        var panel = new LongShotWindow(region, Desktop.Capture, image => OpenEditor(image, null,
-            forcePrivacy || RecognitionService.ShouldScanAutomatically, longImage: true), settings, initialImage);
+        bool requirePrivacy = forcePrivacy || RecognitionService.ShouldScanAutomatically;
+        var panel = new LongShotWindow(region, Desktop.Capture, image =>
+        {
+            if (requirePrivacy)
+            {
+                OpenEditor(image, null, true, longImage: true);
+                return;
+            }
+            var resultWindow = new LongShotResultWindow(
+                image,
+                onCopy: CopyImage,
+                onSave: output => Images.SaveWithDialog(output, settings.OutputFolder, settings.SaveFormat,
+                    ResolvedFileName(settings.SaveFormat, null)),
+                onPin: output => pins.Add(output),
+                onEdit: output => OpenEditor(output, null, false, longImage: true));
+            resultWindow.Show();
+        }, settings, initialImage);
         longShot = panel;
         panel.Closed += (_, _) => longShot = null;
         panel.Show();

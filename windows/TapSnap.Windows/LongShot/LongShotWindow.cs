@@ -8,10 +8,12 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using PixelRect = System.Drawing.Rectangle;
 using WinButton = System.Windows.Controls.Button;
+using WinEllipse = System.Windows.Shapes.Ellipse;
 using WinImage = System.Windows.Controls.Image;
 using WinLabel = System.Windows.Controls.TextBlock;
 using WinPoint = System.Windows.Point;
@@ -27,28 +29,39 @@ internal sealed class LongShotWindow : Window
     private readonly ScrollViewer scroll = new()
     {
         VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        HorizontalScrollBarVisibility = ScrollBarVisibility.Auto
+        HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
     };
     private readonly Grid imageLayer = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
-    private readonly Border liveViewport = new() { BorderBrush = Brushes.DodgerBlue, BorderThickness = new Thickness(1),
-        IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    private readonly Border liveViewport = new()
+    {
+        BorderBrush = SnapTheme.Brush(0x0a84ffu, 220),
+        BorderThickness = new Thickness(1.5),
+        CornerRadius = new CornerRadius(2),
+        IsHitTestVisible = false,
+        Visibility = Visibility.Collapsed
+    };
     private readonly WinImage image = new() { Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Top };
-    private readonly WinLabel status = new() { TextWrapping = TextWrapping.Wrap };
-    private readonly WinLabel dimensions = new();
+    private readonly WinEllipse statusDot = new() { Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
+    private readonly WinLabel dimensions = new() { FontSize = 12.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+    private readonly WinLabel segmentBadgeText = new() { FontSize = 11, FontWeight = FontWeights.Medium, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border segmentBadge;
+    private readonly WinLabel status = new() { FontSize = 11.5, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 4, 0, 0) };
     private readonly WinButton autoScroll;
     private readonly WinButton select;
     private readonly WinButton complete;
     private readonly DispatcherTimer timer = new(DispatcherPriority.Background);
-    private readonly ComboBox step = new() { Width = 106, ToolTip = "每次自动滚动的幅度", SelectedIndex = 0 };
-    private readonly ComboBox interval = new() { Width = 98, ToolTip = "自动滚动间隔", SelectedIndex = 0 };
+    private LongShotFrameOverlay? frameOverlay;
     private ScrollStitcher? stitcher;
     private ScrollInput? input;
     private PixelRect? viewport;
     private ScrollTarget? target;
+    private int speedPreset = 1; // 0 = 慢, 1 = 标准, 2 = 快
+    private int capturedSegments = 1;
     private bool processing;
     private bool resolving;
     private bool attemptedResolution;
     private bool auto;
+    private bool autoCursorPositioned;
     private bool startAutomatically;
     private bool finished;
     private bool finalizing;
@@ -67,57 +80,149 @@ internal sealed class LongShotWindow : Window
         this.finish = finish;
         this.settings = settings ?? new Settings();
         startAutomatically = this.settings.LongShotAutoScroll;
-        Title = "正在截取长图";
+        Title = "TapSnap · 正在截取长图";
         Width = 360;
-        Height = 480;
-        MinWidth = 310;
-        MinHeight = 240;
+        Height = 500;
+        MinWidth = 320;
+        MinHeight = 300;
         Topmost = true;
         ShowActivated = false;
         ShowInTaskbar = false;
         WindowStartupLocation = WindowStartupLocation.Manual;
+        UseLayoutRounding = true;
+        SetResourceReference(BackgroundProperty, "Snap.SettingsCanvas");
         SnapTheme.StyleWindow(this);
 
-        var palette = SnapPalette.For(this.settings.DarkTheme);
-        var panel = new DockPanel { Margin = new Thickness(12) };
-        var footer = new StackPanel();
-        var controls = new WrapPanel();
-        step.Items.Add($"{this.settings.LongShotStepPixels} 像素");
-        step.Items.Add("步长：小");
-        step.Items.Add("步长：大");
-        step.SelectedIndex = 0;
-        interval.Items.Add($"{this.settings.LongShotIntervalMilliseconds:N0} 毫秒");
-        interval.Items.Add("0.65 秒");
-        interval.Items.Add("1.5 秒");
-        interval.SelectedIndex = 0;
-        controls.Children.Add(step);
-        controls.Children.Add(interval);
-        footer.Children.Add(controls);
-        footer.Children.Add(dimensions);
-        footer.Children.Add(status);
-        var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
-        autoScroll = Button("自动滚动", ToggleAutomatic);
-        select = Button("滚动区域…", SelectViewport);
-        complete = Button("完成", Complete);
+        var root = new DockPanel { Margin = new Thickness(12) };
+
+        // Top status header card
+        segmentBadge = new Border
+        {
+            CornerRadius = new CornerRadius(9),
+            Padding = new Thickness(7, 2, 7, 2),
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = segmentBadgeText
+        };
+        segmentBadge.SetResourceReference(Border.BackgroundProperty, "Snap.SidebarHover");
+        segmentBadgeText.SetResourceReference(WinLabel.ForegroundProperty, "Snap.Muted");
+
+        var metaRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        metaRow.Children.Add(statusDot);
+        metaRow.Children.Add(dimensions);
+        metaRow.Children.Add(segmentBadge);
+
+        var headerStack = new StackPanel();
+        headerStack.Children.Add(metaRow);
+        headerStack.Children.Add(status);
+
+        var headerCard = new Border
+        {
+            Child = headerStack,
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 9, 12, 9),
+            Margin = new Thickness(0, 0, 0, 10)
+        };
+        headerCard.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsCard");
+        headerCard.SetResourceReference(Border.BorderBrushProperty, "Snap.SettingsCardBorder");
+        DockPanel.SetDock(headerCard, Dock.Top);
+        root.Children.Add(headerCard);
+
+        // Bottom control deck
+        var footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+
+        // Compact 3-speed segmented control (慢 / 标准 / 快)
+        var speedBar = new DockPanel { Margin = new Thickness(2, 0, 2, 10) };
+        var speedLabel = new WinLabel { Text = "自动滚动速度", FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center };
+        speedLabel.SetResourceReference(WinLabel.ForegroundProperty, "Snap.Muted");
+        var segmentPill = new Border { CornerRadius = new CornerRadius(7), Padding = new Thickness(2) };
+        segmentPill.SetResourceReference(Border.BackgroundProperty, "Snap.SidebarHover");
+        var speedGrid = new StackPanel { Orientation = Orientation.Horizontal };
+        string[] speedNames = ["慢", "标准", "快"];
+        for (int i = 0; i < speedNames.Length; i++)
+        {
+            int preset = i;
+            var rb = new RadioButton
+            {
+                GroupName = "LongShotSpeed",
+                Content = speedNames[i],
+                IsChecked = preset == speedPreset,
+                FontSize = 11.5,
+                MinWidth = 44,
+                Cursor = Cursors.Hand
+            };
+            rb.SetResourceReference(StyleProperty, "SnapSegment");
+            rb.Checked += (_, _) => speedPreset = preset;
+            speedGrid.Children.Add(rb);
+        }
+        segmentPill.Child = speedGrid;
+        DockPanel.SetDock(segmentPill, Dock.Right);
+        speedBar.Children.Add(segmentPill);
+        speedBar.Children.Add(speedLabel);
+        footer.Children.Add(speedBar);
+
+        // Primary & secondary action row
+        var actions = new Grid();
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        actions.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var cancelBtn = ActionButton("取消", Close, marginRight: 6);
+        cancelBtn.ToolTip = "取消长截图（Esc）";
+        select = ActionButton("滚动区域", SelectViewport, marginRight: 6);
+        select.ToolTip = "仅当页面有固定侧栏或局部滚动区域时手动指定";
+        autoScroll = ActionButton("自动滚动", ToggleAutomatic, marginRight: 6);
+        autoScroll.HorizontalAlignment = HorizontalAlignment.Stretch;
+        complete = ActionButton("完成", Complete, marginRight: 0);
         complete.SetResourceReference(StyleProperty, "SnapPrimary");
-        actions.Children.Add(autoScroll);
+        complete.MinWidth = 68;
+        complete.ToolTip = "结束截取并预览长图（Enter）";
+
+        Grid.SetColumn(cancelBtn, 0);
+        Grid.SetColumn(select, 1);
+        Grid.SetColumn(autoScroll, 2);
+        Grid.SetColumn(complete, 3);
+        actions.Children.Add(cancelBtn);
         actions.Children.Add(select);
-        actions.Children.Add(Button("取消", Close));
+        actions.Children.Add(autoScroll);
         actions.Children.Add(complete);
         footer.Children.Add(actions);
+
         DockPanel.SetDock(footer, Dock.Bottom);
-        panel.Children.Add(footer);
+        root.Children.Add(footer);
+
+        // Center live preview card
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
-        scroll.Background = palette.Canvas;
+        scroll.SetResourceReference(Control.BackgroundProperty, "Snap.SettingsCanvas");
         imageLayer.Children.Add(image);
         imageLayer.Children.Add(liveViewport);
         scroll.Content = imageLayer;
-        scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
         scroll.SizeChanged += (_, _) => LayoutPreview();
-        panel.Children.Add(new Border { Child = scroll, BorderBrush = palette.Border, BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(8), Margin = new Thickness(0, 0, 0, 8) });
-        Content = panel;
-        Status("在正文上向下滚动。也可以点「滚动区域…」手动指定。");
+
+        var previewCard = new Border
+        {
+            Child = scroll,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            ClipToBounds = true,
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                BlurRadius = 8,
+                ShadowDepth = 2,
+                Direction = 270,
+                Opacity = 0.06
+            }
+        };
+        previewCard.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsCard");
+        previewCard.SetResourceReference(Border.BorderBrushProperty, "Snap.SettingsCardBorder");
+        root.Children.Add(previewCard);
+
+        Content = root;
+        Status("在蓝框内向下滚动正文，按 Enter 完成");
+        UpdateSegmentBadge();
 
         SourceInitialized += (_, _) =>
         {
@@ -131,13 +236,15 @@ internal sealed class LongShotWindow : Window
             PlaceWindow();
             try
             {
+                frameOverlay = new LongShotFrameOverlay(selection);
+                frameOverlay.Show();
                 stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync());
                 UpdatePreview(ToBitmap(stitcher.Preview()), stitcher.Width, stitcher.Height);
                 input = new ScrollInput(
                     point => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => UserScrolled(point))),
                     point => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                     {
-                        if (auto && !OverPanel(point)) PauseAutomatic("检测到鼠标操作，自动滚动已暂停。");
+                        if (auto && !OverPanel(point)) PauseAutomatic("检测到鼠标点击，自动滚动已暂停。");
                     })));
                 timer.Start();
                 if (startAutomatically)
@@ -157,6 +264,11 @@ internal sealed class LongShotWindow : Window
             finished = true;
             timer.Stop();
             input?.Dispose();
+            if (frameOverlay != null)
+            {
+                frameOverlay.Close();
+                frameOverlay = null;
+            }
         };
         PreviewKeyDown += (_, e) =>
         {
@@ -171,7 +283,7 @@ internal sealed class LongShotWindow : Window
                 e.Handled = true;
             }
         };
-        timer.Interval = TimeSpan.FromMilliseconds(190);
+        timer.Interval = TimeSpan.FromMilliseconds(180);
         timer.Tick += async (_, _) => await Tick();
     }
 
@@ -207,17 +319,19 @@ internal sealed class LongShotWindow : Window
                     if (finished || finalizing)
                         return;
                     if (!moved)
-                        PauseAutomatic("无法继续自动滚动。可以手动滚动或完成截图。");
+                        PauseAutomatic("已暂停自动滚动，请手动向下滚动或点击「完成」。");
                     else
                     {
                         var afterScroll = DateTimeOffset.UtcNow;
-                        nextAutoScroll = afterScroll.AddSeconds(interval.SelectedIndex switch
+                        double baseInterval = Math.Clamp(settings.LongShotIntervalMilliseconds, 300, 5000) / 1000.0;
+                        double seconds = speedPreset switch
                         {
-                            1 => 0.65,
-                            2 => 1.5,
-                            _ => Math.Clamp(settings.LongShotIntervalMilliseconds, 300, 5000) / 1000.0
-                        });
-                        settleUntil = afterScroll.AddMilliseconds(140);
+                            0 => Math.Max(0.75, baseInterval * 1.4),
+                            2 => Math.Max(0.28, baseInterval * 0.6),
+                            _ => baseInterval
+                        };
+                        nextAutoScroll = afterScroll.AddSeconds(seconds);
+                        settleUntil = afterScroll.AddMilliseconds(speedPreset == 2 ? 120 : 150);
                         pendingAutomaticFrame = true;
                         return;
                     }
@@ -251,9 +365,7 @@ internal sealed class LongShotWindow : Window
                     return (outcome, preview);
                 });
             }
-            if (finished)
-                return;
-            if (finalizing)
+            if (finished || finalizing)
                 return;
 
             switch (result.outcome)
@@ -261,12 +373,16 @@ internal sealed class LongShotWindow : Window
                 case ScrollAppendStatus.Added:
                     pendingAutomaticFrame = false;
                     stationaryFrames = 0;
+                    capturedSegments++;
+                    UpdateSegmentBadge();
                     if (result.preview is { } preview)
                         UpdatePreview(preview, activeStitcher.Width, activeStitcher.Height);
                     select.IsEnabled = false;
-                    Status(viewport.Value.Size != selection.Size
-                        ? "固定区域保留一次，其下留白。"
-                        : "继续向下滚动，结束时点击「完成」。");
+                    Status(auto
+                        ? "正在自动滚动拼接… 点击窗口外或滚动滚轮可暂停"
+                        : viewport.Value.Size != selection.Size
+                            ? "已锁定滚动区域，继续向下滚动，按 Enter 完成"
+                            : "拼接正常，继续向下滚动，结束时点击「完成」");
                     break;
                 case ScrollAppendStatus.Unchanged:
                     if (auto && pendingAutomaticFrame && DateTimeOffset.UtcNow >= nextAutoScroll)
@@ -274,19 +390,19 @@ internal sealed class LongShotWindow : Window
                         pendingAutomaticFrame = false;
                         if (++stationaryFrames >= 3)
                             PauseAutomatic(activeStitcher.AddedRows > 0
-                                ? "页面已停止移动，可完成截图。"
-                                : "未能自动滚动当前页面，请手动向下滚动。");
+                                ? "页面已到底部，可点击「完成」预览结果。"
+                                : "当前页面未能自动滚动，请直接手动向下滚动。");
                     }
                     break;
                 case ScrollAppendStatus.Reversed:
-                    PauseAutomatic("向下滚动可继续。请回到刚才的页面位置。");
+                    PauseAutomatic("检测到向上回滚，请回到下方继续向下滚动。", warning: true);
                     break;
                 case ScrollAppendStatus.Mismatch:
                     if (!auto || !pendingAutomaticFrame || DateTimeOffset.UtcNow >= nextAutoScroll)
-                        PauseAutomatic("两屏重叠不足或页面仍在变化，请回到上一屏并减小滚动步长。");
+                        PauseAutomatic("两屏重叠不足，请稍微回滚一点或调慢滚动速度。", warning: true);
                     break;
                 case ScrollAppendStatus.LimitReached:
-                    PauseAutomatic("已达到 6400 万像素上限，可以完成截图。");
+                    PauseAutomatic("已达到 6400 万像素上限，可以点击「完成」。");
                     break;
             }
         }
@@ -294,7 +410,7 @@ internal sealed class LongShotWindow : Window
         {
             if (!finished)
             {
-                PauseAutomatic($"长截图暂时中断：{error.Message}");
+                PauseAutomatic($"长截图暂时中断：{error.Message}", warning: true);
                 timer.Stop();
             }
         }
@@ -312,7 +428,7 @@ internal sealed class LongShotWindow : Window
             return;
         lastManualScrollUtc = DateTimeOffset.UtcNow;
         startAutomatically = false;
-        if (auto) PauseAutomatic("已切换为手动滚动。");
+        if (auto) PauseAutomatic("已切换为手动滚动，继续向下滚动即可。");
         if (viewport is { } region && !region.Contains((int)point.X, (int)point.Y) && stitcher?.AddedRows > 0)
         {
             Status("滚动目标已改变，正在保留现有长图。");
@@ -328,8 +444,8 @@ internal sealed class LongShotWindow : Window
         attemptedResolution = true;
         try
         {
-            Status("正在识别滚动区域…");
-            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromMilliseconds(800));
+            Status("正在准备长截图…");
+            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromMilliseconds(700));
             if (finished || finalizing)
                 return;
             bool allowAuto = !triggeredByUserScroll && startAutomatically;
@@ -368,7 +484,7 @@ internal sealed class LongShotWindow : Window
         }
         else
         {
-            Status("已沿用原选区，请继续向下滚动。");
+            Status("在蓝框内向下滚动正文，按 Enter 完成");
         }
     }
 
@@ -423,8 +539,6 @@ internal sealed class LongShotWindow : Window
             if (strip.Height < bounds.Height * 0.6 || strip.Width < 1 || strip.Width > bounds.Width / 4)
                 continue;
 
-            // Only trim a separate scrollbar where the accessibility provider also exposes
-            // an adjacent full-height content child. An overlay bar can cover document pixels.
             var child = walker.GetFirstChild(viewport);
             for (int j = 0; child != null && j < 20; j++, child = walker.GetNextSibling(child))
             {
@@ -466,7 +580,7 @@ internal sealed class LongShotWindow : Window
         else if (viewport != null)
             timer.Start();
         else
-            Status("可直接在正文上滚动，或再点「滚动区域…」。");
+            Status("在蓝框内向下滚动正文，按 Enter 完成");
     }
 
     private void ConfigureViewport(PixelRect region, bool allowAutoScroll)
@@ -475,7 +589,6 @@ internal sealed class LongShotWindow : Window
         part.Offset(-selection.X, -selection.Y);
         stitcher!.SetViewport(part);
         viewport = region;
-        Status("向下滚动，结束时点击「完成」。");
         LayoutPreview();
         timer.Start();
         if (allowAutoScroll)
@@ -483,28 +596,31 @@ internal sealed class LongShotWindow : Window
             startAutomatically = false;
             ToggleAutomatic();
         }
+        else
+        {
+            Status("在蓝框内向下滚动正文，按 Enter 完成");
+        }
     }
 
     private void ToggleAutomatic()
     {
         if (auto)
         {
-            PauseAutomatic("自动滚动已暂停，仍可手动滚动。");
+            PauseAutomatic("自动滚动已暂停，仍可手动向下滚动。");
             return;
         }
         if (viewport == null)
         {
-            startAutomatically = true;
-            Status("先在正文上滚动一次，或手动指定滚动区域。");
-            timer.Start();
+            UseOriginalSelection(allowAutoScroll: true);
             return;
         }
         auto = true;
+        autoCursorPositioned = false;
         stationaryFrames = 0;
         pendingAutomaticFrame = false;
-        nextAutoScroll = DateTimeOffset.UtcNow.AddMilliseconds(220);
+        nextAutoScroll = DateTimeOffset.UtcNow.AddMilliseconds(200);
         autoScroll.Content = "暂停滚动";
-        Status("正在自动向下滚动…");
+        Status("正在自动向下滚动… 随时滚动滚轮或点击可接管");
         timer.Start();
     }
 
@@ -513,38 +629,66 @@ internal sealed class LongShotWindow : Window
         if (viewport is not { } region)
             return false;
 
-        int motion = step.SelectedIndex;
-        double desired = motion switch
+        double desired = speedPreset switch
         {
-            1 => settings.LongShotStepPixels * 0.5,
-            2 => settings.LongShotStepPixels * 1.5,
+            0 => settings.LongShotStepPixels * 0.6,
+            2 => settings.LongShotStepPixels * 1.45,
             _ => settings.LongShotStepPixels
         };
         double overlap = double.IsFinite(settings.LongShotOverlap) ? Math.Clamp(settings.LongShotOverlap, 0.35, 0.9) : 0.4;
-        double scrollPixels = Math.Clamp(desired, 1, Math.Max(1, Math.Floor(region.Height * (1 - overlap))));
-        var point = target?.Point ?? new WinPoint(region.Left + region.Width / 2, region.Top + region.Height / 2);
+        double scrollPixels = Math.Clamp(desired, 40, Math.Max(40, Math.Floor(region.Height * (1 - overlap))));
+        var point = target?.Point ?? new WinPoint(region.Left + region.Width / 2.0, region.Top + region.Height / 2.0);
         if (target != null)
         {
             try
             {
-                return await Task.Run(() => MoveScrollPattern(point, scrollPixels / region.Height)).WaitAsync(TimeSpan.FromSeconds(1.4));
+                bool ok = await Task.Run(() => MoveScrollPattern(point, scrollPixels / region.Height)).WaitAsync(TimeSpan.FromMilliseconds(900));
+                if (ok) return true;
             }
-            catch (TimeoutException)
+            catch (TimeoutException) { }
+            // Fall back to synthetic wheel if UIA ScrollPattern stopped responding.
+            target = null;
+        }
+
+        // SendInput(MOUSEEVENTF_WHEEL) works reliably across Chromium, Edge, WeChat, Electron, PDF, and Win32 windows.
+        int targetX = region.Left + region.Width / 2;
+        int targetY = region.Top + region.Height / 2;
+        var targetPoint = new Native.Point { X = targetX, Y = targetY };
+        if (OverPanel(targetPoint))
+            return false;
+
+        if (Native.GetCursorPos(out var cursor))
+        {
+            bool insideRegion = region.Contains(cursor.X, cursor.Y) && !OverPanel(cursor);
+            if (!insideRegion)
             {
-                return false;
+                if (autoCursorPositioned)
+                    return false; // User intentionally moved cursor away; pause cleanly instead of fighting them.
+                Native.SetCursorPos(targetX, targetY);
+                autoCursorPositioned = true;
+            }
+            else
+            {
+                autoCursorPositioned = true;
             }
         }
-        var position = new Native.Point { X = (int)point.X, Y = (int)point.Y };
-        if (OverPanel(position))
-            return false;
-        var handle = Native.WindowFromPoint(position);
-        if (handle == IntPtr.Zero)
-            return false;
-        // Wheel distances are application-specific; use fractional detents for short viewports.
-        int wheelDelta = Math.Clamp((int)Math.Round(scrollPixels), 30, 240);
-        int mouseData = -wheelDelta << 16;
-        int location = (position.X & 0xffff) | (position.Y << 16);
-        return Native.PostMessage(handle, 0x020A, new IntPtr(mouseData), new IntPtr(location));
+
+        // 120 = 1 standard mouse wheel detent (~100px in browsers). Scale proportionally to scrollPixels.
+        int wheelDelta = Math.Clamp((int)Math.Round(scrollPixels * 1.15), 90, 360);
+        var wheelInput = new Native.Input
+        {
+            Type = 0, // INPUT_MOUSE
+            Data = new Native.InputUnion
+            {
+                Mouse = new Native.MouseInput
+                {
+                    Flags = 0x0800, // MOUSEEVENTF_WHEEL
+                    MouseData = -wheelDelta,
+                    ExtraInfo = ScrollInput.AutomaticExtraInfo
+                }
+            }
+        };
+        return Native.SendInput(1, [wheelInput], Marshal.SizeOf<Native.Input>()) == 1;
     }
 
     private static bool MoveScrollPattern(WinPoint point, double fraction)
@@ -579,14 +723,17 @@ internal sealed class LongShotWindow : Window
         return false;
     }
 
-    private void PauseAutomatic(string? message)
+    private void PauseAutomatic(string? message, bool warning = false)
     {
         auto = false;
+        autoCursorPositioned = false;
         pendingAutomaticFrame = false;
         stationaryFrames = 0;
         autoScroll.Content = "自动滚动";
         if (message != null)
-            Status(message);
+            Status(message, warning);
+        else
+            UpdateIndicator(warning: false);
     }
 
     private void Complete()
@@ -704,18 +851,31 @@ internal sealed class LongShotWindow : Window
     {
         bool atBottom = scroll.ScrollableHeight - scroll.VerticalOffset < 3;
         image.Source = bitmap;
-        dimensions.Text = $"{width:N0} × {height:N0} 像素";
+        dimensions.Text = $"{width:N0} × {height:N0}";
         LayoutPreview();
         if (atBottom && stitcher?.AddedRows > 0)
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(scroll.ScrollToBottom));
+    }
+
+    private void UpdateSegmentBadge()
+    {
+        segmentBadgeText.Text = capturedSegments > 1 ? $"已拼 {capturedSegments} 屏" : "第 1 屏";
+    }
+
+    private void UpdateIndicator(bool warning)
+    {
+        uint rgb = warning ? 0xf59e0bu : auto ? 0x10b981u : 0x0a84ffu;
+        statusDot.Fill = SnapTheme.Brush(rgb);
+        frameOverlay?.SetState(auto, warning);
     }
 
     private void Status(string message, bool warning = false)
     {
         status.Text = message;
         status.Foreground = warning
-            ? SnapTheme.Brush(SnapTheme.IsDark ? 0xffc975u : 0x89550c)
+            ? SnapTheme.Brush(SnapTheme.IsDark ? 0xffc975u : 0x9a5b08u)
             : SnapPalette.For(SnapTheme.IsDark).Muted;
+        UpdateIndicator(warning);
     }
 
     private void PlaceWindow()
@@ -744,8 +904,8 @@ internal sealed class LongShotWindow : Window
             int right = Math.Max(left, work.Right - width - 12);
             int bottom = Math.Max(top, work.Bottom - height - 12);
             int alignedY = Math.Clamp(selection.Top, top, bottom);
-            if (selection.Right + 12 + width <= work.Right) Consider(selection.Right + 12, alignedY, width, height);
-            if (selection.Left - 12 - width >= work.Left) Consider(selection.Left - 12 - width, alignedY, width, height);
+            if (selection.Right + 16 + width <= work.Right) Consider(selection.Right + 16, alignedY, width, height);
+            if (selection.Left - 16 - width >= work.Left) Consider(selection.Left - 16 - width, alignedY, width, height);
             foreach (int x in new[] { right, left })
                 foreach (int y in new[] { bottom, top })
                     Consider(x, y, width, height);
@@ -755,20 +915,21 @@ internal sealed class LongShotWindow : Window
             var work = monitors[0].WorkingArea;
             double scale = Desktop.ScaleForMonitor(work);
             int minW = (int)Math.Ceiling(MinWidth * scale);
-            int rightSpace = work.Right - selection.Right - 24;
-            int leftSpace = selection.Left - work.Left - 24;
+            int rightSpace = work.Right - selection.Right - 28;
+            int leftSpace = selection.Left - work.Left - 28;
             int alignedY = Math.Clamp(selection.Top, work.Top + 12, Math.Max(work.Top + 12, work.Bottom - height - 12));
             if (rightSpace >= minW)
             {
-                Width = Math.Floor(Math.Min(width, rightSpace) / scale);
-                Desktop.Place(this, new PixelRect(selection.Right + 12, alignedY, Math.Min(width, rightSpace), height), keepSize: false);
+                int fitW = Math.Min(width, rightSpace);
+                Width = Math.Floor(fitW / scale);
+                Desktop.Place(this, new PixelRect(selection.Right + 16, alignedY, fitW, height), keepSize: false);
                 return;
             }
             if (leftSpace >= minW)
             {
                 int fitW = Math.Min(width, leftSpace);
                 Width = Math.Floor(fitW / scale);
-                Desktop.Place(this, new PixelRect(selection.Left - 12 - fitW, alignedY, fitW, height), keepSize: false);
+                Desktop.Place(this, new PixelRect(selection.Left - 16 - fitW, alignedY, fitW, height), keepSize: false);
                 return;
             }
         }
@@ -787,9 +948,16 @@ internal sealed class LongShotWindow : Window
 
     private bool OverPanel(WinPoint point) => OverPanel(new Native.Point { X = (int)point.X, Y = (int)point.Y });
 
-    private static WinButton Button(string label, Action action)
+    private static WinButton ActionButton(string label, Action action, double marginRight)
     {
-        var button = new WinButton { Content = label, Margin = new Thickness(4), Padding = new Thickness(7, 3, 7, 3) };
+        var button = new WinButton
+        {
+            Content = label,
+            Margin = new Thickness(0, 0, marginRight, 0),
+            Padding = new Thickness(9, 4, 9, 4),
+            FontSize = 12,
+            Cursor = Cursors.Hand
+        };
         button.Click += (_, _) => action();
         return button;
     }
@@ -798,13 +966,13 @@ internal sealed class LongShotWindow : Window
     {
         var panel = new StackPanel();
         var rows = SettingsLayout.Group(panel, "自动滚动");
-        SettingsLayout.Toggle(rows, "识别滚动区域后自动滚动", settings.LongShotAutoScroll, value =>
+        SettingsLayout.Toggle(rows, "开始长截图后自动滚动", settings.LongShotAutoScroll, value =>
         {
             settings.LongShotAutoScroll = value;
             settings.Save();
         });
-        SettingsLayout.Slider(rows, "滚动步长", 1, 10_000, settings.LongShotStepPixels, 1, v => settings.LongShotStepPixels = (int)v, settings.Save, " px");
-        SettingsLayout.Slider(rows, "滚动间隔", 300, 5000, settings.LongShotIntervalMilliseconds, 50, v => settings.LongShotIntervalMilliseconds = (int)v, settings.Save, " ms");
+        SettingsLayout.Slider(rows, "滚动步长", 40, 1000, Math.Clamp(settings.LongShotStepPixels, 40, 1000), 10, v => settings.LongShotStepPixels = (int)v, settings.Save, " px");
+        SettingsLayout.Slider(rows, "滚动间隔", 300, 3000, Math.Clamp(settings.LongShotIntervalMilliseconds, 300, 3000), 50, v => settings.LongShotIntervalMilliseconds = (int)v, settings.Save, " ms");
         SettingsLayout.Slider(rows, "保留重叠", 35, 90, Math.Round(100 * settings.LongShotOverlap), 1, v => settings.LongShotOverlap = v / 100d, settings.Save, "%");
         return panel;
     }
@@ -826,6 +994,50 @@ internal sealed class LongShotWindow : Window
             public readonly PixelRect Rectangle => PixelRect.FromLTRB(Left, Top, Right, Bottom);
         }
 
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct MouseInput
+        {
+            public int Dx;
+            public int Dy;
+            public int MouseData;
+            public uint Flags;
+            public uint Time;
+            public IntPtr ExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct KeybdInput
+        {
+            public ushort Vk;
+            public ushort Scan;
+            public uint Flags;
+            public uint Time;
+            public IntPtr ExtraInfo;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct HardwareInput
+        {
+            public uint Msg;
+            public ushort ParamL;
+            public ushort ParamH;
+        }
+
+        [StructLayout(LayoutKind.Explicit)]
+        internal struct InputUnion
+        {
+            [FieldOffset(0)] public MouseInput Mouse;
+            [FieldOffset(0)] public KeybdInput Keybd;
+            [FieldOffset(0)] public HardwareInput Hardware;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct Input
+        {
+            public uint Type;
+            public InputUnion Data;
+        }
+
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
         [DllImport("dwmapi.dll")]
@@ -837,10 +1049,10 @@ internal sealed class LongShotWindow : Window
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out Point point);
         [DllImport("user32.dll")]
-        public static extern short GetAsyncKeyState(int key);
+        public static extern bool SetCursorPos(int x, int y);
         [DllImport("user32.dll")]
-        public static extern IntPtr WindowFromPoint(Point point);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
-        public static extern bool PostMessage(IntPtr window, uint message, IntPtr wParam, IntPtr lParam);
+        public static extern short GetAsyncKeyState(int key);
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern uint SendInput(uint count, Input[] inputs, int size);
     }
 }

@@ -8,6 +8,8 @@ internal sealed class ScrollInput : IDisposable
 {
     private const int LowLevelMouse = 14;
     private const int MouseWheel = 0x020A;
+    private const uint InjectedFlag = 0x00000001;
+    internal static readonly IntPtr AutomaticExtraInfo = new(0x545341);
     private readonly HookProcedure procedure;
     private IntPtr hook;
 
@@ -18,12 +20,14 @@ internal sealed class ScrollInput : IDisposable
             if (code >= 0 && message == MouseWheel)
             {
                 var position = Marshal.PtrToStructure<PointerData>(data);
-                onScroll(new Point(position.X, position.Y));
+                if ((position.Flags & InjectedFlag) == 0 && position.ExtraInfo != AutomaticExtraInfo)
+                    onScroll(new Point(position.X, position.Y));
             }
             else if (code >= 0 && (message == 0x0201 || message == 0x0204 || message == 0x0207))
             {
                 var position = Marshal.PtrToStructure<PointerData>(data);
-                onClick(new Point(position.X, position.Y));
+                if ((position.Flags & InjectedFlag) == 0 && position.ExtraInfo != AutomaticExtraInfo)
+                    onClick(new Point(position.X, position.Y));
             }
             return CallNextHookEx(IntPtr.Zero, code, message, data);
         };
