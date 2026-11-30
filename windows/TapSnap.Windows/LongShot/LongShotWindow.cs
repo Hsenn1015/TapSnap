@@ -55,11 +55,12 @@ internal sealed class LongShotWindow : Window
     private int stationaryFrames;
     private DateTimeOffset nextAutoScroll;
     private DateTimeOffset settleUntil;
+    private DateTimeOffset lastManualScrollUtc;
     private bool pendingAutomaticFrame;
     private IntPtr hwnd;
 
     public LongShotWindow(PixelRect physicalRegion, Func<PixelRect, BitmapSource> capture, Action<BitmapSource> finish,
-                          Settings? settings = null)
+                          Settings? settings = null, BitmapSource? initialImage = null)
     {
         selection = physicalRegion;
         this.capture = capture;
@@ -67,9 +68,9 @@ internal sealed class LongShotWindow : Window
         this.settings = settings ?? new Settings();
         startAutomatically = this.settings.LongShotAutoScroll;
         Title = "正在截取长图";
-        Width = 430;
-        Height = 520;
-        MinWidth = 390;
+        Width = 360;
+        Height = 480;
+        MinWidth = 310;
         MinHeight = 240;
         Topmost = true;
         ShowActivated = false;
@@ -122,15 +123,15 @@ internal sealed class LongShotWindow : Window
         {
             hwnd = new WindowInteropHelper(this).Handle;
             PlaceWindow();
-            Desktop.Exclude(this);
         };
         Loaded += (_, _) =>
         {
             if (stitcher != null)
                 return;
+            PlaceWindow();
             try
             {
-                stitcher = new ScrollStitcher(ReadFrame());
+                stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync());
                 UpdatePreview(ToBitmap(stitcher.Preview()), stitcher.Width, stitcher.Height);
                 input = new ScrollInput(
                     point => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => UserScrolled(point))),
@@ -139,6 +140,11 @@ internal sealed class LongShotWindow : Window
                         if (auto && !OverPanel(point)) PauseAutomatic("检测到鼠标操作，自动滚动已暂停。");
                     })));
                 timer.Start();
+                if (startAutomatically)
+                {
+                    var center = new WinPoint(selection.Left + selection.Width / 2.0, selection.Top + selection.Height / 2.0);
+                    _ = ResolveViewport(center, triggeredByUserScroll: false);
+                }
             }
             catch (Exception error)
             {
@@ -178,7 +184,7 @@ internal sealed class LongShotWindow : Window
         {
             if (input?.IsAvailable != true && !attemptedResolution && Native.GetCursorPos(out var position) &&
                 selection.Contains(position.X, position.Y) && !OverPanel(position))
-                await ResolveViewport(new WinPoint(position.X, position.Y));
+                await ResolveViewport(new WinPoint(position.X, position.Y), triggeredByUserScroll: false);
             return;
         }
 
@@ -218,14 +224,33 @@ internal sealed class LongShotWindow : Window
                 }
             }
 
-            var frame = ReadFrame();
-            var result = await Task.Run(() =>
+            bool overlaps = OverlapsSelection();
+            if (overlaps && !auto && (DateTimeOffset.UtcNow - lastManualScrollUtc) > TimeSpan.FromMilliseconds(1200))
+                return;
+
+            (ScrollAppendStatus outcome, BitmapSource? preview) result;
+            if (overlaps)
             {
-                var outcome = activeStitcher.Append(frame);
-                var preview = outcome == ScrollAppendStatus.Added
-                    ? ToBitmap(activeStitcher.Preview()) : null;
-                return (outcome, preview);
-            });
+                var frame = ReadFrameSync();
+                result = await Task.Run(() =>
+                {
+                    var outcome = activeStitcher.Append(frame);
+                    var preview = outcome == ScrollAppendStatus.Added
+                        ? ToBitmap(activeStitcher.Preview()) : null;
+                    return (outcome, preview);
+                });
+            }
+            else
+            {
+                result = await Task.Run(() =>
+                {
+                    var frame = ToScrollFrame(capture(selection));
+                    var outcome = activeStitcher.Append(frame);
+                    var preview = outcome == ScrollAppendStatus.Added
+                        ? ToBitmap(activeStitcher.Preview()) : null;
+                    return (outcome, preview);
+                });
+            }
             if (finished)
                 return;
             if (finalizing)
@@ -248,7 +273,9 @@ internal sealed class LongShotWindow : Window
                     {
                         pendingAutomaticFrame = false;
                         if (++stationaryFrames >= 3)
-                            PauseAutomatic("页面已停止移动，可完成截图。");
+                            PauseAutomatic(activeStitcher.AddedRows > 0
+                                ? "页面已停止移动，可完成截图。"
+                                : "未能自动滚动当前页面，请手动向下滚动。");
                     }
                     break;
                 case ScrollAppendStatus.Reversed:
@@ -283,6 +310,8 @@ internal sealed class LongShotWindow : Window
     {
         if (finished || finalizing || !selection.Contains((int)point.X, (int)point.Y) || OverPanel(point))
             return;
+        lastManualScrollUtc = DateTimeOffset.UtcNow;
+        startAutomatically = false;
         if (auto) PauseAutomatic("已切换为手动滚动。");
         if (viewport is { } region && !region.Contains((int)point.X, (int)point.Y) && stitcher?.AddedRows > 0)
         {
@@ -290,48 +319,57 @@ internal sealed class LongShotWindow : Window
             Complete();
         }
         else if (viewport == null && !resolving && !attemptedResolution)
-            await ResolveViewport(point);
+            await ResolveViewport(point, triggeredByUserScroll: true);
     }
 
-    private async Task ResolveViewport(WinPoint point)
+    private async Task ResolveViewport(WinPoint point, bool triggeredByUserScroll)
     {
         resolving = true;
         attemptedResolution = true;
         try
         {
             Status("正在识别滚动区域…");
-            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromSeconds(1.4));
+            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromMilliseconds(800));
             if (finished || finalizing)
                 return;
+            bool allowAuto = !triggeredByUserScroll && startAutomatically;
             if (target is { } found)
-                ConfigureViewport(found.Bounds);
+                ConfigureViewport(found.Bounds, allowAutoScroll: allowAuto);
             else
-            {
-                timer.Stop();
-                Status("可以手动指定页面中会滚动的区域。");
-            }
+                UseOriginalSelection(allowAutoScroll: allowAuto);
         }
         catch (TimeoutException)
         {
-            if (!finished)
-            {
-                timer.Stop();
-                Status("识别超时，请点「滚动区域…」手动指定。");
-            }
+            if (!finished && !finalizing)
+                UseOriginalSelection(allowAutoScroll: !triggeredByUserScroll && startAutomatically);
         }
-        catch (Exception error)
+        catch (Exception)
         {
-            if (!finished)
-            {
-                timer.Stop();
-                Status($"无法识别滚动区域：{error.Message}。请手动指定。", warning: true);
-            }
+            if (!finished && !finalizing)
+                UseOriginalSelection(allowAutoScroll: !triggeredByUserScroll && startAutomatically);
         }
         finally
         {
             resolving = false;
         }
-        if (!finished && !finalizing && target is null && viewport is null) SelectViewport();
+    }
+
+    private void UseOriginalSelection(bool allowAutoScroll)
+    {
+        target = null;
+        viewport = selection;
+        stitcher!.SetViewport(new PixelRect(0, 0, selection.Width, selection.Height));
+        LayoutPreview();
+        timer.Start();
+        if (allowAutoScroll)
+        {
+            startAutomatically = false;
+            ToggleAutomatic();
+        }
+        else
+        {
+            Status("已沿用原选区，请继续向下滚动。");
+        }
     }
 
     private ScrollTarget? FindScrollTarget(WinPoint point)
@@ -423,15 +461,15 @@ internal sealed class LongShotWindow : Window
         {
             part.Offset(selection.X, selection.Y);
             target = null;
-            ConfigureViewport(part);
+            ConfigureViewport(part, allowAutoScroll: startAutomatically);
         }
         else if (viewport != null)
             timer.Start();
         else
-            Close();
+            Status("可直接在正文上滚动，或再点「滚动区域…」。");
     }
 
-    private void ConfigureViewport(PixelRect region)
+    private void ConfigureViewport(PixelRect region, bool allowAutoScroll)
     {
         var part = region;
         part.Offset(-selection.X, -selection.Y);
@@ -440,7 +478,7 @@ internal sealed class LongShotWindow : Window
         Status("向下滚动，结束时点击「完成」。");
         LayoutPreview();
         timer.Start();
-        if (startAutomatically)
+        if (allowAutoScroll)
         {
             startAutomatically = false;
             ToggleAutomatic();
@@ -585,11 +623,20 @@ internal sealed class LongShotWindow : Window
         }
     }
 
-    private ScrollFrame ReadFrame()
+    private bool OverlapsSelection() =>
+        Native.IsWindowVisible(hwnd) && VisibleWindowBounds() is { } live && live.IntersectsWith(selection);
+
+    private PixelRect? VisibleWindowBounds()
     {
-        // A GDI capture can show a black area under an excluded overlapping window.
-        bool hide = Native.IsWindowVisible(hwnd) && Native.GetWindowRect(hwnd, out var live) &&
-                    live.Rectangle.IntersectsWith(selection);
+        if (hwnd == IntPtr.Zero) return null;
+        if (Native.DwmGetWindowAttribute(hwnd, 9, out var dwm, Marshal.SizeOf<Native.Rect>()) == 0)
+            return dwm.Rectangle;
+        return Native.GetWindowRect(hwnd, out var rect) ? rect.Rectangle : null;
+    }
+
+    private ScrollFrame ReadFrameSync()
+    {
+        bool hide = OverlapsSelection();
         if (hide)
         {
             Native.ShowWindow(hwnd, 0);
@@ -597,22 +644,33 @@ internal sealed class LongShotWindow : Window
         }
         try
         {
-            var bitmap = capture(selection);
-            if (bitmap.Format != PixelFormats.Bgra32)
-                bitmap = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
-            if ((long)bitmap.PixelWidth * bitmap.PixelHeight > 64_000_000)
-                throw new InvalidOperationException("选区超过 6400 万像素。");
-
-            var frame = new ScrollFrame(bitmap.PixelWidth, bitmap.PixelHeight,
-                new byte[checked(bitmap.PixelWidth * bitmap.PixelHeight * 4)]);
-            bitmap.CopyPixels(frame.Pixels, frame.Stride, 0);
-            return frame;
+            return ToScrollFrame(capture(selection));
         }
         finally
         {
             if (hide)
                 Native.ShowWindow(hwnd, 4);
         }
+    }
+
+    private static ScrollFrame ToScrollFrame(BitmapSource bitmap)
+    {
+        if ((long)bitmap.PixelWidth * bitmap.PixelHeight > 64_000_000)
+            throw new InvalidOperationException("选区超过 6400 万像素。");
+        bool isBgr32 = bitmap.Format == PixelFormats.Bgr32;
+        if (!isBgr32 && bitmap.Format != PixelFormats.Bgra32)
+            bitmap = new FormatConvertedBitmap(bitmap, PixelFormats.Bgra32, null, 0);
+
+        var frame = new ScrollFrame(bitmap.PixelWidth, bitmap.PixelHeight,
+            new byte[checked(bitmap.PixelWidth * bitmap.PixelHeight * 4)]);
+        bitmap.CopyPixels(frame.Pixels, frame.Stride, 0);
+        if (isBgr32)
+        {
+            var pixels = frame.Pixels;
+            for (int i = 3; i < pixels.Length; i += 4)
+                pixels[i] = 255;
+        }
+        return frame;
     }
 
     private static BitmapSource ToBitmap(ScrollFrame frame)
@@ -662,30 +720,57 @@ internal sealed class LongShotWindow : Window
 
     private void PlaceWindow()
     {
-        if (!Native.GetWindowRect(hwnd, out var frame))
+        if (VisibleWindowBounds() is not { Width: > 0, Height: > 0 } frame)
             return;
-        int width = frame.Rectangle.Width;
-        int height = frame.Rectangle.Height;
+        int width = frame.Width;
+        int height = frame.Height;
         PixelRect best = default;
         long minOverlap = long.MaxValue;
-        var monitors = System.Windows.Forms.Screen.AllScreens.OrderByDescending(screen => Overlap(screen.Bounds, selection));
+        var monitors = System.Windows.Forms.Screen.AllScreens.OrderByDescending(screen => Overlap(screen.Bounds, selection)).ToArray();
+        void Consider(int x, int y, int w, int h)
+        {
+            var candidate = new PixelRect(x, y, w, h);
+            long area = Overlap(candidate, selection);
+            if (area < minOverlap)
+            {
+                minOverlap = area;
+                best = candidate;
+            }
+        }
         foreach (var monitor in monitors)
         {
             var work = monitor.WorkingArea;
             int left = work.Left + 12, top = work.Top + 12;
             int right = Math.Max(left, work.Right - width - 12);
             int bottom = Math.Max(top, work.Bottom - height - 12);
+            int alignedY = Math.Clamp(selection.Top, top, bottom);
+            if (selection.Right + 12 + width <= work.Right) Consider(selection.Right + 12, alignedY, width, height);
+            if (selection.Left - 12 - width >= work.Left) Consider(selection.Left - 12 - width, alignedY, width, height);
             foreach (int x in new[] { right, left })
                 foreach (int y in new[] { bottom, top })
-                {
-                    var candidate = new PixelRect(x, y, width, height);
-                    long area = Overlap(candidate, selection);
-                    if (area < minOverlap)
-                    {
-                        minOverlap = area;
-                        best = candidate;
-                    }
-                }
+                    Consider(x, y, width, height);
+        }
+        if (minOverlap > 0 && monitors.Length > 0)
+        {
+            var work = monitors[0].WorkingArea;
+            double scale = Desktop.ScaleForMonitor(work);
+            int minW = (int)Math.Ceiling(MinWidth * scale);
+            int rightSpace = work.Right - selection.Right - 24;
+            int leftSpace = selection.Left - work.Left - 24;
+            int alignedY = Math.Clamp(selection.Top, work.Top + 12, Math.Max(work.Top + 12, work.Bottom - height - 12));
+            if (rightSpace >= minW)
+            {
+                Width = Math.Floor(Math.Min(width, rightSpace) / scale);
+                Desktop.Place(this, new PixelRect(selection.Right + 12, alignedY, Math.Min(width, rightSpace), height), keepSize: false);
+                return;
+            }
+            if (leftSpace >= minW)
+            {
+                int fitW = Math.Min(width, leftSpace);
+                Width = Math.Floor(fitW / scale);
+                Desktop.Place(this, new PixelRect(selection.Left - 12 - fitW, alignedY, fitW, height), keepSize: false);
+                return;
+            }
         }
         if (minOverlap != long.MaxValue)
             Desktop.Place(this, best, keepSize: true);
@@ -743,6 +828,8 @@ internal sealed class LongShotWindow : Window
 
         [DllImport("user32.dll")]
         public static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+        [DllImport("dwmapi.dll")]
+        public static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect result, int size);
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr window, int command);
         [DllImport("user32.dll")]

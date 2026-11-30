@@ -52,8 +52,15 @@ internal sealed class ScrollViewportPicker : Window
         canvas.ClipToBounds = true;
         canvas.Background = Brushes.White;
         canvas.Children.Add(image);
+        var scrim = new WinShape { Fill = new SolidColorBrush(Color.FromArgb(68, 12, 16, 24)), IsHitTestVisible = false };
+        canvas.Children.Add(scrim);
         canvas.Children.Add(selectionBox);
         canvas.Children.Add(outline);
+        SizeChanged += (_, _) =>
+        {
+            scrim.Width = ActualWidth;
+            scrim.Height = ActualHeight;
+        };
         canvas.MouseLeftButtonDown += (_, e) =>
         {
             if (canvas.CaptureMouse())
