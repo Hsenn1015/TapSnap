@@ -68,7 +68,7 @@ internal static class PinShadowCatalog
     }
 }
 
-internal sealed record PinPreferences(bool DoubleClickToClose = false, bool Shadow = true, bool Snap = true,
+internal sealed record PinPreferences(bool DoubleClickToClose = true, bool Shadow = true, bool Snap = true,
     bool HideInFullscreen = false, bool DefaultTopmost = true, double DefaultOpacity = 1,
     string ShadowStyle = "极光环境柔晕", double ShadowIntensity = 1.0, double ShadowSpread = 1.0);
 
@@ -170,7 +170,7 @@ internal sealed class PinManager
             preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes, SourceText: sourceText);
         if (bytes <= MaximumContentBytes) Images.Save(image, PathFor(item.Id));
         MakeRoom(bytes);
-        Show(item, image);
+        Show(item, image, activate: true);
         Save();
     }
 
@@ -195,7 +195,7 @@ internal sealed class PinManager
         }
         closed.RemoveAt(0);
         MakeRoom(info.ContentBytes);
-        Show(info with { ClickThrough = false }, image);
+        Show(info with { ClickThrough = false }, image, activate: true);
         allHidden = false;
         hiddenGroups.Remove(info.Group);
         RefreshVisibility();
@@ -296,7 +296,7 @@ internal sealed class PinManager
         window.Show();
     }
 
-    private void Show(PinInfo info, BitmapSource image)
+    private void Show(PinInfo info, BitmapSource image, bool activate = false)
     {
         var pin = new PinWindow(info, image, preferences, style =>
             SetPreferences(preferences with { Shadow = true, ShadowStyle = style }));
@@ -312,7 +312,15 @@ internal sealed class PinManager
             while (closed.Count > 20) RemoveOldestClosed();
             Save();
         };
-        if (ShouldShow(pin)) pin.Show();
+        if (ShouldShow(pin))
+        {
+            pin.Show();
+            if (activate && !info.ClickThrough)
+            {
+                pin.Activate();
+                Keyboard.Focus(pin);
+            }
+        }
     }
 
     public void Shutdown()
@@ -540,6 +548,7 @@ internal sealed class PinWindow : Window
         MinWidth = MinHeight = 32;
         ShowInTaskbar = false;
         ShowActivated = false;
+        Focusable = true;
         WindowStyle = WindowStyle.None;
         AllowsTransparency = true;
         Background = Brushes.Transparent;
@@ -560,8 +569,11 @@ internal sealed class PinWindow : Window
             Desktop.Exclude(this);
             if (Info.ClickThrough) ApplyClickThrough(true);
         };
+        Activated += (_, _) => Keyboard.Focus(this);
         MouseLeftButtonDown += (_, e) =>
         {
+            Activate();
+            Keyboard.Focus(this);
             if (e.ClickCount == 2 && this.preferences.DoubleClickToClose) { Close(); return; }
             DragMove();
             var hwnd = new WindowInteropHelper(this).Handle;
@@ -611,6 +623,12 @@ internal sealed class PinWindow : Window
         }
         PreviewKeyDown += (_, e) =>
         {
+            if (e.Key is Key.Escape or Key.Delete or Key.Back)
+            {
+                e.Handled = true;
+                Close();
+                return;
+            }
             if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
             {
                 e.Handled = true;

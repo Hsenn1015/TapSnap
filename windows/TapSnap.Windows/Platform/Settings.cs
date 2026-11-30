@@ -27,6 +27,7 @@ internal sealed class Settings
     public bool SaveAfterConfirm { get; set; }
     public bool ShutterSound { get; set; } = true;
     public bool DarkTheme { get; set; } = true;
+    public string? LastSettingsSection { get; set; }
     public bool PreferPriorityHotkeys { get; set; }
     public double DefaultLineWidth { get; set; } = 3;
     public double DefaultFontSize { get; set; } = 14;

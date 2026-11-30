@@ -439,7 +439,9 @@ final class PinHistoryPersistenceTests: XCTestCase {
 
     func testDoubleClickOnlyClosesWhenEnabled() throws {
         _ = NSApplication.shared
+        XCTAssertTrue(Settings.Pin().doubleClickToClose)
         let view = PinImageView(item: PinItem(image: image(), frame: CGRect(x: 0, y: 0, width: 8, height: 8)))
+        XCTAssertTrue(view.doubleClickToClose)
         var closes = 0
         view.onClose = { closes += 1 }
         let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: .zero, modifierFlags: [],

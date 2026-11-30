@@ -575,7 +575,7 @@ public struct Settings: Codable, Hashable, Sendable {
     public struct Pin: Codable, Hashable, Sendable {
         public var defaultOpacity = 1.0
         public var alwaysOnTop = true
-        public var doubleClickToClose = false
+        public var doubleClickToClose = true
         public var showShadow = true
         public var snapToEdges = true
         private var shadowStyleRaw: String?

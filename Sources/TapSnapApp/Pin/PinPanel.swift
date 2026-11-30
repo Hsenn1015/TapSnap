@@ -109,7 +109,7 @@ final class PinImageView: NSView {
     var groupChoices: (() -> [String])?
     var shadowStyleChoice: (() -> PinShadowStyle?)?
     var onSelectShadowStyle: ((PinShadowStyle?) -> Void)?
-    var doubleClickToClose = false
+    var doubleClickToClose = true
 
     init(item: PinItem) {
         self.item = item

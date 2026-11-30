@@ -13,7 +13,7 @@ namespace TapSnap.Windows;
 
 internal static class ToolbarGlyph
 {
-    public static FrameworkElement Make(string symbol, double size = 15)
+    public static FrameworkElement Make(string symbol, double size = 15, Brush? foreground = null)
     {
         string outline = symbol switch
         {
@@ -64,15 +64,26 @@ internal static class ToolbarGlyph
             _ => string.Empty
         };
         if (outline.Length == 0)
-            return new TextBlock { Text = symbol, HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center, FontSize = size - 1 };
+        {
+            var text = new TextBlock
+            {
+                Text = symbol, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center, FontSize = Math.Max(9, size - 1),
+                FontWeight = foreground is not null ? FontWeights.SemiBold : FontWeights.Normal
+            };
+            if (foreground is not null) text.Foreground = foreground;
+            return text;
+        }
         var path = new Path
         {
-            Data = Geometry.Parse(outline), StrokeThickness = 1.35, StrokeStartLineCap = PenLineCap.Round,
+            Data = Geometry.Parse(outline), StrokeThickness = foreground is not null ? 1.55 : 1.35, StrokeStartLineCap = PenLineCap.Round,
             StrokeEndLineCap = PenLineCap.Round, StrokeLineJoin = PenLineJoin.Round, IsHitTestVisible = false
         };
-        path.SetBinding(Shape.StrokeProperty, new Binding("Foreground") { RelativeSource = new RelativeSource(
-            RelativeSourceMode.FindAncestor, typeof(Control), 1) });
+        if (foreground is not null)
+            path.Stroke = foreground;
+        else
+            path.SetBinding(Shape.StrokeProperty, new Binding("Foreground") { RelativeSource = new RelativeSource(
+                RelativeSourceMode.FindAncestor, typeof(Control), 1) });
         if (symbol == "▦") path.SetBinding(Shape.FillProperty, new Binding("Stroke") { Source = path });
         var viewport = new Canvas { Width = 16, Height = 16, IsHitTestVisible = false };
         if (symbol is "◐" or "●")

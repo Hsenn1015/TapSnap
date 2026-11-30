@@ -748,9 +748,10 @@ internal sealed class TapSnapHost : IDisposable
         if (settingsWindow != null) { settingsWindow.Activate(); return; }
         var window = new Window
         {
-            Title = "TapSnap 设置", Width = 640, Height = 492, MinWidth = 610, MinHeight = 380,
+            Title = "TapSnap 设置", Width = 760, Height = 580, MinWidth = 680, MinHeight = 480,
             WindowStartupLocation = WindowStartupLocation.CenterScreen, UseLayoutRounding = true
         };
+        window.SetResourceReference(Control.BackgroundProperty, "Snap.SettingsCanvas");
         SnapTheme.StyleWindow(window);
         var settingsLifetime = new CancellationTokenSource();
         settingsWindow = window;
@@ -760,20 +761,19 @@ internal sealed class TapSnapHost : IDisposable
             settingsLifetime.Cancel();
             settingsLifetime.Dispose();
         };
+
         var layout = new DockPanel();
-        var navigation = new ListBox
-        {
-            Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(8, 10, 8, 10),
-            HorizontalContentAlignment = HorizontalAlignment.Stretch
-        };
-        var sidebar = new Border { Width = 169, Child = navigation, BorderThickness = new Thickness(0, 0, 1, 0) };
-        sidebar.SetResourceReference(Border.BackgroundProperty, "Snap.Sidebar");
-        sidebar.SetResourceReference(Border.BorderBrushProperty, "Snap.Border");
+        var sidebarDock = new DockPanel();
+        var sidebar = new Border { Width = 196, Child = sidebarDock, BorderThickness = new Thickness(0, 0, 1, 0) };
+        sidebar.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsSidebar");
+        sidebar.SetResourceReference(Border.BorderBrushProperty, "Snap.SettingsCardBorder");
         DockPanel.SetDock(sidebar, Dock.Left);
         layout.Children.Add(sidebar);
         var page = new ContentControl();
+        page.SetResourceReference(Control.BackgroundProperty, "Snap.SettingsCanvas");
         layout.Children.Add(page);
         window.Content = layout;
+
         var general = new StackPanel();
         var keys = new StackPanel();
         var recordOptions = new StackPanel();
@@ -783,33 +783,158 @@ internal sealed class TapSnapHost : IDisposable
         var privacy = new StackPanel();
         var pin = new StackPanel();
         var about = new StackPanel();
-        var pages = new (string Title, string Icon, FrameworkElement Content)[]
-        {
-            ("通用", "settings", general), ("截图", "⌗", captureOptions), ("截图翻译", "译", translationPage),
-            ("隐私打码", "shield", privacy), ("贴图", "pin", pin), ("标注", "✎", annotation),
-            ("录屏", "●", recordOptions), ("长截图", "↕", LongShotWindow.SettingsContent(settings)),
-            ("快捷键", "keyboard", keys), ("关于", "info", about)
-        };
-        var views = new List<ScrollViewer>();
-        foreach (var (title, icon, content) in pages)
-        {
-            var label = new StackPanel { Orientation = Orientation.Horizontal };
-            label.Children.Add(ToolbarGlyph.Make(icon, 14));
-            label.Children.Add(new TextBlock { Text = title, Margin = new Thickness(9, 0, 0, 0) });
-            var entry = new ListBoxItem { Content = label };
-            entry.SetResourceReference(FrameworkElement.StyleProperty, "SnapNavigationItem");
-            AutomationProperties.SetName(entry, title);
-            navigation.Items.Add(entry);
+        var longShot = LongShotWindow.SettingsContent(settings);
 
-            var view = new StackPanel { Margin = new Thickness(20) };
-            view.Children.Add(new TextBlock { Text = title, FontSize = 15, FontWeight = FontWeights.SemiBold,
-                Margin = new Thickness(0, 0, 0, 18) });
-            view.Children.Add(content);
-            views.Add(new ScrollViewer { Content = view, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
-        }
-        navigation.SelectionChanged += (_, _) =>
+        var sectionDefs = new Dictionary<string, (string Title, string Subtitle, string Icon, uint TopRgb, uint BottomRgb, FrameworkElement Content)>
         {
-            if (navigation.SelectedIndex >= 0) page.Content = views[navigation.SelectedIndex];
+            ["general"] = ("通用", "外观主题、悬浮入口与演示录屏模式", "settings", 0x478ffcu, 0x246bf2u, general),
+            ["shortcut"] = ("快捷键", "点击录制即可自定义全局与操作快捷键", "keyboard", 0x6e70f5u, 0x4f47e3u, keys),
+            ["capture"] = ("截图", "框选工具栏、选区边框风格与默认输出", "⌗", 0x14abf2u, 0x0580dbu, captureOptions),
+            ["annotate"] = ("标注", "画笔线宽、文字字号与马赛克默认参数", "✎", 0x9e61f7u, 0x7a3be8u, annotation),
+            ["pin"] = ("贴图", "贴图阴影质感、窗口行为与不透明度", "pin", 0xfaa324u, 0xe6750fu, pin),
+            ["longShot"] = ("长截图", "自动滚动节奏与长图拼接重叠比例", "↕", 0x1cbda8u, 0x0d948au, longShot),
+            ["record"] = ("录屏", "录屏帧率、鼠标动效与音频录制", "●", 0xf55257u, 0xd92938u, recordOptions),
+            ["translation"] = ("截图翻译", "翻译服务引擎、目标语言与秒译卡片样式", "译", 0x12b8d9u, 0x2678f0u, translationPage),
+            ["privacy"] = ("隐私打码", "本机脱敏规则、AI 补查与打码外观", "shield", 0x1fbf82u, 0x0d9666u, privacy),
+            ["about"] = ("关于", "版本信息与使用指南", "info", 0x78879eu, 0x54637au, about)
+        };
+        var groups = new (string? Header, string[] Items)[]
+        {
+            (null, ["general", "shortcut"]),
+            ("截图", ["capture", "annotate", "pin", "longShot"]),
+            ("录屏", ["record"]),
+            ("智能", ["translation", "privacy"])
+        };
+
+        var views = new Dictionary<string, FrameworkElement>();
+        var navButtons = new Dictionary<string, RadioButton>();
+        var shortcutIds = new List<string>();
+        bool selectingSection = false;
+
+        void SelectSection(string id, bool saveSelection = true)
+        {
+            if (!views.ContainsKey(id)) id = "general";
+            selectingSection = true;
+            page.Content = views[id];
+            if (navButtons.TryGetValue(id, out var radio)) radio.IsChecked = true;
+            selectingSection = false;
+            if (saveSelection && settings.LastSettingsSection != id)
+            {
+                settings.LastSettingsSection = id;
+                settings.Save();
+            }
+        }
+
+        RadioButton CreateNavItem(string id, int shortcutIndex = 0)
+        {
+            var def = sectionDefs[id];
+            var body = new StackPanel { Margin = new Thickness(24, 20, 24, 24) };
+            body.Children.Add(def.Content);
+            var scroll = new ScrollViewer { Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+            var pageDock = new DockPanel();
+            var header = SettingsLayout.PageHeader(def.Icon, def.TopRgb, def.BottomRgb, def.Title, def.Subtitle);
+            DockPanel.SetDock(header, Dock.Top);
+            pageDock.Children.Add(header);
+            pageDock.Children.Add(scroll);
+            views[id] = pageDock;
+
+            var label = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            label.Children.Add(SettingsLayout.IconBadge(def.Icon, def.TopRgb, def.BottomRgb, 21));
+            label.Children.Add(new TextBlock
+            {
+                Text = def.Title,
+                Margin = new Thickness(9, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var entry = new RadioButton
+            {
+                GroupName = "TapSnapSettingsSection",
+                Content = label,
+                ToolTip = shortcutIndex > 0 ? $"{def.Title}（Ctrl+{shortcutIndex}）" : def.Title
+            };
+            entry.SetResourceReference(FrameworkElement.StyleProperty, "SnapNavigationRadio");
+            AutomationProperties.SetName(entry, def.Title);
+            entry.Checked += (_, _) => { if (!selectingSection) SelectSection(id); };
+            navButtons[id] = entry;
+            return entry;
+        }
+
+        var bottomSection = new StackPanel { Margin = new Thickness(10, 0, 10, 10) };
+        var bottomDivider = new Border { Height = 1, Margin = new Thickness(2, 0, 2, 10) };
+        bottomDivider.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsCardBorder");
+        bottomSection.Children.Add(bottomDivider);
+        bottomSection.Children.Add(CreateNavItem("about"));
+
+        var asm = System.Reflection.Assembly.GetExecutingAssembly();
+        var infoVersion = System.Reflection.CustomAttributeExtensions
+            .GetCustomAttribute<System.Reflection.AssemblyInformationalVersionAttribute>(asm)?
+            .InformationalVersion;
+        string rawVersion = !string.IsNullOrWhiteSpace(infoVersion)
+            ? infoVersion.Split('+')[0]
+            : (asm.GetName().Version is { } v ? $"{v.Major}.{v.Minor}.{v.Build}" : "0.2");
+        string versionText = rawVersion.StartsWith('v') ? rawVersion : $"v{rawVersion}";
+
+        var footer = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Margin = new Thickness(10, 6, 10, 0),
+            Opacity = 0.75
+        };
+        var footerName = new TextBlock { Text = "TapSnap", FontSize = 10.5, FontWeight = FontWeights.Medium, Margin = new Thickness(0, 0, 6, 0) };
+        footerName.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        var footerVer = new TextBlock { Text = versionText, FontSize = 10.5 };
+        footerVer.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        footer.Children.Add(footerName);
+        footer.Children.Add(footerVer);
+        bottomSection.Children.Add(footer);
+        DockPanel.SetDock(bottomSection, Dock.Bottom);
+        sidebarDock.Children.Add(bottomSection);
+
+        var navList = new StackPanel { Margin = new Thickness(10, 12, 10, 8) };
+        foreach (var (groupHeader, items) in groups)
+        {
+            if (groupHeader is not null)
+            {
+                var heading = new TextBlock
+                {
+                    Text = groupHeader,
+                    FontSize = 11,
+                    FontWeight = FontWeights.Medium,
+                    Margin = new Thickness(10, 11, 10, 4),
+                    Opacity = 0.85
+                };
+                heading.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+                navList.Children.Add(heading);
+            }
+            foreach (var id in items)
+            {
+                shortcutIds.Add(id);
+                navList.Children.Add(CreateNavItem(id, shortcutIds.Count));
+            }
+        }
+        sidebarDock.Children.Add(new ScrollViewer { Content = navList, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+
+        window.PreviewKeyDown += (_, e) =>
+        {
+            if (System.Windows.Input.Keyboard.Modifiers != System.Windows.Input.ModifierKeys.Control) return;
+            int digit = e.Key switch
+            {
+                System.Windows.Input.Key.D1 => 1,
+                System.Windows.Input.Key.D2 => 2,
+                System.Windows.Input.Key.D3 => 3,
+                System.Windows.Input.Key.D4 => 4,
+                System.Windows.Input.Key.D5 => 5,
+                System.Windows.Input.Key.D6 => 6,
+                System.Windows.Input.Key.D7 => 7,
+                System.Windows.Input.Key.D8 => 8,
+                System.Windows.Input.Key.D9 => 9,
+                _ => 0
+            };
+            if (digit >= 1 && digit <= shortcutIds.Count)
+            {
+                e.Handled = true;
+                SelectSection(shortcutIds[digit - 1]);
+            }
         };
 
         void Option(Panel group, string title, bool enabled, Action<bool> change, string? subtitle = null)
@@ -913,7 +1038,7 @@ internal sealed class TapSnapHost : IDisposable
         SettingsLayout.Row(borders, "边框风格", borderStyleBox);
         SettingsLayout.Row(borders, "动态效果", borderMotionBox);
         SettingsLayout.Row(borders, "主题配色", borderPaletteBox);
-        borders.Children.Add(new Border { Child = sample, Margin = new Thickness(13, 4, 13, 12) });
+        borders.Children.Add(new Border { Child = sample, Margin = new Thickness(16, 4, 16, 14) });
         var behavior = SettingsLayout.Group(captureOptions, "行为");
         Option(behavior, "截图时隐藏桌面图标", settings.HideDesktopIcons, v => settings.HideDesktopIcons = v);
         Option(behavior, "播放快门声", settings.ShutterSound, v => settings.ShutterSound = v);
@@ -925,7 +1050,7 @@ internal sealed class TapSnapHost : IDisposable
         var output = SettingsLayout.Group(captureOptions, "输出");
         var namingPreview = new TextBlock
         {
-            FontSize = 11, Margin = new Thickness(13, 0, 13, 10), TextWrapping = TextWrapping.Wrap
+            FontSize = 11.5, Margin = new Thickness(16, 0, 16, 12), TextWrapping = TextWrapping.Wrap
         };
         namingPreview.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
         void UpdateNamingPreview() =>
@@ -1039,9 +1164,9 @@ internal sealed class TapSnapHost : IDisposable
         effectsGroup.Children.Add(new Border
         {
             Child = mousePreview,
-            CornerRadius = new CornerRadius(6),
+            CornerRadius = new CornerRadius(8),
             ClipToBounds = true,
-            Margin = new Thickness(13, 4, 13, 12)
+            Margin = new Thickness(16, 4, 16, 14)
         });
 
         var audio = SettingsLayout.Group(recordOptions, "声音");
@@ -1053,6 +1178,9 @@ internal sealed class TapSnapHost : IDisposable
         SettingsLayout.Row(SettingsLayout.Group(pin, "分组"), "贴图分组", RecordingWindow.Button("管理…", pins.Groups));
         pin.Children.Add(pins.PreferencesContent());
         var product = SettingsLayout.Group(about, "TapSnap");
+        var versionBadge = new TextBlock { Text = versionText, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+        versionBadge.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        SettingsLayout.Row(product, "当前版本", versionBadge);
         SettingsLayout.Row(product, "使用指南", RecordingWindow.Button("打开…", ShowGuide));
         SettingsLayout.Row(product, "桌面截图", RecordingWindow.Button("检查权限", CheckCapture));
 
@@ -1131,7 +1259,7 @@ internal sealed class TapSnapHost : IDisposable
                 editor.ApplyOperationHotkeys(settings.OperationHotkeys);
         }
         Refresh();
-        navigation.SelectedIndex = 0;
+        SelectSection(settings.LastSettingsSection ?? "general", saveSelection: false);
         window.Show();
     }
 

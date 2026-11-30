@@ -27,30 +27,31 @@
         </Setter>
     </Style>
     <Style TargetType="Button">
-        <Setter Property="Background" Value="{DynamicResource Snap.Panel}"/>
+        <Setter Property="Background" Value="{DynamicResource Snap.SettingsCard}"/>
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource Snap.Border}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Snap.SettingsCardBorder}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Padding" Value="10,4"/>
+        <Setter Property="MinHeight" Value="28"/>
+        <Setter Property="Padding" Value="11,4"/>
         <Setter Property="HorizontalContentAlignment" Value="Center"/>
         <Setter Property="VerticalContentAlignment" Value="Center"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Grid Background="Transparent">
-                        <Border x:Name="Surface" CornerRadius="6" Background="{TemplateBinding Background}"
+                        <Border x:Name="Surface" CornerRadius="7" Background="{TemplateBinding Background}"
                                 BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"/>
-                        <Border x:Name="Hover" CornerRadius="6" Background="{TemplateBinding Foreground}" Opacity="0"/>
+                        <Border x:Name="Hover" CornerRadius="7" Background="{TemplateBinding Foreground}" Opacity="0"/>
                         <ContentPresenter Margin="{TemplateBinding Padding}" RecognizesAccessKey="True"
                                           HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                           VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hover" Property="Opacity" Value="0.07"/></Trigger>
-                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Hover" Property="Opacity" Value="0.15"/></Trigger>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hover" Property="Opacity" Value="0.06"/></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Hover" Property="Opacity" Value="0.14"/></Trigger>
                         <Trigger Property="IsKeyboardFocused" Value="True">
-                            <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource Snap.Ring}"/>
-                            <Setter TargetName="Surface" Property="BorderThickness" Value="1"/>
+                            <Setter TargetName="Surface" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/>
+                            <Setter TargetName="Surface" Property="BorderThickness" Value="1.5"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
                     </ControlTemplate.Triggers>
@@ -61,33 +62,69 @@
     <Style x:Key="SnapGhost" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
         <Setter Property="Background" Value="Transparent"/>
         <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="MinHeight" Value="0"/>
         <Setter Property="Padding" Value="0"/>
     </Style>
     <Style x:Key="SnapPrimary" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
-        <Setter Property="Background" Value="{DynamicResource Snap.Primary}"/>
-        <Setter Property="Foreground" Value="{DynamicResource Snap.PrimaryForeground}"/>
+        <Setter Property="Background" Value="{DynamicResource Snap.Accent}"/>
+        <Setter Property="Foreground" Value="{DynamicResource Snap.AccentForeground}"/>
         <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="MinHeight" Value="30"/>
+        <Setter Property="Padding" Value="13,5"/>
         <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
 
     <Style x:Key="SnapNavigationItem" TargetType="ListBoxItem">
-        <Setter Property="Height" Value="30"/>
+        <Setter Property="Height" Value="32"/>
         <Setter Property="Margin" Value="0,0,0,2"/>
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="FontSize" Value="12"/>
+        <Setter Property="FontSize" Value="12.5"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ListBoxItem">
-                    <Border x:Name="Fill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="6" Padding="8,0">
+                    <Border x:Name="Fill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8" Padding="8,0">
                         <ContentPresenter VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.Hover}"/></Trigger>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.SidebarHover}"/></Trigger>
                         <Trigger Property="IsSelected" Value="True">
-                            <Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.Hover}"/>
+                            <Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.SidebarSelected}"/>
+                            <Setter TargetName="Fill" Property="BorderBrush" Value="{DynamicResource Snap.SidebarSelectedBorder}"/>
                             <Setter Property="FontWeight" Value="SemiBold"/>
                         </Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Fill" Property="BorderBrush" Value="{DynamicResource Snap.Ring}"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Fill" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+
+    <Style x:Key="SnapNavigationRadio" TargetType="RadioButton">
+        <Setter Property="Height" Value="32"/>
+        <Setter Property="Margin" Value="0,0,0,2"/>
+        <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
+        <Setter Property="FontSize" Value="12.5"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Border x:Name="Fill" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8" Padding="8,0">
+                        <ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Stretch"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True">
+                            <Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.SidebarHover}"/>
+                        </Trigger>
+                        <Trigger Property="IsChecked" Value="True">
+                            <Setter TargetName="Fill" Property="Background" Value="{DynamicResource Snap.SidebarSelected}"/>
+                            <Setter TargetName="Fill" Property="BorderBrush" Value="{DynamicResource Snap.SidebarSelectedBorder}"/>
+                            <Setter Property="FontWeight" Value="SemiBold"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True">
+                            <Setter TargetName="Fill" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/>
+                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
@@ -95,29 +132,35 @@
     </Style>
 
     <Style x:Key="SnapSwitch" TargetType="CheckBox">
-        <Setter Property="MinHeight" Value="38"/>
+        <Setter Property="MinHeight" Value="44"/>
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="Padding" Value="13,7"/>
+        <Setter Property="Padding" Value="16,9"/>
+        <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
-                    <Border x:Name="Row" Background="Transparent" Padding="{TemplateBinding Padding}" BorderBrush="Transparent" BorderThickness="1" CornerRadius="6">
+                    <Border x:Name="Row" Background="Transparent" Padding="{TemplateBinding Padding}" BorderBrush="Transparent" BorderThickness="1" CornerRadius="8">
                         <DockPanel>
-                            <Border x:Name="Track" DockPanel.Dock="Right" Width="34" Height="19" Margin="8,0,0,0" VerticalAlignment="Center"
-                                    CornerRadius="10" Background="{DynamicResource Snap.Input}" Padding="2">
-                                <Ellipse x:Name="Knob" Width="15" Height="15" HorizontalAlignment="Left" Fill="{DynamicResource Snap.Background}"/>
+                            <Border x:Name="Track" DockPanel.Dock="Right" Width="38" Height="21" Margin="12,0,0,0" VerticalAlignment="Center"
+                                    CornerRadius="10.5" Background="{DynamicResource Snap.SwitchOffTrack}"
+                                    BorderBrush="{DynamicResource Snap.SettingsCardBorder}" BorderThickness="1" Padding="1">
+                                <Ellipse x:Name="Knob" Width="17" Height="17" HorizontalAlignment="Left" Fill="#FFFFFF">
+                                    <Ellipse.Effect>
+                                        <DropShadowEffect BlurRadius="4" ShadowDepth="1" Direction="270" Color="#000000" Opacity="0.22"/>
+                                    </Ellipse.Effect>
+                                </Ellipse>
                             </Border>
                             <ContentPresenter VerticalAlignment="Center"/>
                         </DockPanel>
                     </Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource Snap.Primary}"/>
-                            <Setter TargetName="Knob" Property="Fill" Value="{DynamicResource Snap.PrimaryForeground}"/>
+                            <Setter TargetName="Track" Property="Background" Value="{DynamicResource Snap.Accent}"/>
+                            <Setter TargetName="Track" Property="BorderBrush" Value="Transparent"/>
                             <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
                         </Trigger>
-                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Track" Property="Opacity" Value="0.7"/></Trigger>
-                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource Snap.Ring}"/></Trigger>
+                        <Trigger Property="IsPressed" Value="True"><Setter TargetName="Track" Property="Opacity" Value="0.78"/></Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Row" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/></Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -131,16 +174,17 @@
             <Setter.Value>
                 <ControlTemplate TargetType="CheckBox">
                     <DockPanel Background="Transparent">
-                        <Border x:Name="Box" DockPanel.Dock="Left" Width="14" Height="14" VerticalAlignment="Center" Margin="0,0,7,0"
-                                CornerRadius="4" BorderThickness="1" BorderBrush="{DynamicResource Snap.Ring}" Background="{DynamicResource Snap.Panel}">
-                            <Path x:Name="Check" Data="M 2,6 L 5,9 10,3" Stroke="{DynamicResource Snap.PrimaryForeground}"
-                                  StrokeThickness="1.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed"/>
+                        <Border x:Name="Box" DockPanel.Dock="Left" Width="15" Height="15" VerticalAlignment="Center" Margin="0,0,8,0"
+                                CornerRadius="4.5" BorderThickness="1" BorderBrush="{DynamicResource Snap.Ring}" Background="{DynamicResource Snap.SettingsCard}">
+                            <Path x:Name="Check" Data="M 2.5,6.5 L 5.5,9.5 10.5,3.5" Stroke="{DynamicResource Snap.AccentForeground}"
+                                  StrokeThickness="1.6" StrokeStartLineCap="Round" StrokeEndLineCap="Round" Visibility="Collapsed"/>
                         </Border>
                         <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
                     </DockPanel>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsChecked" Value="True">
-                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Snap.Primary}"/>
+                            <Setter TargetName="Box" Property="Background" Value="{DynamicResource Snap.Accent}"/>
+                            <Setter TargetName="Box" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/>
                             <Setter TargetName="Check" Property="Visibility" Value="Visible"/>
                         </Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
@@ -152,20 +196,29 @@
 
     <Style TargetType="TextBox">
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="Background" Value="{DynamicResource Snap.Panel}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource Snap.Input}"/>
+        <Setter Property="Background" Value="{DynamicResource Snap.FieldSurface}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Snap.SettingsCardBorder}"/>
         <Setter Property="BorderThickness" Value="1"/>
-        <Setter Property="Padding" Value="6,3"/>
-        <Setter Property="SelectionBrush" Value="{DynamicResource Snap.Ring}"/>
+        <Setter Property="MinHeight" Value="30"/>
+        <Setter Property="Padding" Value="8,4"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="SelectionBrush" Value="{DynamicResource Snap.Accent}"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="TextBox">
-                    <Border x:Name="Field" CornerRadius="6" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                    <Border x:Name="Field" CornerRadius="7.5" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
                             Background="{TemplateBinding Background}">
-                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False"/>
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource Snap.Ring}"/></Trigger>
+                        <Trigger Property="AcceptsReturn" Value="True">
+                            <Setter Property="VerticalContentAlignment" Value="Top"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Setter TargetName="Field" Property="Background" Value="{DynamicResource Snap.SettingsCard}"/>
+                            <Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/>
+                            <Setter TargetName="Field" Property="BorderThickness" Value="1.5"/>
+                        </Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -223,16 +276,39 @@
     </Style>
     <Style TargetType="PasswordBox">
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="Background" Value="{DynamicResource Snap.Panel}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource Snap.Input}"/>
-        <Setter Property="Padding" Value="6,3"/>
+        <Setter Property="Background" Value="{DynamicResource Snap.FieldSurface}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Snap.SettingsCardBorder}"/>
+        <Setter Property="BorderThickness" Value="1"/>
+        <Setter Property="MinHeight" Value="30"/>
+        <Setter Property="Padding" Value="8,4"/>
+        <Setter Property="VerticalContentAlignment" Value="Center"/>
+        <Setter Property="SelectionBrush" Value="{DynamicResource Snap.Accent}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="PasswordBox">
+                    <Border x:Name="Field" CornerRadius="7.5" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                            Background="{TemplateBinding Background}">
+                        <ScrollViewer x:Name="PART_ContentHost" Focusable="False" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                            <Setter TargetName="Field" Property="Background" Value="{DynamicResource Snap.SettingsCard}"/>
+                            <Setter TargetName="Field" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/>
+                            <Setter TargetName="Field" Property="BorderThickness" Value="1.5"/>
+                        </Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
     </Style>
 
     <Style TargetType="ComboBox">
         <Setter Property="Foreground" Value="{DynamicResource Snap.Foreground}"/>
-        <Setter Property="Background" Value="{DynamicResource Snap.Panel}"/>
-        <Setter Property="BorderBrush" Value="{DynamicResource Snap.Input}"/>
-        <Setter Property="MinHeight" Value="27"/>
+        <Setter Property="Background" Value="{DynamicResource Snap.FieldSurface}"/>
+        <Setter Property="BorderBrush" Value="{DynamicResource Snap.SettingsCardBorder}"/>
+        <Setter Property="MinHeight" Value="30"/>
+        <Setter Property="Cursor" Value="Hand"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ComboBox">
@@ -243,22 +319,25 @@
                             <ToggleButton.Template>
                                 <ControlTemplate TargetType="ToggleButton">
                                     <Border x:Name="Surface" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
-                                            BorderThickness="1" CornerRadius="6"/>
+                                            BorderThickness="1" CornerRadius="7.5"/>
                                     <ControlTemplate.Triggers>
-                                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{DynamicResource Snap.Hover}"/></Trigger>
+                                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Surface" Property="Background" Value="{DynamicResource Snap.SidebarHover}"/></Trigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </ToggleButton.Template>
                         </ToggleButton>
-                        <DockPanel Margin="9,0,8,0" IsHitTestVisible="False">
-                            <Path DockPanel.Dock="Right" Data="M 0,0 L 3,3 6,0" Stroke="{DynamicResource Snap.Muted}"
+                        <DockPanel Margin="10,0,9,0" IsHitTestVisible="False">
+                            <Path DockPanel.Dock="Right" Data="M 0,0 L 3.5,3.5 7,0" Stroke="{DynamicResource Snap.Muted}" StrokeThickness="1.35"
                                   VerticalAlignment="Center" Margin="8,0,0,0" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
                             <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
                                               ContentStringFormat="{TemplateBinding SelectionBoxItemStringFormat}" VerticalAlignment="Center"/>
                         </DockPanel>
                         <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True">
-                            <Border Background="{DynamicResource Snap.Panel}" BorderBrush="{DynamicResource Snap.Border}" BorderThickness="1"
-                                    CornerRadius="8" Padding="4" Margin="0,3,0,0" MinWidth="{TemplateBinding ActualWidth}">
+                            <Border Background="{DynamicResource Snap.SettingsCard}" BorderBrush="{DynamicResource Snap.SettingsCardBorder}" BorderThickness="1"
+                                    CornerRadius="9" Padding="4" Margin="0,4,0,6" MinWidth="{TemplateBinding ActualWidth}">
+                                <Border.Effect>
+                                    <DropShadowEffect BlurRadius="14" ShadowDepth="4" Direction="270" Color="#000000" Opacity="0.16"/>
+                                </Border.Effect>
                                 <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}" VerticalScrollBarVisibility="Auto">
                                     <ItemsPresenter KeyboardNavigation.DirectionalNavigation="Contained"/>
                                 </ScrollViewer>
@@ -266,7 +345,7 @@
                         </Popup>
                     </Grid>
                     <ControlTemplate.Triggers>
-                        <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="DropDown" Property="BorderBrush" Value="{DynamicResource Snap.Ring}"/></Trigger>
+                        <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="DropDown" Property="BorderBrush" Value="{DynamicResource Snap.Accent}"/></Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -278,10 +357,10 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ComboBoxItem">
-                    <Border x:Name="Item" Background="Transparent" CornerRadius="5" Padding="8,4"><ContentPresenter/></Border>
+                    <Border x:Name="Item" Background="Transparent" CornerRadius="6" Padding="9,5"><ContentPresenter/></Border>
                     <ControlTemplate.Triggers>
                         <Trigger Property="IsSelected" Value="True"><Setter Property="FontWeight" Value="SemiBold"/></Trigger>
-                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="{DynamicResource Snap.Hover}"/></Trigger>
+                        <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Item" Property="Background" Value="{DynamicResource Snap.SidebarHover}"/></Trigger>
                         <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.38"/></Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
@@ -295,29 +374,33 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RepeatButton">
                     <Border Background="Transparent">
-                        <Border Height="4" Background="{TemplateBinding Background}" CornerRadius="2"/>
+                        <Border Height="4.5" Background="{TemplateBinding Background}" CornerRadius="2.25"/>
                     </Border>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
     </Style>
     <Style TargetType="Slider">
-        <Setter Property="MinHeight" Value="20"/>
+        <Setter Property="MinHeight" Value="22"/>
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="Slider">
                     <Track x:Name="PART_Track" IsDirectionReversed="{TemplateBinding IsDirectionReversed}">
                         <Track.DecreaseRepeatButton>
-                            <RepeatButton Command="Slider.DecreaseLarge" Background="{DynamicResource Snap.Primary}" Style="{StaticResource SnapSliderTrack}"/>
+                            <RepeatButton Command="Slider.DecreaseLarge" Background="{DynamicResource Snap.Accent}" Style="{StaticResource SnapSliderTrack}"/>
                         </Track.DecreaseRepeatButton>
                         <Track.IncreaseRepeatButton>
-                            <RepeatButton Command="Slider.IncreaseLarge" Background="{DynamicResource Snap.Input}" Style="{StaticResource SnapSliderTrack}"/>
+                            <RepeatButton Command="Slider.IncreaseLarge" Background="{DynamicResource Snap.SliderOffTrack}" Style="{StaticResource SnapSliderTrack}"/>
                         </Track.IncreaseRepeatButton>
                         <Track.Thumb>
-                            <Thumb Width="12" Height="12" Focusable="False">
+                            <Thumb Width="14" Height="14" Focusable="False" Cursor="Hand">
                                 <Thumb.Template>
                                     <ControlTemplate TargetType="Thumb">
-                                        <Ellipse Fill="{DynamicResource Snap.Panel}" Stroke="{DynamicResource Snap.Primary}" StrokeThickness="1.25"/>
+                                        <Ellipse Fill="#FFFFFF" Stroke="{DynamicResource Snap.SettingsCardBorder}" StrokeThickness="1">
+                                            <Ellipse.Effect>
+                                                <DropShadowEffect BlurRadius="4" ShadowDepth="1" Direction="270" Color="#000000" Opacity="0.22"/>
+                                            </Ellipse.Effect>
+                                        </Ellipse>
                                     </ControlTemplate>
                                 </Thumb.Template>
                             </Thumb>
