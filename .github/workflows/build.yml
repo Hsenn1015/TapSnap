@@ -104,8 +104,14 @@ jobs:
           swift --version
           # These tests require a desktop session or native encoders and recognition hardware.
           desktop='CaptureModeHandoffTests|ClipboardHistoryPersistenceTests|EditFeatureCompletionTests|EditorDockLayoutTests|GlobalShortcutTests|PrivacyCaptureTests|PrivacyVisualAITests|QuickOCRAndTextPinTests|RecordingClipboardTests|UIRegionDetectorTests'
-          encoder='GifExporterTests|RecordingAnnotationStyleTests|RecordingEnhancementTests|VideoEncoderTests|RecordSessionTests/test(RealEncoder|StaticScreen)'
-          swift test --skip "$desktop|$encoder"
+          encoder='GifExporterTests|RecordingAnnotationStyleTests|RecordingEnhancementTests|RecordingPreviewTests|RecordingScrubTests|VideoEncoderTests|RecordSessionTests/test(RealEncoder|StaticScreen)'
+          set -o pipefail
+          swift test --skip "$desktop|$encoder" 2>&1 | tee "$RUNNER_TEMP/swift-test.log" || {
+            grep -E "failed \(|error: -\[" "$RUNNER_TEMP/swift-test.log" | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
       - name: Build the macOS release with its persistent signing identity
         if: needs.version.outputs.is_release == 'true'
         shell: bash
