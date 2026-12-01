@@ -457,6 +457,43 @@ private struct GeneralSettings: View {
 
             }
 
+            SnapSettingGroup("侧边垂落画廊", theme: theme) {
+                SnapSettingRow("悬挂样式", subtitle: "右键画廊或点击底部胶囊也可随时切换", theme: theme) {
+                    Picker("悬挂样式", selection: Binding(
+                        get: { config.settings.clipboard.galleryStyle },
+                        set: { value in config.update { $0.clipboard.galleryStyle = value } }
+                    )) {
+                        ForEach(DropGalleryStyle.allCases, id: \.self) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 156)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("垂落位置", theme: theme) {
+                    Picker("垂落位置", selection: Binding(
+                        get: { config.settings.clipboard.galleryEdge },
+                        set: { value in config.update { $0.clipboard.galleryEdge = value } }
+                    )) {
+                        ForEach(DropGalleryEdge.allCases, id: \.self) { edge in
+                            Text(edge.displayName).tag(edge)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("即时体验", subtitle: "呼出侧边画廊查看最近截图并可拖出直接贴图", theme: theme) {
+                    Button("呼出预览") {
+                        environment.dropGalleryPanel.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
             SnapSettingGroup("录屏与演示", theme: theme) {
                 SnapSettingRow(
                     "演示模式（允许录屏）",

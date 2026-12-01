@@ -13,11 +13,40 @@ final class ClipboardHistory: ObservableObject {
         let id: UUID
         let date: Date
         let content: Content
+        var isPinned: Bool
 
-        init(id: UUID = UUID(), date: Date, content: Content) {
+        init(id: UUID = UUID(), date: Date, content: Content, isPinned: Bool = false) {
             self.id = id
             self.date = date
             self.content = content
+            self.isPinned = isPinned
+        }
+
+        var isImage: Bool {
+            if case .image = content { return true }
+            return false
+        }
+
+        var textValue: String? {
+            if case .text(let text) = content { return text }
+            return nil
+        }
+
+        var imageValue: CGImage? {
+            if case .image(let image) = content { return image }
+            return nil
+        }
+
+        func matches(query: String) -> Bool {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return true }
+            switch content {
+            case .text(let text):
+                return text.localizedCaseInsensitiveContains(trimmed)
+            case .image(let image):
+                let descriptor = "图片 image png \(image.width)x\(image.height) \(image.width)×\(image.height)"
+                return descriptor.localizedCaseInsensitiveContains(trimmed)
+            }
         }
     }
 
@@ -36,6 +65,7 @@ final class ClipboardHistory: ObservableObject {
         let id: UUID
         let date: Date
         let text: String?
+        let isPinned: Bool?
     }
     private struct Manifest: Codable { var entries: [SavedEntry] }
 
@@ -57,14 +87,42 @@ final class ClipboardHistory: ObservableObject {
         lastChangeCount = pasteboard.changeCount
         if let manifest = archive.load() {
             entries = manifest.entries.prefix(Self.capacity).compactMap { stored in
+                let pinned = stored.isPinned ?? false
                 if let text = stored.text {
-                    return Entry(id: stored.id, date: stored.date, content: .text(String(text.prefix(Self.maximumTextLength))))
+                    return Entry(id: stored.id, date: stored.date, content: .text(String(text.prefix(Self.maximumTextLength))), isPinned: pinned)
                 }
                 guard let image = archive.image(stored.id) else { return nil }
-                return Entry(id: stored.id, date: stored.date, content: .image(image))
+                return Entry(id: stored.id, date: stored.date, content: .image(image), isPinned: pinned)
             }
             enforceLimit()
         }
+    }
+
+    var recentImageEntries: [Entry] {
+        entries.filter(\.isImage)
+    }
+
+    func filteredEntries(filter: Filter, pinnedOnly: Bool = false, query: String = "") -> [Entry] {
+        let matched = entries.filter { entry in
+            filter.includes(entry)
+                && (!pinnedOnly || entry.isPinned)
+                && entry.matches(query: query)
+        }
+        let pinned = matched.filter(\.isPinned)
+        let regular = matched.filter { !$0.isPinned }
+        return pinned + regular
+    }
+
+    func togglePin(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].isPinned.toggle()
+        persist()
+    }
+
+    func remove(_ id: UUID) {
+        guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries.remove(at: index)
+        persist()
     }
 
     func start() {
@@ -139,19 +197,29 @@ final class ClipboardHistory: ObservableObject {
     }
 
     private func enforceLimit() {
-        if entries.count > Self.capacity { entries.removeLast(entries.count - Self.capacity) }
+        while entries.count > Self.capacity {
+            if let victim = entries.lastIndex(where: { !$0.isPinned }) {
+                entries.remove(at: victim)
+            } else {
+                entries.removeLast()
+            }
+        }
         var bytes = entries.reduce(0) { $0 + contentBytes($1) }
-        while bytes > byteLimit, let removed = entries.popLast() { bytes -= contentBytes(removed) }
+        while bytes > byteLimit, !entries.isEmpty {
+            let victim = entries.lastIndex(where: { !$0.isPinned }) ?? (entries.count - 1)
+            bytes -= contentBytes(entries.remove(at: victim))
+        }
     }
 
     private func persist() {
         var images: [UUID: CGImage] = [:]
         let stored = entries.map { entry -> SavedEntry in
+            let pinned: Bool? = entry.isPinned ? true : nil
             switch entry.content {
-            case .text(let text): return SavedEntry(id: entry.id, date: entry.date, text: text)
+            case .text(let text): return SavedEntry(id: entry.id, date: entry.date, text: text, isPinned: pinned)
             case .image(let image):
                 images[entry.id] = image
-                return SavedEntry(id: entry.id, date: entry.date, text: nil)
+                return SavedEntry(id: entry.id, date: entry.date, text: nil, isPinned: pinned)
             }
         }
         archive.save(Manifest(entries: stored), images: images)

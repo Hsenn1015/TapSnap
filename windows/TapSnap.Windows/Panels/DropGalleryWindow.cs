@@ -1,0 +1,1150 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using DrawingRect = System.Drawing.Rectangle;
+
+namespace TapSnap.Windows;
+
+internal static class DropGalleryCatalog
+{
+    public static readonly string[] Styles =
+    [
+        "扭绞天然麻绳",
+        "徕卡编织伞绳",
+        "双轨垂绳画廊",
+        "相机编织宽挂带",
+        "暗房电影胶片"
+    ];
+
+    public static readonly string[] Edges = ["屏幕右侧", "屏幕左侧"];
+
+    public static string ResolveStyle(string? raw) =>
+        raw is not null && Styles.Contains(raw) ? raw : Styles[0];
+
+    public static string ResolveEdge(string? raw) =>
+        string.Equals(raw, "left", StringComparison.OrdinalIgnoreCase) ? "left" : "right";
+
+    public static string EdgeToDisplay(string? edge) =>
+        ResolveEdge(edge) == "left" ? "屏幕左侧" : "屏幕右侧";
+
+    public static string DisplayToEdge(string? display) =>
+        display == "屏幕左侧" ? "left" : "right";
+}
+
+internal sealed class DropGalleryWindow : Window
+{
+    private readonly ClipboardHistory history;
+    private readonly Settings settings;
+    private readonly DropGalleryCanvas canvas;
+    private bool contextMenuOpen;
+
+    public DropGalleryWindow(
+        ClipboardHistory history,
+        Settings settings,
+        Action<BitmapSource> editImage,
+        Action<BitmapSource, DrawingRect?> pinImageAt,
+        Action<BitmapSource> recognizeImage,
+        Action openHistory,
+        Action startCapture,
+        Action<string> notify)
+    {
+        this.history = history;
+        this.settings = settings;
+
+        Title = "侧边垂落画廊";
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        ShowInTaskbar = false;
+        Topmost = true;
+        ResizeMode = ResizeMode.NoResize;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Width = 296;
+        Height = 660;
+
+        canvas = new DropGalleryCanvas(
+            history,
+            DropGalleryCatalog.ResolveStyle(settings.GalleryStyle),
+            DropGalleryCatalog.ResolveEdge(settings.GalleryEdge),
+            settings.DarkTheme);
+
+        canvas.OnCopy = entry =>
+        {
+            history.Activate(entry);
+            notify("已复制到剪贴板");
+            RetractAndClose();
+        };
+        canvas.OnPin = (image, screenPointPx) =>
+        {
+            DrawingRect? region = null;
+            if (screenPointPx is { } pt)
+            {
+                double scale = Desktop.ScaleForMonitor(Desktop.CursorMonitor);
+                int w = Math.Max(64, (int)Math.Round(image.PixelWidth / Math.Max(1.0, scale) * scale));
+                int h = Math.Max(64, (int)Math.Round(image.PixelHeight / Math.Max(1.0, scale) * scale));
+                int maxW = (int)Math.Round(480 * scale);
+                int maxH = (int)Math.Round(360 * scale);
+                if (w > maxW || h > maxH)
+                {
+                    double ratio = Math.Min((double)maxW / w, (double)maxH / h);
+                    w = Math.Max(64, (int)Math.Round(w * ratio));
+                    h = Math.Max(64, (int)Math.Round(h * ratio));
+                }
+                region = new DrawingRect(pt.X - w / 2, pt.Y - h / 2, w, h);
+            }
+            pinImageAt(image, region);
+            notify("已贴到桌面");
+            RetractAndClose();
+        };
+        canvas.OnEdit = image =>
+        {
+            RetractAndClose();
+            editImage(image);
+        };
+        canvas.OnRecognize = image =>
+        {
+            RetractAndClose();
+            recognizeImage(image);
+        };
+        canvas.OnRetractRequest = RetractAndClose;
+        canvas.OnRetractCompleted = () => Close();
+        canvas.OnSelectStyle = chosen =>
+        {
+            settings.GalleryStyle = DropGalleryCatalog.ResolveStyle(chosen);
+            settings.Save();
+            canvas.UpdateStyle(settings.GalleryStyle, DropGalleryCatalog.ResolveEdge(settings.GalleryEdge));
+        };
+        canvas.OnToggleEdge = () =>
+        {
+            string next = DropGalleryCatalog.ResolveEdge(settings.GalleryEdge) == "right" ? "left" : "right";
+            settings.GalleryEdge = next;
+            settings.Save();
+            canvas.UpdateStyle(DropGalleryCatalog.ResolveStyle(settings.GalleryStyle), next);
+            PlaceAtEdge(next);
+        };
+        canvas.OnOpenHistory = () =>
+        {
+            RetractAndClose();
+            openHistory();
+        };
+        canvas.OnStartCapture = () =>
+        {
+            RetractAndClose();
+            startCapture();
+        };
+        canvas.OnContextMenuStateChanged = open => contextMenuOpen = open;
+
+        Content = canvas;
+
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                RetractAndClose();
+            }
+        };
+        Deactivated += (_, _) =>
+        {
+            if (!contextMenuOpen && !canvas.IsDraggingPin)
+                RetractAndClose();
+        };
+        history.Changed += OnHistoryChanged;
+        Closed += (_, _) =>
+        {
+            history.Changed -= OnHistoryChanged;
+            canvas.StopLoop();
+        };
+        SourceInitialized += (_, _) =>
+        {
+            PlaceAtEdge(DropGalleryCatalog.ResolveEdge(settings.GalleryEdge));
+            Desktop.Exclude(this);
+            canvas.Expand();
+        };
+    }
+
+    public bool IsRetracting => canvas.IsRetracting;
+
+    public void Expand() => canvas.Expand();
+
+    public void RetractAndClose() => canvas.Retract();
+
+    public void SyncPreferences()
+    {
+        string style = DropGalleryCatalog.ResolveStyle(settings.GalleryStyle);
+        string edge = DropGalleryCatalog.ResolveEdge(settings.GalleryEdge);
+        canvas.UpdateStyle(style, edge);
+        PlaceAtEdge(edge);
+    }
+
+    private void OnHistoryChanged() => canvas.RefreshEntries();
+
+    private void PlaceAtEdge(string edge)
+    {
+        var cursor = Desktop.Cursor;
+        var monitor = Desktop.CursorMonitor;
+        var area = System.Windows.Forms.Screen.FromPoint(cursor).WorkingArea;
+        double scale = Desktop.ScaleForMonitor(monitor);
+        int widthPx = Math.Clamp((int)Math.Round(Width * scale), 200, Math.Max(200, area.Width));
+        int heightPx = Math.Clamp((int)Math.Round(Math.Min(660 * scale, area.Height - 8 * scale)), 320, Math.Max(320, area.Height));
+        int x = edge == "left" ? area.Left : (area.Right - widthPx);
+        int y = area.Top;
+        Desktop.Place(this, new DrawingRect(x, y, widthPx, heightPx));
+    }
+}
+
+internal sealed class DropGalleryCanvas : FrameworkElement
+{
+    private enum ActionKind { Copy, Pin, Edit, Ocr }
+    private sealed record ActionHit(ActionKind Kind, ClipboardEntry Entry, Rect Rect);
+    private sealed record SlotGeometry(
+        int Index,
+        ClipboardEntry Entry,
+        Rect CardRect,
+        Point Center,
+        double RotationDeg,
+        double Scale,
+        List<ActionHit> ActionHits);
+
+    private static readonly double[] OrganicTilts = [-2.5, 2.0, -1.7, 2.3, -1.6, 1.9];
+    private static readonly double[] OrganicOffsetsX = [-3.0, 3.5, -2.5, 2.8, -2.0, 2.4];
+
+    private readonly ClipboardHistory history;
+    private readonly bool isDark;
+    private readonly Typeface sansTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private readonly Typeface monoTypeface = new(new FontFamily("Consolas"), FontStyles.Normal, FontWeights.Bold, FontStretches.Normal);
+
+    private string style;
+    private string edge;
+    private List<ClipboardEntry> entries = [];
+    private int scrollOffset;
+    private int visibleCapacity = 4;
+
+    // 垂直下落临界阻尼弹簧 + 卡片克制微晃动效
+    private double dropProgress;
+    private double dropVelocity;
+    private double targetDrop;
+    private bool isRetracting;
+
+    private readonly double[] cardWobbleAngles = new double[6];
+    private readonly double[] cardWobbleVels = new double[6];
+    private readonly double[] hoverProgress = new double[6];
+    private int? hoveredSlotIndex;
+    private ActionKind? hoveredAction;
+    private bool hoveredHandle;
+    private bool hoveredStylePill;
+    private bool hoveredEdgePill;
+    private bool hoveredEmptyButton;
+
+    private readonly List<SlotGeometry> slots = [];
+    private Rect handleRect;
+    private Rect stylePillRect;
+    private Rect edgePillRect;
+    private Rect emptyButtonRect;
+
+    private ClipboardEntry? dragEntry;
+    private Point dragStartPoint;
+    private Point dragCurrentPoint;
+    private bool isDraggingPin;
+
+    private bool loopRunning;
+    private long lastTick;
+
+    public Action<ClipboardEntry>? OnCopy;
+    public Action<BitmapSource, System.Drawing.Point?>? OnPin;
+    public Action<BitmapSource>? OnEdit;
+    public Action<BitmapSource>? OnRecognize;
+    public Action? OnRetractRequest;
+    public Action? OnRetractCompleted;
+    public Action<string>? OnSelectStyle;
+    public Action? OnToggleEdge;
+    public Action? OnOpenHistory;
+    public Action? OnStartCapture;
+    public Action<bool>? OnContextMenuStateChanged;
+
+    public bool IsRetracting => isRetracting;
+    public bool IsDraggingPin => isDraggingPin;
+
+    public DropGalleryCanvas(ClipboardHistory history, string style, string edge, bool isDark)
+    {
+        this.history = history;
+        this.style = style;
+        this.edge = edge;
+        this.isDark = isDark;
+        Focusable = true;
+        entries = history.RecentImages().ToList();
+    }
+
+    public void RefreshEntries()
+    {
+        entries = history.RecentImages().ToList();
+        int maxOffset = Math.Max(0, entries.Count - visibleCapacity);
+        scrollOffset = Math.Min(scrollOffset, maxOffset);
+        TriggerGentleSettle(5.5);
+        EnsureLoop();
+        InvalidateVisual();
+    }
+
+    public void UpdateStyle(string nextStyle, string nextEdge)
+    {
+        bool changed = style != nextStyle || edge != nextEdge;
+        style = nextStyle;
+        edge = nextEdge;
+        if (changed)
+        {
+            TriggerGentleSettle(7.5);
+            EnsureLoop();
+            InvalidateVisual();
+        }
+    }
+
+    public void Expand()
+    {
+        isRetracting = false;
+        targetDrop = 1.0;
+        dropVelocity = Math.Max(dropVelocity, 2.8);
+        TriggerGentleSettle(9.0);
+        EnsureLoop();
+    }
+
+    public void Retract()
+    {
+        isRetracting = true;
+        targetDrop = 0.0;
+        dropVelocity = Math.Min(dropVelocity, -2.2);
+        hoveredSlotIndex = null;
+        hoveredAction = null;
+        EnsureLoop();
+    }
+
+    public void StopLoop()
+    {
+        if (!loopRunning) return;
+        CompositionTarget.Rendering -= OnRendering;
+        loopRunning = false;
+    }
+
+    private void EnsureLoop()
+    {
+        if (loopRunning) return;
+        lastTick = Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering += OnRendering;
+        loopRunning = true;
+    }
+
+    private void TriggerGentleSettle(double impulse)
+    {
+        for (int i = 0; i < cardWobbleVels.Length; i++)
+        {
+            double sign = i % 2 == 0 ? 1.0 : -1.0;
+            double factor = 0.72 + i * 0.09;
+            cardWobbleVels[i] += sign * impulse * factor;
+        }
+    }
+
+    private void OnRendering(object? sender, EventArgs e)
+    {
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp((now - lastTick) / (double)Stopwatch.Frequency, 1.0 / 240.0, 1.0 / 24.0);
+        lastTick = now;
+
+        bool active = false;
+
+        // 1. 纯垂直下落临界阻尼弹簧
+        double kDrop = isRetracting ? 220.0 : 175.0;
+        double dDrop = isRetracting ? 26.5 : 23.5;
+        double fDrop = (targetDrop - dropProgress) * kDrop - dropVelocity * dDrop;
+        dropVelocity += fDrop * dt;
+        dropProgress += dropVelocity * dt;
+        if (dropProgress < 0) { dropProgress = 0; dropVelocity = 0; }
+        if (dropProgress > 1.025) { dropProgress = 1.025; dropVelocity *= 0.4; }
+
+        if (Math.Abs(targetDrop - dropProgress) > 0.0015 || Math.Abs(dropVelocity) > 0.004)
+        {
+            active = true;
+        }
+        else
+        {
+            dropProgress = targetDrop;
+            dropVelocity = 0;
+            if (isRetracting && targetDrop == 0)
+            {
+                StopLoop();
+                OnRetractCompleted?.Invoke();
+                return;
+            }
+        }
+
+        // 2. 照片轻柔克制的微晃动弹簧（上限 ±2.8°）
+        const double kWobble = 34.0;
+        const double dWobble = 5.6;
+        for (int i = 0; i < cardWobbleAngles.Length; i++)
+        {
+            double f = -cardWobbleAngles[i] * kWobble - cardWobbleVels[i] * dWobble;
+            cardWobbleVels[i] += f * dt;
+            cardWobbleAngles[i] = Math.Clamp(cardWobbleAngles[i] + cardWobbleVels[i] * dt, -2.8, 2.8);
+            if (Math.Abs(cardWobbleAngles[i]) > 0.015 || Math.Abs(cardWobbleVels[i]) > 0.04)
+                active = true;
+            else
+            {
+                cardWobbleAngles[i] = 0;
+                cardWobbleVels[i] = 0;
+            }
+        }
+
+        // 3. 悬停平滑探出插值
+        for (int i = 0; i < hoverProgress.Length; i++)
+        {
+            double goal = (hoveredSlotIndex == i && !isDraggingPin) ? 1.0 : 0.0;
+            double diff = goal - hoverProgress[i];
+            if (Math.Abs(diff) > 0.004)
+            {
+                hoverProgress[i] += diff * Math.Min(1.0, dt * 15.0);
+                active = true;
+            }
+            else hoverProgress[i] = goal;
+        }
+
+        InvalidateVisual();
+        if (!active && !isDraggingPin)
+            StopLoop();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        var p = e.GetPosition(this);
+        if (dragEntry != null && e.LeftButton == MouseButtonState.Pressed)
+        {
+            dragCurrentPoint = p;
+            double dx = p.X - dragStartPoint.X;
+            double dy = p.Y - dragStartPoint.Y;
+            double dist = Math.Sqrt(dx * dx + dy * dy);
+            if (dist > 22)
+            {
+                isDraggingPin = true;
+                InvalidateVisual();
+            }
+            return;
+        }
+        UpdateHover(p);
+    }
+
+    protected override void OnMouseLeave(MouseEventArgs e)
+    {
+        base.OnMouseLeave(e);
+        if (isDraggingPin) return;
+        hoveredSlotIndex = null;
+        hoveredAction = null;
+        hoveredHandle = false;
+        hoveredStylePill = false;
+        hoveredEdgePill = false;
+        hoveredEmptyButton = false;
+        EnsureLoop();
+        InvalidateVisual();
+    }
+
+    private void UpdateHover(Point p)
+    {
+        int? prevSlot = hoveredSlotIndex;
+        ActionKind? prevAction = hoveredAction;
+        bool prevAny = hoveredHandle || hoveredStylePill || hoveredEdgePill || hoveredEmptyButton;
+
+        hoveredSlotIndex = null;
+        hoveredAction = null;
+        hoveredHandle = handleRect.Contains(p);
+        hoveredStylePill = stylePillRect.Contains(p);
+        hoveredEdgePill = edgePillRect.Contains(p);
+        hoveredEmptyButton = emptyButtonRect.Contains(p);
+
+        foreach (var slot in slots)
+        {
+            var expanded = slot.CardRect;
+            expanded.Inflate(16, 8);
+            if (expanded.Contains(p))
+            {
+                hoveredSlotIndex = slot.Index;
+                foreach (var hit in slot.ActionHits)
+                {
+                    if (hit.Rect.Contains(p))
+                    {
+                        hoveredAction = hit.Kind;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+
+        Cursor = (hoveredSlotIndex != null || hoveredHandle || hoveredStylePill || hoveredEdgePill || hoveredEmptyButton)
+            ? Cursors.Hand : Cursors.Arrow;
+
+        if (prevSlot != hoveredSlotIndex)
+        {
+            if (hoveredSlotIndex is { } newly && newly < cardWobbleVels.Length)
+                cardWobbleVels[newly] += (newly % 2 == 0 ? 3.2 : -3.2);
+            EnsureLoop();
+        }
+        bool nowAny = hoveredHandle || hoveredStylePill || hoveredEdgePill || hoveredEmptyButton;
+        if (prevSlot != hoveredSlotIndex || prevAction != hoveredAction || prevAny != nowAny)
+            InvalidateVisual();
+    }
+
+    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonDown(e);
+        var p = e.GetPosition(this);
+        UpdateHover(p);
+
+        if (stylePillRect.Contains(p))
+        {
+            int idx = Array.IndexOf(DropGalleryCatalog.Styles, style);
+            string next = DropGalleryCatalog.Styles[(idx + 1 + DropGalleryCatalog.Styles.Length) % DropGalleryCatalog.Styles.Length];
+            OnSelectStyle?.Invoke(next);
+            return;
+        }
+        if (edgePillRect.Contains(p))
+        {
+            OnToggleEdge?.Invoke();
+            return;
+        }
+        if (handleRect.Contains(p))
+        {
+            OnRetractRequest?.Invoke();
+            return;
+        }
+        if (entries.Count == 0 && emptyButtonRect.Contains(p))
+        {
+            OnStartCapture?.Invoke();
+            return;
+        }
+
+        foreach (var slot in slots)
+        {
+            foreach (var hit in slot.ActionHits)
+            {
+                if (hit.Rect.Contains(p))
+                {
+                    PerformAction(hit.Kind, hit.Entry);
+                    return;
+                }
+            }
+            if (slot.CardRect.Contains(p))
+            {
+                if (e.ClickCount >= 2)
+                {
+                    OnCopy?.Invoke(slot.Entry);
+                    return;
+                }
+                dragEntry = slot.Entry;
+                dragStartPoint = p;
+                dragCurrentPoint = p;
+                isDraggingPin = false;
+                CaptureMouse();
+                return;
+            }
+        }
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (dragEntry == null) return;
+        var entry = dragEntry;
+        bool wasDrag = isDraggingPin;
+        dragEntry = null;
+        isDraggingPin = false;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        InvalidateVisual();
+
+        if (wasDrag)
+        {
+            try
+            {
+                var image = history.Image(entry);
+                OnPin?.Invoke(image, Desktop.Cursor);
+            }
+            catch (IOException) { }
+        }
+    }
+
+    protected override void OnMouseWheel(MouseWheelEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (entries.Count <= visibleCapacity) return;
+        int maxOffset = Math.Max(0, entries.Count - visibleCapacity);
+        int next = e.Delta < 0 ? Math.Min(maxOffset, scrollOffset + 1) : Math.Max(0, scrollOffset - 1);
+        if (next != scrollOffset)
+        {
+            scrollOffset = next;
+            TriggerGentleSettle(e.Delta < 0 ? 4.8 : -4.8);
+            EnsureLoop();
+            InvalidateVisual();
+        }
+    }
+
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseRightButtonUp(e);
+        var menu = new ContextMenu();
+        var header = new MenuItem { Header = "垂落画廊样式", IsEnabled = false };
+        menu.Items.Add(header);
+        foreach (string candidate in DropGalleryCatalog.Styles)
+        {
+            string chosen = candidate;
+            var item = new MenuItem { Header = chosen, IsChecked = chosen == style };
+            item.Click += (_, _) => OnSelectStyle?.Invoke(chosen);
+            menu.Items.Add(item);
+        }
+        menu.Items.Add(new Separator());
+        var edgeItem = new MenuItem { Header = edge == "right" ? "切换到屏幕左侧" : "切换到屏幕右侧" };
+        edgeItem.Click += (_, _) => OnToggleEdge?.Invoke();
+        menu.Items.Add(edgeItem);
+
+        var historyItem = new MenuItem { Header = "打开完整剪贴板历史…" };
+        historyItem.Click += (_, _) => OnOpenHistory?.Invoke();
+        menu.Items.Add(historyItem);
+
+        var closeItem = new MenuItem { Header = "收起画廊" };
+        closeItem.Click += (_, _) => OnRetractRequest?.Invoke();
+        menu.Items.Add(closeItem);
+
+        menu.Opened += (_, _) => OnContextMenuStateChanged?.Invoke(true);
+        menu.Closed += (_, _) => OnContextMenuStateChanged?.Invoke(false);
+        menu.PlacementTarget = this;
+        menu.IsOpen = true;
+    }
+
+    private void PerformAction(ActionKind kind, ClipboardEntry entry)
+    {
+        if (kind == ActionKind.Copy) { OnCopy?.Invoke(entry); return; }
+        BitmapSource image;
+        try { image = history.Image(entry); }
+        catch (IOException) { return; }
+        switch (kind)
+        {
+            case ActionKind.Pin: OnPin?.Invoke(image, null); break;
+            case ActionKind.Edit: OnEdit?.Invoke(image); break;
+            case ActionKind.Ocr: OnRecognize?.Invoke(image); break;
+        }
+    }
+
+    // MARK: - WPF 矢量拟真绘制
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        base.OnRender(dc);
+        if (dropProgress <= 0.005 || ActualWidth <= 0 || ActualHeight <= 0) return;
+
+        double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+        double usable = ActualHeight - 108;
+        visibleCapacity = Math.Clamp((int)(usable / 116), 3, 5);
+
+        var visibleSlice = entries.Skip(scrollOffset).Take(visibleCapacity).ToList();
+        int count = Math.Max(1, visibleSlice.Count);
+        double spacing = style == "暗房电影胶片" ? 114 : 112;
+        const double topPad = 28;
+        double fullLength = Math.Min(ActualHeight - 64, topPad + count * spacing + 22);
+        double currentLength = fullLength * dropProgress;
+        double cx = edge == "right" ? (ActualWidth - 102) : 102;
+
+        // 1. 顶部锚点槽口
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(Color.FromArgb(235, 42, 46, 54)),
+            new Pen(new SolidColorBrush(Color.FromArgb(62, 255, 255, 255)), 0.8),
+            new Rect(cx - 22, 0, 44, 6), 3, 3);
+
+        // 2. 挂绳 / 宽挂带 / 胶片底材
+        switch (style)
+        {
+            case "暗房电影胶片": DrawCinemaFilmStrip(dc, cx, currentLength); break;
+            case "扭绞天然麻绳": DrawTwistedHempRope(dc, cx, currentLength); break;
+            case "徕卡编织伞绳": DrawLeicaParacord(dc, cx, currentLength); break;
+            case "双轨垂绳画廊": DrawTwinCords(dc, cx, currentLength); break;
+            case "相机编织宽挂带": DrawWovenCameraStrap(dc, cx, currentLength); break;
+        }
+
+        // 3. 悬挂卡片或空态
+        slots.Clear();
+        emptyButtonRect = Rect.Empty;
+
+        if (visibleSlice.Count == 0)
+        {
+            DrawEmptyCard(dc, cx, currentLength, dpi);
+        }
+        else
+        {
+            for (int idx = 0; idx < visibleSlice.Count; idx++)
+            {
+                var entry = visibleSlice[idx];
+                double targetY = topPad + idx * spacing + 52;
+                double cardY = targetY * dropProgress - (1.0 - dropProgress) * 32;
+                double alpha = Math.Clamp((dropProgress - idx * 0.04) * 1.4, 0, 1);
+                double hover = hoverProgress[idx];
+
+                double baseTilt = style switch
+                {
+                    "暗房电影胶片" => 0,
+                    "双轨垂绳画廊" => OrganicTilts[idx % OrganicTilts.Length] * 0.45,
+                    _ => OrganicTilts[idx % OrganicTilts.Length]
+                };
+                double baseOffsetX = style is "暗房电影胶片" or "双轨垂绳画廊" ? 0 : OrganicOffsetsX[idx % OrganicOffsetsX.Length];
+
+                double wobble = cardWobbleAngles[idx] * (style == "暗房电影胶片" ? 0.22 : 1.0);
+                double rotation = (baseTilt + wobble) * (1.0 - hover);
+                double peekDir = edge == "right" ? -1.0 : 1.0;
+                double centerX = cx + baseOffsetX * (1.0 - hover) + peekDir * (16.0 * hover);
+                double scale = 1.0 + 0.09 * hover;
+
+                double cardW = (style == "暗房电影胶片" ? 132 : 148) * scale;
+                double cardH = (style == "暗房电影胶片" ? 86 : 92) * scale;
+                var cardRect = new Rect(centerX - cardW / 2, cardY - cardH / 2, cardW, cardH);
+
+                var actionHits = hover > 0.25 ? ComputeActionHits(entry, cardRect) : [];
+                var geom = new SlotGeometry(idx, entry, cardRect, new Point(centerX, cardY), rotation, scale, actionHits);
+                slots.Add(geom);
+
+                DrawPhotoSlot(dc, geom, scrollOffset + idx + 1, alpha, hover, dpi);
+            }
+        }
+
+        // 4. 底部尾扣 / 绳结 & 控制胶囊
+        DrawBottomHandleAndControls(dc, cx, currentLength, dpi);
+
+        // 5. 拖出贴图预览
+        if (isDraggingPin && dragEntry != null)
+        {
+            try
+            {
+                var thumb = history.Thumbnail(dragEntry, 200);
+                DrawDragGhost(dc, thumb, dragCurrentPoint);
+            }
+            catch (IOException) { }
+        }
+    }
+
+    private void DrawTwistedHempRope(DrawingContext dc, double cx, double length)
+    {
+        if (length <= 4) return;
+        const double ropeW = 9.2;
+        double half = ropeW / 2;
+        var rect = new Rect(cx - half, 0, ropeW, length);
+
+        // 投影
+        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(72, 0, 0, 0)), null, new Rect(cx - half + 2, 2, ropeW, length));
+
+        // 3D 圆柱渐变
+        var grad = new LinearGradientBrush(
+            new GradientStopCollection
+            {
+                new(Color.FromRgb(86, 64, 38), 0.0),
+                new(Color.FromRgb(184, 150, 107), 0.25),
+                new(Color.FromRgb(222, 194, 153), 0.45),
+                new(Color.FromRgb(161, 125, 84), 0.75),
+                new(Color.FromRgb(71, 51, 31), 1.0)
+            },
+            new Point(0, 0), new Point(1, 0));
+        dc.DrawRectangle(grad, null, rect);
+
+        dc.PushClip(new RectangleGeometry(rect));
+        var groovePen = new Pen(new SolidColorBrush(Color.FromArgb(184, 56, 38, 20)), 1.6);
+        var fiberPen = new Pen(new SolidColorBrush(Color.FromArgb(124, 245, 230, 201)), 1.15);
+        const double pitch = 9.0;
+        for (double y = -pitch; y < length + pitch; y += pitch)
+        {
+            dc.DrawLine(groovePen, new Point(cx - half - 1, y), new Point(cx + half + 1, y + pitch * 0.72));
+            dc.DrawLine(fiberPen, new Point(cx - half + 1.2, y + 2.8), new Point(cx + half - 1.2, y + pitch * 0.72 + 2.4));
+        }
+        dc.Pop();
+    }
+
+    private void DrawLeicaParacord(DrawingContext dc, double cx, double length)
+    {
+        if (length <= 4) return;
+        const double ropeW = 8.4;
+        double half = ropeW / 2;
+        var rect = new Rect(cx - half, 0, ropeW, length);
+
+        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(88, 0, 0, 0)), null, new Rect(cx - half + 2, 2, ropeW, length));
+
+        var grad = new LinearGradientBrush(
+            new GradientStopCollection
+            {
+                new(Color.FromRgb(20, 23, 28), 0.0),
+                new(Color.FromRgb(56, 61, 74), 0.32),
+                new(Color.FromRgb(77, 84, 97), 0.5),
+                new(Color.FromRgb(28, 33, 41), 1.0)
+            },
+            new Point(0, 0), new Point(1, 0));
+        dc.DrawRectangle(grad, null, rect);
+
+        dc.PushClip(new RectangleGeometry(rect));
+        var lightV = new Pen(new SolidColorBrush(Color.FromArgb(42, 255, 255, 255)), 1.1);
+        var darkV = new Pen(new SolidColorBrush(Color.FromArgb(115, 0, 0, 0)), 0.9);
+        var redFleck = new Pen(new SolidColorBrush(Color.FromArgb(224, 224, 56, 46)), 1.35);
+        const double step = 5.4;
+        int row = 0;
+        for (double y = 0; y < length + step; y += step, row++)
+        {
+            dc.DrawLine(lightV, new Point(cx - half, y), new Point(cx, y + 3.0));
+            dc.DrawLine(lightV, new Point(cx, y + 3.0), new Point(cx + half, y));
+            dc.DrawLine(darkV, new Point(cx - half, y + 2.6), new Point(cx, y + 5.2));
+            dc.DrawLine(darkV, new Point(cx, y + 5.2), new Point(cx + half, y + 2.6));
+            if (row % 4 == 1)
+                dc.DrawLine(redFleck, new Point(cx - 2.3, y + 1.2), new Point(cx + 1.6, y + 3.4));
+        }
+        dc.Pop();
+    }
+
+    private void DrawTwinCords(DrawingContext dc, double cx, double length)
+    {
+        if (length <= 4) return;
+        const double span = 62;
+        var shadowPen = new Pen(new SolidColorBrush(Color.FromArgb(72, 0, 0, 0)), 2.4);
+        var cordPen = new Pen(new SolidColorBrush(isDark ? Color.FromArgb(224, 160, 166, 178) : Color.FromArgb(224, 88, 94, 106)), 2.1);
+        var sheenPen = new Pen(new SolidColorBrush(Color.FromArgb(98, 255, 255, 255)), 0.7);
+        foreach (double dx in new[] { -span, span })
+        {
+            double x = cx + dx;
+            dc.DrawLine(shadowPen, new Point(x + 1.5, 2), new Point(x + 1.5, length));
+            dc.DrawLine(cordPen, new Point(x, 0), new Point(x, length));
+            dc.DrawLine(sheenPen, new Point(x - 0.5, 0), new Point(x - 0.5, length));
+        }
+    }
+
+    private void DrawWovenCameraStrap(DrawingContext dc, double cx, double length)
+    {
+        if (length <= 4) return;
+        const double strapW = 42;
+        var rect = new Rect(cx - strapW / 2, 0, strapW, length);
+
+        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(80, 0, 0, 0)), null, new Rect(rect.X + 2, 3, strapW, length));
+        dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(245, 36, 38, 46)),
+            new Pen(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)), 0.8), rect);
+
+        dc.PushClip(new RectangleGeometry(rect));
+        var weavePen = new Pen(new SolidColorBrush(Color.FromArgb(16, 255, 255, 255)), 1.0);
+        for (double y = -strapW; y < length + strapW; y += 5.5)
+            dc.DrawLine(weavePen, new Point(rect.Left, y), new Point(rect.Right, y + 18));
+
+        var stitchPen = new Pen(new SolidColorBrush(Color.FromArgb(160, 224, 56, 62)), 1.1)
+        {
+            DashStyle = new DashStyle([3.5, 3.0], 0)
+        };
+        dc.DrawLine(stitchPen, new Point(rect.Left + 5.5, 0), new Point(rect.Left + 5.5, length));
+        dc.DrawLine(stitchPen, new Point(rect.Right - 5.5, 0), new Point(rect.Right - 5.5, length));
+        dc.Pop();
+    }
+
+    private void DrawCinemaFilmStrip(DrawingContext dc, double cx, double length)
+    {
+        if (length <= 4) return;
+        const double filmW = 166;
+        var rect = new Rect(cx - filmW / 2, 0, filmW, length);
+
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(95, 0, 0, 0)), null, new Rect(rect.X + 2, 4, filmW, length), 10, 10);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(Color.FromArgb(228, 20, 23, 28)),
+            new Pen(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)), 1.0),
+            rect, 10, 10);
+
+        dc.PushClip(new RectangleGeometry(rect, 10, 10));
+        var holeBrush = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255));
+        for (double y = 10; y < length - 8; y += 18)
+        {
+            dc.DrawRoundedRectangle(holeBrush, null, new Rect(rect.Left + 5.5, y, 7, 10), 2, 2);
+            dc.DrawRoundedRectangle(holeBrush, null, new Rect(rect.Right - 12.5, y, 7, 10), 2, 2);
+        }
+        dc.Pop();
+    }
+
+    private void DrawPhotoSlot(DrawingContext dc, SlotGeometry geom, int slotNumber, double alpha, double hover, double dpi)
+    {
+        BitmapSource thumb;
+        try { thumb = history.Thumbnail(geom.Entry, 280); }
+        catch (IOException) { return; }
+        catch (NotSupportedException) { return; }
+
+        dc.PushOpacity(alpha);
+        dc.PushTransform(new TranslateTransform(geom.Center.X, geom.Center.Y));
+        dc.PushTransform(new RotateTransform(geom.RotationDeg));
+
+        double w = geom.CardRect.Width;
+        double h = geom.CardRect.Height;
+        var localRect = new Rect(-w / 2, -h / 2, w, h);
+        double corner = style == "暗房电影胶片" ? 4 : 9;
+
+        // 卡片软投影
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(Color.FromArgb((byte)(86 + hover * 34), 0, 0, 0)),
+            null,
+            new Rect(localRect.X + 2, localRect.Y + 5 + hover * 3, w, h),
+            corner, corner);
+
+        Brush frameFill = style switch
+        {
+            "扭绞天然麻绳" => new SolidColorBrush(Color.FromRgb(245, 240, 230)),
+            "徕卡编织伞绳" => new SolidColorBrush(Color.FromArgb(245, 36, 38, 46)),
+            "暗房电影胶片" => new SolidColorBrush(Color.FromArgb(242, 16, 17, 20)),
+            _ => new SolidColorBrush(isDark ? Color.FromArgb(245, 36, 38, 44) : Color.FromArgb(245, 248, 249, 252))
+        };
+        var borderPen = new Pen(
+            hover > 0.3
+                ? new SolidColorBrush(Color.FromArgb(220, 142, 163, 255))
+                : new SolidColorBrush(Color.FromArgb((byte)(style == "扭绞天然麻绳" ? 140 : 56), 255, 255, 255)),
+            hover > 0.3 ? 1.4 : 0.9);
+        dc.DrawRoundedRectangle(frameFill, borderPen, localRect, corner, corner);
+
+        double pad = style == "扭绞天然麻绳" ? 4.0 : (style == "暗房电影胶片" ? 2.0 : 2.5);
+        var imgRect = new Rect(localRect.X + pad, localRect.Y + pad, Math.Max(1, w - pad * 2), Math.Max(1, h - pad * 2));
+        double imgCorner = Math.Max(2, corner - 2);
+
+        dc.PushClip(new RectangleGeometry(imgRect, imgCorner, imgCorner));
+        dc.DrawRectangle(new SolidColorBrush(isDark ? Color.FromRgb(44, 47, 54) : Color.FromRgb(236, 238, 242)), null, imgRect);
+
+        double aspect = Math.Max(imgRect.Width / Math.Max(1, thumb.PixelWidth), imgRect.Height / Math.Max(1, thumb.PixelHeight));
+        double drawW = thumb.PixelWidth * aspect;
+        double drawH = thumb.PixelHeight * aspect;
+        var drawRect = new Rect(imgRect.X + (imgRect.Width - drawW) / 2, imgRect.Y + (imgRect.Height - drawH) / 2, drawW, drawH);
+        dc.DrawImage(thumb, drawRect);
+
+        if (style == "暗房电影胶片")
+        {
+            dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)), null, new Rect(imgRect.X, imgRect.Y, imgRect.Width, 16));
+            var ft = MakeText($"{slotNumber:00}A · SNAP", monoTypeface, 8.5, new SolidColorBrush(Color.FromArgb(228, 250, 184, 71)), dpi);
+            dc.DrawText(ft, new Point(imgRect.X + 5, imgRect.Y + 2.5));
+        }
+        dc.Pop();
+
+        DrawCardFastener(dc, localRect);
+
+        dc.Pop();
+        dc.Pop();
+
+        if (hover > 0.25)
+            DrawHoverActionBar(dc, geom, Math.Clamp((hover - 0.25) / 0.55, 0, 1), dpi);
+
+        dc.Pop();
+    }
+
+    private void DrawCardFastener(DrawingContext dc, Rect localRect)
+    {
+        switch (style)
+        {
+            case "扭绞天然麻绳":
+                dc.DrawRoundedRectangle(
+                    new SolidColorBrush(Color.FromArgb(245, 41, 41, 45)),
+                    new Pen(new SolidColorBrush(Color.FromArgb(68, 255, 255, 255)), 0.7),
+                    new Rect(-9, localRect.Top - 7, 18, 11), 2.5, 2.5);
+                break;
+            case "徕卡编织伞绳":
+                dc.DrawRoundedRectangle(
+                    new SolidColorBrush(Color.FromArgb(250, 26, 28, 33)),
+                    null,
+                    new Rect(-10, localRect.Top - 7, 20, 11), 2.5, 2.5);
+                dc.DrawRectangle(
+                    new SolidColorBrush(Color.FromArgb(242, 224, 56, 48)),
+                    null,
+                    new Rect(-6, localRect.Top - 2.2, 12, 1.5));
+                break;
+            case "双轨垂绳画廊":
+                foreach (double sx in new[] { localRect.Left + 8, localRect.Right - 15 })
+                    dc.DrawRoundedRectangle(
+                        new SolidColorBrush(Color.FromArgb(235, 210, 214, 220)),
+                        new Pen(new SolidColorBrush(Color.FromArgb(90, 0, 0, 0)), 0.6),
+                        new Rect(sx, localRect.Top - 4, 7, 8), 2, 2);
+                break;
+            case "相机编织宽挂带":
+                dc.DrawRoundedRectangle(
+                    new SolidColorBrush(Color.FromArgb(245, 56, 58, 64)),
+                    new Pen(new SolidColorBrush(Color.FromArgb(56, 255, 255, 255)), 0.7),
+                    new Rect(-14, localRect.Top - 5, 28, 7), 2, 2);
+                break;
+        }
+    }
+
+    private static List<ActionHit> ComputeActionHits(ClipboardEntry entry, Rect cardRect)
+    {
+        var kinds = new[] { ActionKind.Copy, ActionKind.Pin, ActionKind.Edit, ActionKind.Ocr };
+        const double itemW = 34;
+        const double gap = 4;
+        double totalW = kinds.Length * itemW + (kinds.Length - 1) * gap;
+        double x = cardRect.X + (cardRect.Width - totalW) / 2;
+        double y = cardRect.Bottom - 26;
+        var list = new List<ActionHit>(kinds.Length);
+        foreach (var kind in kinds)
+        {
+            list.Add(new ActionHit(kind, entry, new Rect(x, y, itemW, 22)));
+            x += itemW + gap;
+        }
+        return list;
+    }
+
+    private void DrawHoverActionBar(DrawingContext dc, SlotGeometry geom, double alpha, double dpi)
+    {
+        if (geom.ActionHits.Count == 0) return;
+        dc.PushOpacity(alpha);
+        var first = geom.ActionHits[0].Rect;
+        var last = geom.ActionHits[^1].Rect;
+        var pill = new Rect(first.Left - 4, first.Top - 3, last.Right - first.Left + 8, 28);
+
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(96, 0, 0, 0)), null, new Rect(pill.X + 1, pill.Y + 3, pill.Width, pill.Height), 9, 9);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(Color.FromArgb(224, 22, 24, 30)),
+            new Pen(new SolidColorBrush(Color.FromArgb(54, 255, 255, 255)), 0.8),
+            pill, 9, 9);
+
+        foreach (var hit in geom.ActionHits)
+        {
+            bool hot = hoveredSlotIndex == geom.Index && hoveredAction == hit.Kind;
+            if (hot)
+                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(225, 107, 128, 255)), null, hit.Rect, 6, 6);
+
+            string title = hit.Kind switch
+            {
+                ActionKind.Copy => "复制",
+                ActionKind.Pin => "贴图",
+                ActionKind.Edit => "编辑",
+                _ => "取字"
+            };
+            var ft = MakeText(title, sansTypeface, 10.5, Brushes.White, dpi);
+            dc.DrawText(ft, new Point(hit.Rect.X + (hit.Rect.Width - ft.Width) / 2, hit.Rect.Y + (hit.Rect.Height - ft.Height) / 2));
+        }
+        dc.Pop();
+    }
+
+    private void DrawEmptyCard(DrawingContext dc, double cx, double currentLength, double dpi)
+    {
+        double y = Math.Min(currentLength - 68, 86);
+        if (y <= 20) return;
+        var rect = new Rect(cx - 78, y, 156, 106);
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(84, 0, 0, 0)), null, new Rect(rect.X + 2, rect.Y + 4, rect.Width, rect.Height), 11, 11);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(isDark ? Color.FromArgb(242, 32, 34, 40) : Color.FromArgb(245, 246, 247, 250)),
+            new Pen(new SolidColorBrush(Color.FromArgb(46, 255, 255, 255)), 1.0),
+            rect, 11, 11);
+
+        var t = MakeText("暂无最近截图", sansTypeface, 12, isDark ? Brushes.White : Brushes.Black, dpi);
+        dc.DrawText(t, new Point(rect.X + (rect.Width - t.Width) / 2, rect.Top + 18));
+
+        var sub = MakeText("截图后自动挂在绳上", sansTypeface, 10.5, new SolidColorBrush(Color.FromRgb(148, 154, 166)), dpi);
+        dc.DrawText(sub, new Point(rect.X + (rect.Width - sub.Width) / 2, rect.Top + 38));
+
+        emptyButtonRect = new Rect(rect.X + (rect.Width - 84) / 2, rect.Bottom - 36, 84, 24);
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(hoveredEmptyButton ? Color.FromRgb(108, 126, 252) : Color.FromRgb(94, 114, 244)),
+            null, emptyButtonRect, 7, 7);
+        var bt = MakeText("立即截图", sansTypeface, 11, Brushes.White, dpi);
+        dc.DrawText(bt, new Point(emptyButtonRect.X + (emptyButtonRect.Width - bt.Width) / 2, emptyButtonRect.Y + (emptyButtonRect.Height - bt.Height) / 2));
+    }
+
+    private void DrawBottomHandleAndControls(DrawingContext dc, double cx, double bottomY, double dpi)
+    {
+        switch (style)
+        {
+            case "扭绞天然麻绳":
+            {
+                var knot = new Rect(cx - 10, bottomY - 4, 20, 15);
+                handleRect = new Rect(knot.X - 8, knot.Y - 4, knot.Width + 16, knot.Height + 8);
+                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(184, 148, 102)),
+                    new Pen(new SolidColorBrush(Color.FromArgb(190, 86, 61, 36)), 1.2), knot, 7, 7);
+                dc.DrawLine(new Pen(new SolidColorBrush(Color.FromArgb(200, 86, 61, 36)), 1.4),
+                    new Point(cx - 7, bottomY + 1), new Point(cx + 7, bottomY + 6));
+                var tasselPen = new Pen(new SolidColorBrush(Color.FromArgb(215, 199, 166, 120)), 1.2);
+                for (int i = -3; i <= 3; i++)
+                    dc.DrawLine(tasselPen, new Point(cx + i * 0.9, bottomY + 10), new Point(cx + i * 2.5, bottomY + 23 + (Math.Abs(i) % 2) * 3));
+                break;
+            }
+            case "徕卡编织伞绳":
+            {
+                var ferrule = new Rect(cx - 8, bottomY - 2, 16, 22);
+                handleRect = new Rect(ferrule.X - 8, ferrule.Y - 4, ferrule.Width + 16, ferrule.Height + 8);
+                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromRgb(43, 48, 56)), null, ferrule, 5, 5);
+                dc.DrawRectangle(new SolidColorBrush(Color.FromRgb(224, 56, 46)), null, new Rect(cx - 8, bottomY + 5, 16, 2.4));
+                break;
+            }
+            case "双轨垂绳画廊":
+            {
+                var bar = new Rect(cx - 68, bottomY - 2, 136, 8);
+                handleRect = new Rect(bar.X - 4, bar.Y - 6, bar.Width + 8, bar.Height + 12);
+                dc.DrawRoundedRectangle(new SolidColorBrush(isDark ? Color.FromRgb(92, 98, 110) : Color.FromRgb(198, 204, 214)), null, bar, 4, 4);
+                break;
+            }
+            case "相机编织宽挂带":
+            {
+                var center = new Point(cx, bottomY + 10);
+                handleRect = new Rect(cx - 20, bottomY - 8, 40, 36);
+                dc.DrawEllipse(new SolidColorBrush(Color.FromRgb(34, 36, 42)),
+                    new Pen(new SolidColorBrush(Color.FromRgb(230, 56, 62)), 2.4), center, 13, 13);
+                break;
+            }
+            case "暗房电影胶片":
+            {
+                var pill = new Rect(cx - 32, bottomY - 4, 64, 20);
+                handleRect = new Rect(pill.X - 4, pill.Y - 4, pill.Width + 8, pill.Height + 8);
+                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(240, 28, 30, 36)),
+                    new Pen(new SolidColorBrush(Color.FromArgb(170, 250, 184, 71)), 1.0), pill, 10, 10);
+                var ft = MakeText("35MM", monoTypeface, 9.5, new SolidColorBrush(Color.FromRgb(250, 184, 71)), dpi);
+                dc.DrawText(ft, new Point(pill.X + (pill.Width - ft.Width) / 2, pill.Y + (pill.Height - ft.Height) / 2));
+                break;
+            }
+        }
+
+        double ctrlAlpha = Math.Clamp((dropProgress - 0.5) * 2.0, 0, 1);
+        if (ctrlAlpha > 0.02)
+        {
+            dc.PushOpacity(ctrlAlpha);
+            double y = Math.Min(ActualHeight - 28, bottomY + 30);
+            var styleFt = MakeText(style, sansTypeface, 10, Brushes.White, dpi);
+            var edgeFt = MakeText(edge == "right" ? "⇄ 左侧" : "⇄ 右侧", sansTypeface, 10, Brushes.White, dpi);
+            double sw = styleFt.Width + 18;
+            double ew = edgeFt.Width + 14;
+            double totalW = sw + ew + 6;
+            double startX = Math.Clamp(cx - totalW / 2, 8, Math.Max(8, ActualWidth - totalW - 8));
+
+            stylePillRect = new Rect(startX, y, sw, 22);
+            edgePillRect = new Rect(startX + sw + 6, y, ew, 22);
+
+            DrawMiniPill(dc, stylePillRect, styleFt, hoveredStylePill);
+            DrawMiniPill(dc, edgePillRect, edgeFt, hoveredEdgePill);
+            dc.Pop();
+        }
+        else
+        {
+            stylePillRect = Rect.Empty;
+            edgePillRect = Rect.Empty;
+        }
+    }
+
+    private static void DrawMiniPill(DrawingContext dc, Rect rect, FormattedText text, bool hot)
+    {
+        dc.DrawRoundedRectangle(
+            new SolidColorBrush(hot ? Color.FromArgb(228, 56, 60, 72) : Color.FromArgb(214, 24, 26, 32)),
+            new Pen(new SolidColorBrush(Color.FromArgb((byte)(hot ? 96 : 44), 255, 255, 255)), 0.8),
+            rect, 11, 11);
+        dc.DrawText(text, new Point(rect.X + (rect.Width - text.Width) / 2, rect.Y + (rect.Height - text.Height) / 2));
+    }
+
+    private static void DrawDragGhost(DrawingContext dc, BitmapSource image, Point point)
+    {
+        var rect = new Rect(point.X - 56, point.Y - 38, 112, 76);
+        dc.PushOpacity(0.86);
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(110, 0, 0, 0)), null, new Rect(rect.X + 2, rect.Y + 6, rect.Width, rect.Height), 8, 8);
+        dc.PushClip(new RectangleGeometry(rect, 8, 8));
+        dc.DrawImage(image, rect);
+        dc.Pop();
+        dc.DrawRoundedRectangle(null, new Pen(new SolidColorBrush(Color.FromArgb(240, 138, 163, 255)), 1.5), rect, 8, 8);
+        dc.Pop();
+    }
+
+    private static FormattedText MakeText(string content, Typeface typeface, double size, Brush brush, double dpi) =>
+        new(content, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, size, brush, dpi);
+}

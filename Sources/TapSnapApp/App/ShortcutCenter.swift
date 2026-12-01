@@ -263,6 +263,8 @@ final class ShortcutCenter: ObservableObject {
             ToolBallController.shared.toggle()
         case .showHistory:
             environment.clipboardPanel.toggle()
+        case .showGallery:
+            environment.dropGalleryPanel.toggle()
         }
     }
 }

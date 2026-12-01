@@ -61,6 +61,9 @@ internal static class ToolbarGlyph
             "previous-frame" => "M3,3 V13 M13,3 L6,8 L13,13 Z",
             "next-frame" => "M13,3 V13 M3,3 L10,8 L3,13 Z",
             "play" => "M5,2 L13,8 L5,14 Z",
+            "star" => "M8,2 L9.9,5.8 L14,6.4 L11,9.3 L11.7,13.4 L8,11.5 L4.3,13.4 L5,9.3 L2,6.4 L6.1,5.8 Z",
+            "star-filled" => "M8,2 L9.9,5.8 L14,6.4 L11,9.3 L11.7,13.4 L8,11.5 L4.3,13.4 L5,9.3 L2,6.4 L6.1,5.8 Z",
+            "film" => "M2,3 H14 V13 H2 Z M5,3 V13 M11,3 V13 M2,6.5 H5 M11,6.5 H14 M2,9.5 H5 M11,9.5 H14",
             _ => string.Empty
         };
         if (outline.Length == 0)
@@ -84,7 +87,7 @@ internal static class ToolbarGlyph
         else
             path.SetBinding(Shape.StrokeProperty, new Binding("Foreground") { RelativeSource = new RelativeSource(
                 RelativeSourceMode.FindAncestor, typeof(Control), 1) });
-        if (symbol == "▦") path.SetBinding(Shape.FillProperty, new Binding("Stroke") { Source = path });
+        if (symbol is "▦" or "star-filled") path.SetBinding(Shape.FillProperty, new Binding("Stroke") { Source = path });
         var viewport = new Canvas { Width = 16, Height = 16, IsHitTestVisible = false };
         if (symbol is "◐" or "●")
         {

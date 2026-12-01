@@ -60,6 +60,8 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
             openSettings()
         case "history":
             showClipboardHistory()
+        case "gallery":
+            toggleDropGallery()
         default:
             environment.toast.info("未知命令：\(url.absoluteString)")
         }
@@ -114,6 +116,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
             sub.addItem(menuItem("贴图分组", action: #selector(showPinGroups), symbol: "folder"))
         })
         menu.addItem(shortcutMenuItem("剪贴板历史", action: #selector(showClipboardHistory), shortcut: .showHistory, symbol: "clock.arrow.circlepath"))
+        menu.addItem(shortcutMenuItem("侧边垂落画廊", action: #selector(toggleDropGallery), shortcut: .showGallery, symbol: "film"))
 
         menu.addItem(.separator())
 
@@ -333,6 +336,10 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func showClipboardHistory() {
         environment.clipboardPanel.toggle()
+    }
+
+    @objc private func toggleDropGallery() {
+        environment.dropGalleryPanel.toggle()
     }
 
     /// 延时截图：给用户 3 秒去摆好窗口。

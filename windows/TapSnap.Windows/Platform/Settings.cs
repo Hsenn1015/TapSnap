@@ -79,6 +79,10 @@ internal sealed class Settings
     public int DesktopToolbarY { get; set; } = int.MinValue;
     public int ToolBallX { get; set; } = int.MinValue;
     public int ToolBallY { get; set; } = int.MinValue;
+    public double HistoryWindowWidth { get; set; } = 690;
+    public double HistoryWindowHeight { get; set; } = 480;
+    public string GalleryStyle { get; set; } = "扭绞天然麻绳";
+    public string GalleryEdge { get; set; } = "right";
 
     public static Dictionary<string, Hotkey> Defaults() => new()
     {
@@ -89,7 +93,8 @@ internal sealed class Settings
         ["record"] = new(6, 0x52),
         ["ocr"] = new(6, 0x4F),
         ["quickTranslate"] = new(6, 0x54),
-        ["history"] = new(6, 0x48)
+        ["history"] = new(6, 0x48),
+        ["gallery"] = new(6, 0x47)
     };
 
     public static Settings Load()

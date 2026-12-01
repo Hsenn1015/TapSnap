@@ -221,6 +221,12 @@ Check(UpdateMetadata.ParseSha256Sums(sampleSums, "TapSnap-v0.2.21-windows-x64-Se
     "SHA256SUMS 校验清单解析支持标准双空格与星号格式");
 
 Check(oldSettings.AutoCheckUpdates, "默认开启自动检查更新");
+Check(Settings.Defaults().ContainsKey("gallery") &&
+      Math.Abs(oldSettings.HistoryWindowWidth - 690) < 0.01 &&
+      Math.Abs(oldSettings.HistoryWindowHeight - 480) < 0.01 &&
+      oldSettings.GalleryStyle == "扭绞天然麻绳" &&
+      oldSettings.GalleryEdge == "right",
+    "剪贴板历史窗口尺寸与侧边垂落画廊默认值正确");
 
 static void Check(bool passed, string description)
 {

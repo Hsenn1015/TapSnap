@@ -1,4 +1,5 @@
 import AppKit
+import TapSnapConfig
 import XCTest
 @testable import TapSnapApp
 
@@ -119,5 +120,60 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
         let restored = ClipboardHistory(storageDirectory: directory, pasteboard: board)
         XCTAssertEqual(restored.entries.count, 1)
         restored.stop()
+    }
+
+    func testPinRemoveSearchAndProtectedPruning() throws {
+        let directory = storage()
+        let board = pasteboard()
+        let history = ClipboardHistory(storageDirectory: directory, pasteboard: board)
+        write("older note", to: board, history: history)
+        write("important token", to: board, history: history)
+        try writeImage(to: board, history: history)
+        XCTAssertEqual(history.entries.count, 3)
+
+        let pinnedTarget = try XCTUnwrap(history.entries.first { $0.textValue == "older note" })
+        history.togglePin(pinnedTarget.id)
+        let sorted = history.filteredEntries(filter: .all)
+        XCTAssertEqual(sorted.first?.id, pinnedTarget.id)
+        XCTAssertEqual(history.filteredEntries(filter: .all, pinnedOnly: true).map(\.id), [pinnedTarget.id])
+        XCTAssertEqual(history.filteredEntries(filter: .all, query: "token").compactMap(\.textValue), ["important token"])
+        XCTAssertEqual(history.filteredEntries(filter: .images, query: "12x10").count, 1)
+
+        // 单条删除
+        let toDelete = try XCTUnwrap(history.entries.first { $0.textValue == "important token" })
+        history.remove(toDelete.id)
+        XCTAssertFalse(history.entries.contains { $0.id == toDelete.id })
+
+        // 超出容量时优先淘汰未收藏项，保留收藏置顶项
+        for idx in 0..<ClipboardHistory.capacity {
+            write("fill-\(idx)", to: board, history: history)
+        }
+        XCTAssertEqual(history.entries.count, ClipboardHistory.capacity)
+        XCTAssertTrue(history.entries.contains { $0.id == pinnedTarget.id && $0.isPinned })
+        history.stop()
+
+        // 重启后收藏状态持久化保留
+        let restored = ClipboardHistory(storageDirectory: directory, pasteboard: board)
+        XCTAssertTrue(restored.entries.contains { $0.id == pinnedTarget.id && $0.isPinned })
+        restored.stop()
+    }
+
+    func testClipboardSettingsAndDropGalleryDefaults() throws {
+        let defaults = Settings.withDefaultShortcuts()
+        XCTAssertNotNil(defaults.shortcuts[ShortcutAction.showGallery.rawValue])
+        XCTAssertEqual(DropGalleryStyle.allCases.map(\.displayName),
+                       ["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片"])
+
+        var settings = Settings()
+        settings.clipboard.windowWidth = 820
+        settings.clipboard.windowHeight = 560
+        settings.clipboard.galleryStyle = .cinemaFilm
+        settings.clipboard.galleryEdge = .left
+        let encoded = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(Settings.self, from: encoded)
+        XCTAssertEqual(decoded.clipboard.windowWidth, 820)
+        XCTAssertEqual(decoded.clipboard.windowHeight, 560)
+        XCTAssertEqual(decoded.clipboard.galleryStyle, .cinemaFilm)
+        XCTAssertEqual(decoded.clipboard.galleryEdge, .left)
     }
 }

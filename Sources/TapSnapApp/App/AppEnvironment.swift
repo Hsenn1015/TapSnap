@@ -48,10 +48,64 @@ final class AppEnvironment {
     lazy var shortcutCenter = ShortcutCenter(environment: self)
 
     let clipboardHistory = ClipboardHistory()
-    lazy var clipboardPanel = ClipboardHistoryPanel(
+    lazy var clipboardPanel: ClipboardHistoryPanel = ClipboardHistoryPanel(
         history: clipboardHistory,
+        config: config,
         theme: { [unowned self] in self.theme },
-        editImage: { [unowned self] image in self.openEditor(image: image, scale: 1) }
+        editImage: { [unowned self] image in self.openEditor(image: image, scale: 1) },
+        pinImage: { [unowned self] image in
+            self.pinGroups.show(image, from: nil, scale: 1)
+            self.toast.success("已贴图")
+        },
+        pinText: { [unowned self] text in
+            let mouse = NSEvent.mouseLocation
+            let screenScale = NSScreen.screens.first { $0.frame.contains(mouse) }?.backingScaleFactor
+                ?? NSScreen.main?.backingScaleFactor ?? 2
+            guard let rendered = PinTextRenderer.render(text, isDark: self.theme.isDark, scale: screenScale) else {
+                self.toast.error("无法生成文字贴图")
+                return
+            }
+            self.pinGroups.show(rendered.image, from: nil, scale: rendered.scale, sourceText: text)
+            self.toast.success("已贴出文字")
+        },
+        recognizeImage: { [unowned self] image in
+            self.ocrCoordinator.recognizeSilently(image)
+        },
+        openGallery: { [unowned self] in
+            self.dropGalleryPanel.show()
+        },
+        notify: { [unowned self] message in
+            self.toast.success(message)
+        }
+    )
+    lazy var dropGalleryPanel: DropGalleryPanel = DropGalleryPanel(
+        history: clipboardHistory,
+        config: config,
+        theme: { [unowned self] in self.theme },
+        editImage: { [unowned self] image in self.openEditor(image: image, scale: 1) },
+        pinImageAt: { [unowned self] image, point in
+            if let point {
+                let scale = NSScreen.screens.first { $0.frame.contains(point) }?.backingScaleFactor
+                    ?? NSScreen.main?.backingScaleFactor ?? 1
+                let size = CGSize(width: CGFloat(image.width) / max(1, scale), height: CGFloat(image.height) / max(1, scale))
+                let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
+                self.pinGroups.show(image, at: origin, scale: max(1, scale))
+            } else {
+                self.pinGroups.show(image, from: nil, scale: 1)
+            }
+        },
+        recognizeImage: { [unowned self] image in
+            self.ocrCoordinator.recognizeSilently(image)
+        },
+        openHistory: { [unowned self] in
+            self.clipboardPanel.show()
+        },
+        startCapture: { [unowned self] in
+            self.captureCoordinator.start(.edit)
+        },
+        notify: { [unowned self] message in
+            self.toast.success(message)
+        }
     )
     lazy var pinGroupsPanel = PinGroupsPanel(
         groups: pinGroups,

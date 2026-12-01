@@ -50,6 +50,7 @@ internal sealed class TapSnapHost : IDisposable
     private Window? desktopBar;
     private Window? toolBall;
     private Window? clipboardWindow;
+    private DropGalleryWindow? galleryWindow;
     private LongShotWindow? longShot;
     private RecordingWindow? recording;
     private RecordingPreview? recent;
@@ -84,6 +85,7 @@ internal sealed class TapSnapHost : IDisposable
             ["quickOcr"] = ("极速取字", () => Select(CaptureAction.QuickOcr)),
             ["quickTranslate"] = ("截图秒译", () => Select(CaptureAction.QuickTranslate)),
             ["history"] = ("剪贴板历史", ToggleHistory),
+            ["gallery"] = ("侧边垂落画廊", ToggleGallery),
             ["ocrFull"] = ("全屏文字识别", () => RecognitionService.OpenResult(Desktop.Capture(Desktop.CursorMonitor), RecognitionMode.Text)),
             ["toolBall"] = ("显示／隐藏悬浮球", () => ToggleDesktop(true))
         };
@@ -182,6 +184,7 @@ internal sealed class TapSnapHost : IDisposable
             AddTo(sub, "贴图分组", pins.Groups, "folder");
         });
         AddShortcutTo(menu.Items, "history", "history");
+        AddShortcutTo(menu.Items, "gallery", "film");
 
         AddSeparator(menu.Items);
 
@@ -739,9 +742,52 @@ internal sealed class TapSnapHost : IDisposable
     private void ToggleHistory()
     {
         if (clipboardWindow != null) { clipboardWindow.Close(); return; }
-        clipboardWindow = new ClipboardHistoryWindow(history, EditImage, settings.DarkTheme);
+        clipboardWindow = new ClipboardHistoryWindow(
+            history,
+            EditImage,
+            dark: settings.DarkTheme,
+            pinImage: img => { pins.Add(img); toast.Show("已贴图"); },
+            pinText: text =>
+            {
+                if (pins.AddText(text, settings.DarkTheme)) toast.Show("已贴图（纯文字）");
+            },
+            recognizeImage: img => RecognitionService.OpenResult(img, RecognitionMode.Text),
+            openGallery: ToggleGallery,
+            notify: msg => toast.Show(msg),
+            initialWidth: settings.HistoryWindowWidth,
+            initialHeight: settings.HistoryWindowHeight,
+            onSizeSaved: (w, h) =>
+            {
+                if (Math.Abs(settings.HistoryWindowWidth - w) >= 1 || Math.Abs(settings.HistoryWindowHeight - h) >= 1)
+                {
+                    settings.HistoryWindowWidth = Math.Round(w);
+                    settings.HistoryWindowHeight = Math.Round(h);
+                    settings.Save();
+                }
+            });
         clipboardWindow.Closed += (_, _) => clipboardWindow = null;
         clipboardWindow.Show();
+    }
+
+    private void ToggleGallery()
+    {
+        if (galleryWindow != null)
+        {
+            if (galleryWindow.IsRetracting) galleryWindow.Expand();
+            else galleryWindow.RetractAndClose();
+            return;
+        }
+        galleryWindow = new DropGalleryWindow(
+            history,
+            settings,
+            editImage: EditImage,
+            pinImageAt: (img, region) => pins.Add(img, region),
+            recognizeImage: img => RecognitionService.OpenResult(img, RecognitionMode.Text),
+            openHistory: ToggleHistory,
+            startCapture: () => Select(CaptureAction.Edit),
+            notify: msg => toast.Show(msg));
+        galleryWindow.Closed += (_, _) => galleryWindow = null;
+        galleryWindow.Show();
     }
 
     private void ShowPresets()
@@ -1099,6 +1145,35 @@ internal sealed class TapSnapHost : IDisposable
         Option(appearance, "深色界面", settings.DarkTheme, v => { settings.DarkTheme = v; SnapTheme.Apply(app, v); });
         Option(appearance, "显示悬浮球", settings.ShowToolBall, v => { if (v != settings.ShowToolBall) ToggleDesktop(true); });
         Option(appearance, "显示桌面工具栏", settings.ShowDesktopToolbar, v => { if (v != settings.ShowDesktopToolbar) ToggleDesktop(false); });
+        var galleryGroup = SettingsLayout.Group(general, "侧边垂落画廊");
+        settings.GalleryStyle = DropGalleryCatalog.ResolveStyle(settings.GalleryStyle);
+        settings.GalleryEdge = DropGalleryCatalog.ResolveEdge(settings.GalleryEdge);
+        var galleryStyleBox = new ComboBox { ItemsSource = DropGalleryCatalog.Styles, SelectedItem = settings.GalleryStyle, Width = 152 };
+        AutomationProperties.SetName(galleryStyleBox, "垂落画廊样式");
+        galleryStyleBox.SelectionChanged += (_, _) =>
+        {
+            if (galleryStyleBox.SelectedItem is not string chosen) return;
+            settings.GalleryStyle = DropGalleryCatalog.ResolveStyle(chosen);
+            settings.Save();
+            galleryWindow?.SyncPreferences();
+        };
+        SettingsLayout.Row(galleryGroup, "悬挂样式", galleryStyleBox);
+        var galleryEdgeBox = new ComboBox
+        {
+            ItemsSource = DropGalleryCatalog.Edges,
+            SelectedItem = DropGalleryCatalog.EdgeToDisplay(settings.GalleryEdge),
+            Width = 152
+        };
+        AutomationProperties.SetName(galleryEdgeBox, "垂落画廊位置");
+        galleryEdgeBox.SelectionChanged += (_, _) =>
+        {
+            if (galleryEdgeBox.SelectedItem is not string chosen) return;
+            settings.GalleryEdge = DropGalleryCatalog.DisplayToEdge(chosen);
+            settings.Save();
+            galleryWindow?.SyncPreferences();
+        };
+        SettingsLayout.Row(galleryGroup, "垂落位置", galleryEdgeBox);
+        SettingsLayout.Row(galleryGroup, "即时体验", RecordingWindow.Button("呼出预览", ToggleGallery));
         var demoGroup = SettingsLayout.Group(general, "录屏与演示");
         Option(demoGroup, "演示模式（允许录屏）", settings.AllowSelfCapture, v =>
         {
@@ -1568,6 +1643,8 @@ internal sealed class TapSnapHost : IDisposable
     {
         if (exiting) return;
         toast.Dismiss();
+        galleryWindow?.Close();
+        clipboardWindow?.Close();
         recent?.Dispose();
         pins.Shutdown();
         exiting = true;

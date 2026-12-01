@@ -239,6 +239,37 @@ public enum PinShadowStyle: String, CaseIterable, Sendable {
     }
 }
 
+/// 侧边垂落画廊的悬挂视觉样式。
+public enum DropGalleryStyle: String, CaseIterable, Codable, Hashable, Sendable {
+    case twistedHemp
+    case leicaParacord
+    case twinCord
+    case wovenStrap
+    case cinemaFilm
+
+    public var displayName: String {
+        switch self {
+        case .twistedHemp: return "扭绞天然麻绳"
+        case .leicaParacord: return "徕卡编织伞绳"
+        case .twinCord: return "双轨垂绳画廊"
+        case .wovenStrap: return "相机编织宽挂带"
+        case .cinemaFilm: return "暗房电影胶片"
+        }
+    }
+}
+
+/// 侧边垂落画廊垂落的屏幕边缘。
+public enum DropGalleryEdge: String, CaseIterable, Codable, Hashable, Sendable {
+    case left, right
+
+    public var displayName: String {
+        switch self {
+        case .left: return "屏幕左侧"
+        case .right: return "屏幕右侧"
+        }
+    }
+}
+
 public enum SelectionBorderStyle: String, CaseIterable, Sendable {
     case liquidGlass, viewfinder, editorial, pixelSteps, titanium, fabricStitch, dualWingHUD
 
@@ -724,6 +755,39 @@ public struct Settings: Codable, Hashable, Sendable {
         }
     }
 
+    public struct Clipboard: Codable, Hashable, Sendable {
+        public var windowWidth: Double = 690
+        public var windowHeight: Double = 480
+        private var galleryStyleRaw: String?
+        private var galleryEdgeRaw: String?
+
+        public var galleryStyle: DropGalleryStyle {
+            get { galleryStyleRaw.flatMap(DropGalleryStyle.init(rawValue:)) ?? .twistedHemp }
+            set { galleryStyleRaw = newValue == .twistedHemp ? nil : newValue.rawValue }
+        }
+
+        public var galleryEdge: DropGalleryEdge {
+            get { galleryEdgeRaw.flatMap(DropGalleryEdge.init(rawValue:)) ?? .right }
+            set { galleryEdgeRaw = newValue == .right ? nil : newValue.rawValue }
+        }
+
+        public init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case windowWidth, windowHeight
+            case galleryStyleRaw = "galleryStyle"
+            case galleryEdgeRaw = "galleryEdge"
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            windowWidth = max(360, min(1400, try values.decodeIfPresent(Double.self, forKey: .windowWidth) ?? 690))
+            windowHeight = max(400, min(1200, try values.decodeIfPresent(Double.self, forKey: .windowHeight) ?? 480))
+            galleryStyleRaw = try values.decodeIfPresent(String.self, forKey: .galleryStyleRaw)
+            galleryEdgeRaw = try values.decodeIfPresent(String.self, forKey: .galleryEdgeRaw)
+        }
+    }
+
     public var capture = Capture()
     public var pin = Pin()
     public var annotate = Annotate()
@@ -736,6 +800,11 @@ public struct Settings: Codable, Hashable, Sendable {
     public var longShot = LongShot()
     public var record = Record()
     public var appearance = Appearance()
+    private var clipboardSettings: Clipboard?
+    public var clipboard: Clipboard {
+        get { clipboardSettings ?? Clipboard() }
+        set { clipboardSettings = newValue }
+    }
     private var privacyRules: PrivacySettings?
     public var privacy: PrivacySettings {
         get { privacyRules ?? PrivacySettings() }
@@ -771,6 +840,8 @@ public struct Settings: Codable, Hashable, Sendable {
             KeyBinding(keyCode: 31, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
         settings.shortcuts[ShortcutAction.showHistory.rawValue] =
             KeyBinding(keyCode: 4, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
+        settings.shortcuts[ShortcutAction.showGallery.rawValue] =
+            KeyBinding(keyCode: 5, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
         return settings
     }
 }

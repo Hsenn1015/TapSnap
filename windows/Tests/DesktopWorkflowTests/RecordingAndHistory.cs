@@ -68,7 +68,20 @@ internal static partial class Program
         }
         Snapshot((FrameworkElement)window.Content, Path.Combine(output, "clipboard-filters.png"));
         window.Close();
-        Console.WriteLine("PASS one-click history segments for images, text and all entries.");
+
+        // 验证收藏置顶与侧边垂落画廊样式目录及呼出/收起生命周期
+        Require(DropGalleryCatalog.Styles.SequenceEqual(["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片"]),
+            "Unexpected drop gallery styles.");
+        var textEntry = history.Entries.First(e => e.Text == example);
+        history.TogglePin(textEntry.Id);
+        Require(history.Entries.First(e => e.Id == textEntry.Id).Pinned, "Pin toggle did not persist in memory.");
+        history.TogglePin(textEntry.Id);
+
+        shortcuts["gallery"].Action();
+        var gallery = Application.Current.Windows.OfType<DropGalleryWindow>().Single();
+        gallery.UpdateLayout();
+        gallery.Close();
+        Console.WriteLine("PASS one-click history segments, pinning, and side drop gallery lifecycle.");
     }
 
     private static void EditField(Window panel, string name, string text)
