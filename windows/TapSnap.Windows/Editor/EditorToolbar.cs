@@ -164,7 +164,7 @@ public sealed partial class EditorWindow
             };
         }
         styleOpenTimer.Stop();
-        styleOpenTimer.Interval = TimeSpan.FromMilliseconds(stylePopup?.IsOpen == true ? 120 : 260);
+        styleOpenTimer.Interval = TimeSpan.FromMilliseconds(600);
         styleOpenTimer.Start();
     }
 

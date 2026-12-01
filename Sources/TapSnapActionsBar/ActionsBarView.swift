@@ -136,8 +136,7 @@ public struct ActionsBarView: View {
                 hoverCloseTask?.cancel()
                 hoverCloseTask = nil
                 if openStyle != styleAction {
-                    let delayMs = openStyle == nil ? 260 : 120
-                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    try? await Task.sleep(for: .milliseconds(600))
                     guard !Task.isCancelled, hoveredButton == target else { return }
                     visibleTip = nil
                     openStyle = styleAction
