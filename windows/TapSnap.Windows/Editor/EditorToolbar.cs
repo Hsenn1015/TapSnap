@@ -21,6 +21,10 @@ public sealed partial class EditorWindow
 
     private readonly Dictionary<Button, DockTool> dockButtons = new();
     private Button? undoButton, redoButton;
+    private DispatcherTimer? styleOpenTimer;
+    private DispatcherTimer? styleCloseTimer;
+    private (DockTool Entry, FrameworkElement Anchor)? pendingStyleHover;
+    private FrameworkElement? activeStyleAnchor;
     private static readonly (string Value, string Label)[] InstalledFonts = Fonts.SystemFontFamilies
         .Select(family => (Value: family.Source, Label: family.Source))
         .Distinct().OrderBy(font => font.Label, StringComparer.CurrentCultureIgnoreCase).ToArray();
@@ -72,7 +76,19 @@ public sealed partial class EditorWindow
         AddDivider();
         foreach (DockTool entry in actions.Where(visible.Contains)) AddButton(entry);
         Button more = NewIcon("更多工具与操作", "⌄");
-        more.Click += (_, _) => ShowOverflow(more, hidden);
+        more.Click += (_, _) =>
+        {
+            CloseStylePopup();
+            ShowOverflow(more, hidden);
+        };
+        more.MouseEnter += (_, _) =>
+        {
+            var activeOverflow = hidden.FirstOrDefault(item => item.Options && item.Tool is AnnotationTool k &&
+                (selected >= 0 ? items[selected].Tool == k : tool == k));
+            if (activeOverflow is not null) ScheduleStyleOpen(activeOverflow, more);
+            else ScheduleStyleClose();
+        };
+        more.MouseLeave += (_, _) => ScheduleStyleClose();
         toolbar.Children.Add(more);
         AddDivider();
         AddButton(new DockTool("关闭编辑器", "×", Close));
@@ -96,9 +112,117 @@ public sealed partial class EditorWindow
     {
         Button button = NewIcon(tool.Title, tool.Symbol, tool.Shortcut);
         button.Click += (_, _) => Activate(tool, button);
+        AttachStyleHover(button, tool);
         toolbar.Children.Add(button);
         dockButtons.Add(button, tool);
         return button;
+    }
+
+    private void AttachStyleHover(FrameworkElement anchor, DockTool entry)
+    {
+        if (entry.Options && entry.Tool is not null)
+        {
+            anchor.MouseEnter += (_, _) => ScheduleStyleOpen(entry, anchor);
+            anchor.MouseLeave += (_, _) => ScheduleStyleClose();
+        }
+        else
+        {
+            anchor.MouseEnter += (_, _) => ScheduleStyleClose();
+        }
+    }
+
+    private void CloseStylePopup()
+    {
+        styleOpenTimer?.Stop();
+        styleCloseTimer?.Stop();
+        pendingStyleHover = null;
+        activeStyleAnchor = null;
+        if (stylePopup is not null) stylePopup.IsOpen = false;
+    }
+
+    private void ScheduleStyleOpen(DockTool entry, FrameworkElement anchor)
+    {
+        styleCloseTimer?.Stop();
+        if (!entry.Options || entry.Tool is not AnnotationTool kind) return;
+        if (stylePopup?.IsOpen == true && stylePopup.Tag is AnnotationTool shown && shown == kind &&
+            ReferenceEquals(activeStyleAnchor, anchor))
+            return;
+
+        pendingStyleHover = (entry, anchor);
+        if (styleOpenTimer is null)
+        {
+            styleOpenTimer = new DispatcherTimer();
+            styleOpenTimer.Tick += (_, _) =>
+            {
+                styleOpenTimer.Stop();
+                if (pendingStyleHover is not { } pending || !IsLoaded) return;
+                pendingStyleHover = null;
+                if (!pending.Anchor.IsMouseOver || pending.Entry.Tool is not AnnotationTool targetKind) return;
+                if (pending.Entry.Export && scanning) return;
+                if (stylePopup is not null) stylePopup.IsOpen = false;
+                ShowOptions(pending.Anchor, targetKind, pending.Entry.Title);
+            };
+        }
+        styleOpenTimer.Stop();
+        styleOpenTimer.Interval = TimeSpan.FromMilliseconds(stylePopup?.IsOpen == true ? 120 : 260);
+        styleOpenTimer.Start();
+    }
+
+    private void ScheduleStyleClose()
+    {
+        styleOpenTimer?.Stop();
+        pendingStyleHover = null;
+        if (stylePopup?.IsOpen != true) return;
+        if (styleCloseTimer is null)
+        {
+            styleCloseTimer = new DispatcherTimer();
+            styleCloseTimer.Tick += (_, _) =>
+            {
+                styleCloseTimer.Stop();
+                if (stylePopup?.IsOpen != true) return;
+                if (activeStyleAnchor?.IsMouseOver == true) return;
+                if (stylePopup.Child is FrameworkElement content && content.IsMouseOver) return;
+                if (Mouse.LeftButton == MouseButtonState.Pressed ||
+                    HasActivePopupControl(stylePopup.Child))
+                {
+                    styleCloseTimer.Interval = TimeSpan.FromMilliseconds(220);
+                    styleCloseTimer.Start();
+                    return;
+                }
+                CloseStylePopup();
+            };
+        }
+        styleCloseTimer.Stop();
+        styleCloseTimer.Interval = TimeSpan.FromMilliseconds(220);
+        styleCloseTimer.Start();
+    }
+
+    private static bool HasActivePopupControl(DependencyObject? root)
+    {
+        if (root is null) return false;
+        if (Keyboard.FocusedElement is TextBox focused && IsDescendantOf(focused, root)) return true;
+        return AnyOpenComboBox(root);
+    }
+
+    private static bool AnyOpenComboBox(DependencyObject root)
+    {
+        if (root is ComboBox combo && combo.IsDropDownOpen) return true;
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+            if (AnyOpenComboBox(VisualTreeHelper.GetChild(root, i))) return true;
+        return false;
+    }
+
+    private static bool IsDescendantOf(DependencyObject? current, DependencyObject ancestor)
+    {
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor)) return true;
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
     }
 
     private Button NewIcon(string label, string symbol, string? shortcut = null)
@@ -127,12 +251,9 @@ public sealed partial class EditorWindow
 
     private void Activate(DockTool entry, FrameworkElement anchor)
     {
-        bool close = stylePopup?.IsOpen == true && stylePopup.Tag is AnnotationTool shown && shown == entry.Tool;
-        if (stylePopup is not null) stylePopup.IsOpen = false;
+        CloseStylePopup();
         if (entry.Export && scanning) return;
         entry.Run();
-        if (entry.Tool == AnnotationTool.Crop && tool != AnnotationTool.Crop) return;
-        if (entry.Options && entry.Tool is AnnotationTool kind && !close) ShowOptions(anchor, kind, entry.Title);
     }
 
     private void ShowOverflow(Button anchor, List<DockTool> contents)
@@ -207,17 +328,25 @@ public sealed partial class EditorWindow
             CornerRadius = new CornerRadius(11), Child = stack,
             Margin = new Thickness(8), Effect = new DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Opacity = 0.22 }
         };
-        stylePopup = new Popup
+        box.MouseEnter += (_, _) => styleCloseTimer?.Stop();
+        box.MouseLeave += (_, _) => ScheduleStyleClose();
+        activeStyleAnchor = anchor;
+        var popup = new Popup
         {
             PlacementTarget = anchor,
             Placement = PlacementMode.Top,
             VerticalOffset = -8,
-            StaysOpen = false,
+            StaysOpen = true,
             AllowsTransparency = true,
             PopupAnimation = SystemParameters.ClientAreaAnimation ? PopupAnimation.Fade : PopupAnimation.None,
             Child = box,
             Tag = kind
         };
+        popup.Closed += (_, _) =>
+        {
+            if (ReferenceEquals(stylePopup, popup)) activeStyleAnchor = null;
+        };
+        stylePopup = popup;
         if (kind == AnnotationTool.Crop)
         {
             stack.Children.Add(Segments(new[] { (0d, "自由"), (1d, "1:1"), (4d / 3, "4:3"), (16d / 9, "16:9"), (9d / 16, "9:16") },

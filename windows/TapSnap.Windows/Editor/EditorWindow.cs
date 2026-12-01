@@ -199,6 +199,7 @@ public sealed partial class EditorWindow : Window
         root.Children.Add(canvasViewport);
         Content = root;
 
+        canvas.PreviewMouseDown += (_, _) => CloseStylePopup();
         canvas.MouseLeftButtonDown += CanvasDown;
         canvas.MouseLeftButtonUp += CanvasUp;
         canvas.MouseMove += CanvasMove;
@@ -222,7 +223,9 @@ public sealed partial class EditorWindow : Window
             e.Handled = true;
         };
         PreviewKeyDown += HandleKey;
-        Closed += (_, _) => { if (stylePopup is not null) stylePopup.IsOpen = false; };
+        Deactivated += (_, _) => CloseStylePopup();
+        LocationChanged += (_, _) => CloseStylePopup();
+        Closed += (_, _) => CloseStylePopup();
         RefreshSurface();
     }
 
@@ -322,8 +325,10 @@ public sealed partial class EditorWindow : Window
         var pixels = OptionAction("原始像素");
         fit.Click += (_, _) => ChangeScale(false);
         pixels.Click += (_, _) => ChangeScale(true);
+        var privacyTool = Tool("隐私打码", "shield", AnnotationTool.Privacy);
         var privacy = NewIcon("隐私打码", "shield");
-        privacy.Click += (_, _) => Activate(Tool("隐私打码", "shield", AnnotationTool.Privacy), privacy);
+        privacy.Click += (_, _) => Activate(privacyTool, privacy);
+        AttachStyleHover(privacy, privacyTool);
         var pinOutput = OptionAction("贴图", () => Export(pin, close: true), closePopup: false);
         var copyOutput = OptionAction("复制", () => Export(copy), closePopup: false);
         var saveOutput = OptionAction("保存", SaveLongShot, closePopup: false);
@@ -979,7 +984,16 @@ public sealed partial class EditorWindow : Window
 
     private void HandleKey(object sender, KeyEventArgs args)
     {
-        if (inline is not null || (stylePopup?.IsOpen ?? false)) return;
+        if (inline is not null) return;
+        if (stylePopup?.IsOpen == true)
+        {
+            if (args.Key == Key.Escape)
+            {
+                CloseStylePopup();
+                args.Handled = true;
+            }
+            return;
+        }
         if (OperationShortcut.Match(Shortcuts.FromEvent(args), operationHotkeys) is { } action &&
             RunOperationShortcut(action, args.IsRepeat))
         {

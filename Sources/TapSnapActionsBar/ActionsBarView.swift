@@ -1,3 +1,4 @@
+import AppKit
 import TapSnapIcons
 import TapSnapTheme
 import TapSnapUI
@@ -25,6 +26,8 @@ public struct ActionsBarView: View {
     @Binding private var openStyle: ActionKind?
     @State private var hoveredButton: HoverTarget?
     @State private var visibleTip: HoverTarget?
+    @State private var hoveringPopover = false
+    @State private var hoverCloseTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private enum HoverTarget: Hashable {
@@ -125,7 +128,24 @@ public struct ActionsBarView: View {
         }
         .animation(reduceMotion ? nil : Interaction.hover, value: visibleTip)
         .task(id: hoveredButton) {
-            guard showsToolTips, !usesNativeToolTips, let target = hoveredButton, openStyle == nil else { return }
+            guard let target = hoveredButton else {
+                scheduleHoverClose()
+                return
+            }
+            if let styleAction = hoverStyleAction(for: target, layout: layout) {
+                hoverCloseTask?.cancel()
+                hoverCloseTask = nil
+                if openStyle != styleAction {
+                    let delayMs = openStyle == nil ? 260 : 120
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, hoveredButton == target else { return }
+                    visibleTip = nil
+                    openStyle = styleAction
+                }
+                return
+            }
+            if openStyle != nil { scheduleHoverClose() }
+            guard showsToolTips, !usesNativeToolTips, openStyle == nil else { return }
             try? await Task.sleep(for: .milliseconds(300))
             guard !Task.isCancelled, hoveredButton == target, openStyle == nil else { return }
             visibleTip = target
@@ -133,6 +153,13 @@ public struct ActionsBarView: View {
         .onChange(of: selectedTool) { _, action in
             visibleTip = nil
             if openStyle != action { openStyle = nil }
+        }
+        .onChange(of: openStyle) { _, value in
+            if value == nil {
+                hoveringPopover = false
+                hoverCloseTask?.cancel()
+                hoverCloseTask = nil
+            }
         }
     }
 
@@ -152,12 +179,37 @@ public struct ActionsBarView: View {
         }
     }
 
+    private func hoverStyleAction(for target: HoverTarget, layout: ActionsBarLayout) -> ActionKind? {
+        guard annotationOptions != nil else { return nil }
+        switch target {
+        case .action(let action):
+            return action.hasOptionsPanel ? action : nil
+        case .more:
+            guard let current = selectedTool, layout.overflow.contains(current), current.hasOptionsPanel else {
+                return nil
+            }
+            return current
+        }
+    }
+
+    private func scheduleHoverClose() {
+        guard openStyle != nil else { return }
+        hoverCloseTask?.cancel()
+        hoverCloseTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(220))
+            guard !Task.isCancelled, !hoveringPopover else { return }
+            if let open = openStyle, hoveredButton == .action(open) { return }
+            if let app = NSApp, app.keyWindow?.firstResponder is NSTextView { return }
+            openStyle = nil
+        }
+    }
+
     private func activate(_ action: ActionKind) {
         visibleTip = nil
-        hoveredButton = nil
-        let nextStyle = action.hasOptionsPanel && annotationOptions != nil && openStyle != action ? action : nil
+        hoverCloseTask?.cancel()
+        hoverCloseTask = nil
         onSelect(action)
-        openStyle = nextStyle
+        if openStyle != action { openStyle = nil }
     }
 
     private func styleBinding(for actions: [ActionKind]) -> Binding<Bool> {
@@ -204,12 +256,25 @@ public struct ActionsBarView: View {
             isEnabled: enabled
         ) { activate(action) }
             .accessibilityLabel(label)
-            .accessibilityHint(action == .privacy ? "打开打码工具、扫描和规则" :
-                action.hasOptionsPanel ? "点击选择工具并打开样式" : hint(for: action))
+            .accessibilityHint(action == .privacy ? "点击切换隐私打码，悬浮打开扫描与规则" :
+                action.hasOptionsPanel ? "点击选择工具，悬浮打开样式" : hint(for: action))
             .accessibilityIdentifier("editor-tool-\(action.rawValue)")
         return hover(button, target: .action(action))
             .popover(isPresented: styleBinding(for: [action]), arrowEdge: .top) {
-                annotationOptions?(action)
+                popoverContent(for: action)
+            }
+    }
+
+    @ViewBuilder private func popoverContent(for action: ActionKind) -> some View {
+        annotationOptions?(action)
+            .onHover { inside in
+                hoveringPopover = inside
+                if inside {
+                    hoverCloseTask?.cancel()
+                    hoverCloseTask = nil
+                } else {
+                    scheduleHoverClose()
+                }
             }
     }
 
@@ -239,7 +304,7 @@ public struct ActionsBarView: View {
         .accessibilityLabel("更多工具与操作")
         return hover(menu, target: .more)
             .popover(isPresented: styleBinding(for: actions), arrowEdge: .top) {
-                if let openStyle, actions.contains(openStyle) { annotationOptions?(openStyle) }
+                if let openStyle, actions.contains(openStyle) { popoverContent(for: openStyle) }
             }
     }
 }
