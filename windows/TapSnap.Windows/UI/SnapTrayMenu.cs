@@ -477,6 +477,12 @@ internal sealed class SnapTrayMenu : Forms.ToolStripProfessionalRenderer
                 g.FillEllipse(fill, R(7.2f, 4.4f, 1.6f, 1.6f));
                 break;
 
+            case "update":
+                g.DrawEllipse(pen, R(2, 2, 12, 12));
+                g.DrawLine(pen, P(8, 5), P(8, 11));
+                g.DrawLines(pen, [P(5.2f, 8.4f), P(8, 11.2f), P(10.8f, 8.4f)]);
+                break;
+
             case "power":
                 g.DrawArc(pen, R(2.8f, 3.2f, 10.4f, 10.4f), -50, 280);
                 g.DrawLine(pen, P(8, 2), P(8, 7.8f));

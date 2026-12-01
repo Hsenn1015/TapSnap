@@ -178,6 +178,50 @@ Check(namingReloaded.NamingMode == CaptureFileNamingMode.CustomPrefixSequence &&
       namingReloaded.FileNamePrefix == "演示步骤",
     "自定义文件命名模式与前缀持久化正常");
 
+// 自动更新元数据与版本/校验解析测试
+Check(UpdateMetadata.IsNewerVersion("0.2.20", "v0.2.21") &&
+      UpdateMetadata.IsNewerVersion("0.2.9", "0.10.0") &&
+      UpdateMetadata.IsNewerVersion("0.2.21-beta.1", "0.2.21") &&
+      !UpdateMetadata.IsNewerVersion("0.2.21", "v0.2.21") &&
+      !UpdateMetadata.IsNewerVersion("0.2.21", "0.2.20") &&
+      !UpdateMetadata.IsNewerVersion("0.2.21", "0.2.21-beta.1"),
+    "SemVer 版本号比较正确处理 v 前缀、多位数及预发布版本");
+
+Check(UpdateMetadata.IsTrustedDownloadUrl("https://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/TapSnap-v0.2.21-windows-x64-Setup.exe") &&
+      UpdateMetadata.IsTrustedDownloadUrl("https://objects.githubusercontent.com/github-production-release-asset/test.exe") &&
+      !UpdateMetadata.IsTrustedDownloadUrl("http://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/test.exe") &&
+      !UpdateMetadata.IsTrustedDownloadUrl("https://evil.example.com/TapSnap.exe"),
+    "仅信任 GitHub HTTPS 下载链接");
+
+const string sampleRelease = """
+{
+  "tag_name": "v0.2.21",
+  "html_url": "https://github.com/Hsenn1015/TapSnap/releases/tag/v0.2.21",
+  "body": "修复若干体验问题",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    { "name": "TapSnap-v0.2.21-windows-x64-Setup.exe", "browser_download_url": "https://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/TapSnap-v0.2.21-windows-x64-Setup.exe", "size": 72000000 },
+    { "name": "TapSnap-v0.2.21-windows-x64.zip", "browser_download_url": "https://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/TapSnap-v0.2.21-windows-x64.zip", "size": 99000000 },
+    { "name": "TapSnap-v0.2.21-windows-arm64-Setup.exe", "browser_download_url": "https://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/TapSnap-v0.2.21-windows-arm64-Setup.exe", "size": 62000000 },
+    { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/Hsenn1015/TapSnap/releases/download/v0.2.21/SHA256SUMS.txt", "size": 512 }
+  ]
+}
+""";
+var parsedX64 = UpdateMetadata.ParseReleaseJson(sampleRelease, "x64");
+var parsedArm64 = UpdateMetadata.ParseReleaseJson(sampleRelease, "arm64");
+Check(parsedX64 is { Tag: "v0.2.21", InstallerAsset.Name: "TapSnap-v0.2.21-windows-x64-Setup.exe", PortableAsset.Name: "TapSnap-v0.2.21-windows-x64.zip", ChecksumAsset.Name: "SHA256SUMS.txt" } &&
+      parsedArm64 is { InstallerAsset.Name: "TapSnap-v0.2.21-windows-arm64-Setup.exe" },
+    "GitHub Release JSON 正确按架构匹配安装包、便携包与校验文件");
+
+const string sampleSums = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  TapSnap-v0.2.21-windows-x64-Setup.exe\nfedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *TapSnap-v0.2.21-windows-arm64-Setup.exe\n";
+Check(UpdateMetadata.ParseSha256Sums(sampleSums, "TapSnap-v0.2.21-windows-x64-Setup.exe") == "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" &&
+      UpdateMetadata.ParseSha256Sums(sampleSums, "TapSnap-v0.2.21-windows-arm64-Setup.exe") == "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210" &&
+      UpdateMetadata.ParseSha256Sums(sampleSums, "missing.exe") is null,
+    "SHA256SUMS 校验清单解析支持标准双空格与星号格式");
+
+Check(oldSettings.AutoCheckUpdates, "默认开启自动检查更新");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

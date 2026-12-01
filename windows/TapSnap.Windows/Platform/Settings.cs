@@ -60,6 +60,8 @@ internal sealed class Settings
     public bool ShowDesktopToolbar { get; set; }
     public bool ShowToolBall { get; set; }
     public bool StartAtLogin { get; set; }
+    public bool AutoCheckUpdates { get; set; } = true;
+    public string? IgnoredUpdateVersion { get; set; }
     public int RecordFrameRate { get; set; } = 30;
     public bool RecordCursor { get; set; } = true;
     public bool RecordMicrophone { get; set; }

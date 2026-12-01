@@ -39,6 +39,7 @@ internal sealed class TapSnapHost : IDisposable
     private readonly ClipboardHistory history = new();
     private readonly PinManager pins = new();
     private readonly StatusToast toast = new();
+    private readonly AppUpdater updater;
     private readonly Forms.NotifyIcon tray;
     private readonly Dictionary<string, (string Title, Action Action)> hotkeyActions;
     private readonly Dictionary<string, (Forms.ToolStripMenuItem Item, string Title)> hotkeyMenu = new();
@@ -64,6 +65,11 @@ internal sealed class TapSnapHost : IDisposable
         Desktop.AllowSelfCapture = settings.AllowSelfCapture;
         SnapTheme.Initialize(app, settings.DarkTheme);
         TranslationEngine.Prewarm(RecognitionService.Settings);
+        updater = new AppUpdater(
+            settings,
+            toast,
+            isBusy: () => selecting || longShot != null || recording != null,
+            exitForInstall: () => { PrepareToExit(); app.Shutdown(); });
         hotkeyActions = new()
         {
             ["capture"] = ("截图", () => Select(CaptureAction.Edit)),
@@ -120,6 +126,7 @@ internal sealed class TapSnapHost : IDisposable
         Forms.ToolStripMenuItem desktopBarItem = null!;
         Forms.ToolStripMenuItem toolBallItem = null!;
         Forms.ToolStripMenuItem demoModeItem = null!;
+        Forms.ToolStripMenuItem updateBannerItem = null!;
 
         // 核心捕获（与 macOS MenuBarController 对齐）
         AddShortcutTo(menu.Items, "capture", "capture");
@@ -179,6 +186,8 @@ internal sealed class TapSnapHost : IDisposable
 
         // 设置与维护
         AddTo(menu.Items, "设置…", ShowSettings, "settings");
+        updateBannerItem = AddTo(menu.Items, "检查更新…", () => updater.OpenAvailableOrCheck(), "update");
+        updateBannerItem.Available = false;
         AddSubmenu("更多", "more", sub =>
         {
             desktopBarItem = AddTo(sub, "桌面工具栏", () => ToggleDesktop(false), "dock");
@@ -187,12 +196,22 @@ internal sealed class TapSnapHost : IDisposable
             AddTo(sub, "权限检查", CheckCapture, "shieldCheck");
             AddTo(sub, "使用指南", ShowGuide, "book");
             AddSeparator(sub);
-            AddTo(sub, "关于 TapSnap", () => Info("TapSnap · Windows"), "info");
+            AddTo(sub, "检查更新…", () => _ = updater.CheckForUpdatesAsync(interactive: true), "update");
+            AddTo(sub, "关于 TapSnap", () => Info($"TapSnap {AppUpdater.FormatDisplayVersion(AppUpdater.CurrentVersionString())} · Windows"), "info");
         });
         AddTo(menu.Items, "退出", () => { PrepareToExit(); app.Shutdown(); }, "power");
 
+        void SyncUpdateBanner()
+        {
+            var latest = updater.AvailableUpdate;
+            updateBannerItem.Available = latest is not null;
+            updateBannerItem.Text = latest is not null ? $"有新版 {latest.Tag} · 查看…" : "检查更新…";
+        }
+        updater.AvailabilityChanged += SyncUpdateBanner;
+
         menu.Opening += (_, _) =>
         {
+            SyncUpdateBanner();
             repeatLastItem.Enabled = lastSelection is { Width: >= 2, Height: >= 2 };
             editRecentItem.Enabled = recentScreenshot is not null;
             togglePinsItem.Text = pins.IsAllHidden ? "显示所有贴图" : "隐藏所有贴图";
@@ -213,6 +232,7 @@ internal sealed class TapSnapHost : IDisposable
         BindHotkeys();
         if (settings.ShowDesktopToolbar) ShowDesktop(false);
         if (settings.ShowToolBall) ShowDesktop(true);
+        updater.Start();
     }
 
     private void BindHotkeys()
@@ -1307,6 +1327,15 @@ internal sealed class TapSnapHost : IDisposable
         var versionBadge = new TextBlock { Text = versionText, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         versionBadge.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
         SettingsLayout.Row(product, "当前版本", versionBadge);
+        Option(product, "自动检查更新", settings.AutoCheckUpdates, v =>
+        {
+            settings.AutoCheckUpdates = v;
+            updater.SetAutoCheckEnabled(v);
+        });
+        var checkUpdateButton = RecordingWindow.Button(
+            updater.AvailableUpdate is { } availableUpdate ? $"更新到 {availableUpdate.Tag}…" : "检查更新…",
+            () => updater.OpenAvailableOrCheck(window));
+        SettingsLayout.Row(product, "软件更新", checkUpdateButton);
         SettingsLayout.Row(product, "使用指南", RecordingWindow.Button("打开…", ShowGuide));
         SettingsLayout.Row(product, "桌面截图", RecordingWindow.Button("检查权限", CheckCapture));
 
@@ -1538,6 +1567,7 @@ internal sealed class TapSnapHost : IDisposable
     public void Dispose()
     {
         PrepareToExit();
+        updater.Dispose();
         shortcuts.Dispose();
         history.Dispose();
         tray.Visible = false;
