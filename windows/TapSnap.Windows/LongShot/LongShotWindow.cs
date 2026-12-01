@@ -200,13 +200,16 @@ internal sealed class LongShotWindow : Window
         imageLayer.Children.Add(liveViewport);
         scroll.Content = imageLayer;
         scroll.SizeChanged += (_, _) => LayoutPreview();
-
-        var previewCard = new Border
+        scroll.ScrollChanged += (_, e) =>
         {
-            Child = scroll,
-            BorderThickness = new Thickness(1),
+            if (e.ViewportWidthChange != 0)
+                LayoutPreview();
+        };
+
+        var shadowPlate = new Border
+        {
             CornerRadius = new CornerRadius(10),
-            ClipToBounds = true,
+            IsHitTestVisible = false,
             Effect = new DropShadowEffect
             {
                 Color = Colors.Black,
@@ -216,9 +219,22 @@ internal sealed class LongShotWindow : Window
                 Opacity = 0.06
             }
         };
+        shadowPlate.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsCard");
+
+        var previewCard = new Border
+        {
+            Child = scroll,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            ClipToBounds = true
+        };
         previewCard.SetResourceReference(Border.BackgroundProperty, "Snap.SettingsCard");
         previewCard.SetResourceReference(Border.BorderBrushProperty, "Snap.SettingsCardBorder");
-        root.Children.Add(previewCard);
+
+        var previewHost = new Grid();
+        previewHost.Children.Add(shadowPlate);
+        previewHost.Children.Add(previewCard);
+        root.Children.Add(previewHost);
 
         Content = root;
         Status("在蓝框内向下滚动正文，按 Enter 完成");
@@ -831,8 +847,12 @@ internal sealed class LongShotWindow : Window
     private void LayoutPreview()
     {
         if (image.Source is not BitmapSource value || stitcher == null) return;
-        image.Width = Math.Max(1, scroll.ViewportWidth - 1);
-        image.Height = image.Width * value.PixelHeight / value.PixelWidth;
+        double available = scroll.ViewportWidth > 1
+            ? scroll.ViewportWidth
+            : Math.Max(0, scroll.ActualWidth - (scroll.ComputedVerticalScrollBarVisibility == Visibility.Visible ? SystemParameters.VerticalScrollBarWidth : 0));
+        if (available <= 1) return;
+        image.Width = Math.Max(1, available - 1);
+        image.Height = image.Width * value.PixelHeight / Math.Max(1, value.PixelWidth);
         imageLayer.Width = image.Width;
         imageLayer.Height = image.Height;
         if (viewport is not { } view) return;

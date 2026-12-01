@@ -195,6 +195,13 @@ internal static class Desktop
 
     public static void Flush() => DwmFlush();
 
+    public static void DisableTransitions(Window window)
+    {
+        IntPtr handle = new WindowInteropHelper(window).EnsureHandle();
+        int disable = 1;
+        _ = DwmSetWindowAttribute(handle, 3, ref disable, sizeof(int));
+    }
+
     [StructLayout(LayoutKind.Sequential)]
     private struct NativeRect { public int Left, Top, Right, Bottom; }
 
@@ -214,6 +221,8 @@ internal static class Desktop
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out NativeRect result, int size);
     [DllImport("dwmapi.dll")]
     private static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out int result, int size);
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")]

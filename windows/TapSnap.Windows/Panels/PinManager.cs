@@ -124,9 +124,13 @@ internal sealed class PinManager
         catch (JsonException) { }
     }
 
-    public void Add(BitmapSource image) => Add(image, null, null);
+    public bool IsAllHidden => allHidden;
+    public bool CanRestore => closed.Count > 0 && open.Count < 40;
 
-    public void Add(BitmapSource image, DrawingRect? screenRegion) => Add(image, screenRegion, null);
+    public void Add(BitmapSource image) => Add(image, null, null, null);
+
+    public void Add(BitmapSource image, DrawingRect? screenRegion, Action? onPresented = null) =>
+        Add(image, screenRegion, null, onPresented);
 
     public bool AddText(string text, bool isDark)
     {
@@ -135,11 +139,11 @@ internal sealed class PinManager
         double scale = Desktop.ScaleForMonitor(Desktop.CursorMonitor);
         var rendered = PinTextRenderer.Render(trimmed, isDark, Math.Max(2.0, scale));
         if (rendered is null) return false;
-        Add(rendered, null, trimmed);
+        Add(rendered, null, trimmed, null);
         return true;
     }
 
-    public void Add(BitmapSource image, DrawingRect? screenRegion, string? sourceText)
+    public void Add(BitmapSource image, DrawingRect? screenRegion, string? sourceText, Action? onPresented = null)
     {
         var bytes = ContentBytes(image);
         Directory.CreateDirectory(folder);
@@ -168,10 +172,21 @@ internal sealed class PinManager
         }
         var item = new PinInfo(Guid.NewGuid(), "默认", x, y, width, height,
             preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes, SourceText: sourceText);
-        if (bytes <= MaximumContentBytes) Images.Save(image, PathFor(item.Id));
         MakeRoom(bytes);
-        Show(item, image, activate: true);
-        Save();
+        var pin = Show(item, image, activate: true, onPresented: onPresented);
+        void Persist()
+        {
+            try
+            {
+                if (bytes <= MaximumContentBytes) Images.Save(image, PathFor(item.Id));
+                Save();
+            }
+            catch (IOException) { }
+        }
+        if (pin.IsVisible)
+            _ = pin.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(Persist));
+        else
+            Persist();
     }
 
     public void Toggle()
@@ -296,7 +311,7 @@ internal sealed class PinManager
         window.Show();
     }
 
-    private void Show(PinInfo info, BitmapSource image, bool activate = false)
+    private PinWindow Show(PinInfo info, BitmapSource image, bool activate = false, Action? onPresented = null)
     {
         var pin = new PinWindow(info, image, preferences, style =>
             SetPreferences(preferences with { Shadow = true, ShadowStyle = style }));
@@ -314,13 +329,35 @@ internal sealed class PinManager
         };
         if (ShouldShow(pin))
         {
+            if (onPresented is not null)
+            {
+                bool notified = false;
+                void Notify()
+                {
+                    if (notified) return;
+                    notified = true;
+                    onPresented();
+                    if (activate && !info.ClickThrough && pin.IsVisible)
+                    {
+                        pin.Activate();
+                        Keyboard.Focus(pin);
+                    }
+                }
+                pin.ContentRendered += (_, _) => Notify();
+                pin.Closed += (_, _) => Notify();
+            }
             pin.Show();
-            if (activate && !info.ClickThrough)
+            if (onPresented is null && activate && !info.ClickThrough)
             {
                 pin.Activate();
                 Keyboard.Focus(pin);
             }
         }
+        else
+        {
+            onPresented?.Invoke();
+        }
+        return pin;
     }
 
     public void Shutdown()
@@ -563,6 +600,7 @@ internal sealed class PinWindow : Window
         ApplyImageTransform();
         SourceInitialized += (_, _) =>
         {
+            Desktop.DisableTransitions(this);
             var bounds = new DrawingRect(info.X, info.Y, 1, 1);
             if (!Desktop.Monitors().Any(d => d.Bounds.Contains(bounds.Location))) bounds.Location = Desktop.Cursor;
             Desktop.Place(this, bounds, keepSize: true);

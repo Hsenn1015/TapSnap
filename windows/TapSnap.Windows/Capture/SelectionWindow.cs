@@ -87,11 +87,20 @@ internal sealed class SelectionWindow : Window
         Content = canvas;
         Focusable = true;
         WindowStartupLocation = WindowStartupLocation.Manual;
+        double initialScale = Math.Max(1.0, Desktop.ScaleForMonitor(monitor));
+        Left = monitor.Left / initialScale;
+        Top = monitor.Top / initialScale;
+        Width = monitor.Width / initialScale;
+        Height = monitor.Height / initialScale;
 
-        var image = new Image { Source = screenshot, Stretch = Stretch.Fill, IsHitTestVisible = false };
+        var image = new Image { Source = screenshot, Stretch = Stretch.Fill, IsHitTestVisible = false, Width = Width, Height = Height };
         canvas.Children.Add(image);
         canvas.Children.Add(shade);
-        border = new SelectionBorder(settings.SelectionBorder, settings.SelectionBorderMotion, settings.SelectionBorderPalette);
+        border = new SelectionBorder(settings.SelectionBorder, settings.SelectionBorderMotion, settings.SelectionBorderPalette)
+        {
+            Width = Width,
+            Height = Height
+        };
         canvas.Children.Add(border);
 
         tag = Badge(dimensions);
@@ -193,6 +202,7 @@ internal sealed class SelectionWindow : Window
 
         SourceInitialized += (_, _) =>
         {
+            Desktop.DisableTransitions(this);
             Desktop.Place(this, monitor);
             var handle = new WindowInteropHelper(this).Handle;
             HwndSource.FromHwnd(handle)?.AddHook(ActivateOnClick);
@@ -323,13 +333,26 @@ internal sealed class SelectionWindow : Window
     }
 
     public static Selection? Select(CaptureAction action, Settings settings, bool windowsOnly = false, bool preset = false,
-        DrawingRect? lastSelection = null, string? sourceAppName = null)
+        DrawingRect? lastSelection = null, string? sourceAppName = null, Action<Selection, Action>? handoff = null)
     {
         var session = new CaptureSession { LastSelection = lastSelection, SourceAppName = sourceAppName };
         var screens = Desktop.Monitors();
         if (screens.Count == 0) return null;
         session.Bounds = screens.Select(screen => screen.Bounds).Aggregate(DrawingRect.Union);
         var images = Desktop.CaptureDesktop(screens.Select(screen => screen.Bounds).ToArray(), settings.HideDesktopIcons);
+        bool dismissed = false;
+        void Dismiss()
+        {
+            if (dismissed) return;
+            dismissed = true;
+            foreach (var window in session.Windows)
+            {
+                if (window.closed) continue;
+                window.Hide();
+                window.Close();
+            }
+        }
+        bool deferredDismiss = false;
         try
         {
             for (int i = 0; i < screens.Count; i++)
@@ -340,12 +363,18 @@ internal sealed class SelectionWindow : Window
             active.Activate();
             Keyboard.Focus(active);
             Dispatcher.PushFrame(session.Frame);
+            if (session.Result is { } result && handoff is not null)
+            {
+                deferredDismiss = true;
+                try { handoff(result, Dismiss); }
+                catch { Dismiss(); throw; }
+                return result;
+            }
             return session.Result;
         }
         finally
         {
-            foreach (var window in session.Windows)
-                if (!window.closed) window.Close();
+            if (!deferredDismiss) Dismiss();
         }
     }
 
@@ -721,10 +750,6 @@ internal sealed class SelectionWindow : Window
     {
         if (session.Finishing || session.Ended || region is not { Width: > 0, Height: > 0 } rect) return;
         session.Finishing = true;
-        buttons.IsEnabled = false;
-        border.Opacity = .65;
-        if (act != CaptureAction.Copy && SystemParameters.ClientAreaAnimation) await Task.Delay(65);
-        if (session.Ended) return;
 
         try
         {
@@ -828,7 +853,6 @@ internal sealed class SelectionWindow : Window
         button.Click += async (_, _) =>
         {
             if (act is not { } selected) { session.End(); return; }
-            button.Content = "处理中…";
             await Finish(selected);
         };
         return button;
