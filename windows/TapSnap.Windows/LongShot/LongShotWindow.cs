@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
@@ -49,7 +51,25 @@ internal sealed class LongShotWindow : Window
     private readonly WinButton autoScroll;
     private readonly WinButton select;
     private readonly WinButton complete;
+    private const int MaxBufferedFrames = 24;
+    private const int FastCaptureIntervalMs = 28;
+    private const int IdleCaptureIntervalMs = 110;
+    private const int PreviewThrottleMs = 120;
+
     private readonly DispatcherTimer timer = new(DispatcherPriority.Background);
+    private readonly object frameQueueLock = new();
+    private readonly Queue<ScrollFrame> frameQueue = new();
+    private readonly SemaphoreSlim frameSignal = new(0);
+    private readonly SemaphoreSlim stitchGate = new(1, 1);
+    private readonly CancellationTokenSource pipelineCts = new();
+    private ScrollFrame? lastCapturedFrame;
+    private long lastScrollActivityTick;
+    private long lastPreviewRenderTick;
+    private int consecutiveMismatches;
+    private volatile bool viewportReady;
+    private volatile bool autoActive;
+    private volatile bool pickingViewport;
+    private volatile bool stopCapture;
     private LongShotFrameOverlay? frameOverlay;
     private ScrollStitcher? stitcher;
     private ScrollInput? input;
@@ -255,13 +275,21 @@ internal sealed class LongShotWindow : Window
                 frameOverlay = new LongShotFrameOverlay(selection);
                 frameOverlay.Show();
                 stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync());
+                lock (frameQueueLock) lastCapturedFrame = stitcher.FirstFrame;
                 UpdatePreview(ToBitmap(stitcher.Preview()), stitcher.Width, stitcher.Height);
                 input = new ScrollInput(
-                    point => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => UserScrolled(point))),
+                    point =>
+                    {
+                        if (selection.Contains((int)point.X, (int)point.Y))
+                            Volatile.Write(ref lastScrollActivityTick, Environment.TickCount64);
+                        Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => UserScrolled(point)));
+                    },
                     point => Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
                     {
                         if (auto && !OverPanel(point)) PauseAutomatic("检测到鼠标点击，自动滚动已暂停。");
                     })));
+                _ = Task.Run(() => RunCaptureLoopAsync(pipelineCts.Token));
+                _ = Task.Run(() => RunStitchLoopAsync(pipelineCts.Token));
                 timer.Start();
                 if (startAutomatically)
                 {
@@ -278,7 +306,9 @@ internal sealed class LongShotWindow : Window
         Closed += (_, _) =>
         {
             finished = true;
+            stopCapture = true;
             timer.Stop();
+            pipelineCts.Cancel();
             input?.Dispose();
             if (frameOverlay != null)
             {
@@ -299,8 +329,200 @@ internal sealed class LongShotWindow : Window
                 e.Handled = true;
             }
         };
-        timer.Interval = TimeSpan.FromMilliseconds(180);
+        timer.Interval = TimeSpan.FromMilliseconds(80);
         timer.Tick += async (_, _) => await Tick();
+    }
+
+    private void EnqueueFrame(ScrollFrame frame)
+    {
+        lock (frameQueueLock)
+        {
+            if (lastCapturedFrame is { } previous && frame.LooksIdentical(previous))
+                return;
+            lastCapturedFrame = frame;
+            if (frameQueue.Count >= MaxBufferedFrames)
+            {
+                // Thin every other queued frame instead of dropping the front so fast-scroll continuity stays intact.
+                int count = frameQueue.Count;
+                for (int i = 0; i < count; i++)
+                {
+                    var item = frameQueue.Dequeue();
+                    if ((i & 1) == 0)
+                        frameQueue.Enqueue(item);
+                }
+            }
+            frameQueue.Enqueue(frame);
+        }
+        Volatile.Write(ref lastScrollActivityTick, Environment.TickCount64);
+        frameSignal.Release();
+    }
+
+    private void ClearBufferedFrames()
+    {
+        lock (frameQueueLock)
+        {
+            frameQueue.Clear();
+            if (stitcher != null)
+                lastCapturedFrame = null;
+        }
+    }
+
+    private async Task RunCaptureLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested && !stopCapture)
+        {
+            try
+            {
+                if (autoActive || pickingViewport || OverlapsSelection())
+                {
+                    await Task.Delay(100, token);
+                    continue;
+                }
+
+                long lastActivity = Volatile.Read(ref lastScrollActivityTick);
+                if (!viewportReady && lastActivity == 0)
+                {
+                    await Task.Delay(40, token);
+                    continue;
+                }
+
+                var frame = ToScrollFrame(capture(selection));
+                EnqueueFrame(frame);
+
+                bool active = Environment.TickCount64 - Volatile.Read(ref lastScrollActivityTick) < 900;
+                await Task.Delay(active ? FastCaptureIntervalMs : IdleCaptureIntervalMs, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                break;
+            }
+            catch
+            {
+                if (token.IsCancellationRequested || stopCapture) break;
+                try { await Task.Delay(120, token); } catch (OperationCanceledException) { break; }
+            }
+        }
+    }
+
+    private async Task RunStitchLoopAsync(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await frameSignal.WaitAsync(token);
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+
+            if (token.IsCancellationRequested || finished)
+                break;
+
+            if (!viewportReady || autoActive || pickingViewport)
+                continue;
+
+            var activeStitcher = stitcher;
+            if (activeStitcher == null)
+                continue;
+
+            bool gateEntered = false;
+            try
+            {
+                await stitchGate.WaitAsync(token);
+                gateEntered = true;
+
+                while (!token.IsCancellationRequested && !finished && viewportReady && !autoActive && !pickingViewport)
+                {
+                    ScrollFrame frame;
+                    int remaining;
+                    lock (frameQueueLock)
+                    {
+                        if (frameQueue.Count == 0)
+                            break;
+                        frame = frameQueue.Dequeue();
+                        remaining = frameQueue.Count;
+                    }
+
+                    var outcome = activeStitcher.Append(frame);
+                    BitmapSource? preview = null;
+                    int width = activeStitcher.Width;
+                    int height = activeStitcher.Height;
+                    if (outcome == ScrollAppendStatus.Added)
+                    {
+                        long nowTick = Environment.TickCount64;
+                        if (remaining == 0 || nowTick - Volatile.Read(ref lastPreviewRenderTick) >= PreviewThrottleMs)
+                        {
+                            preview = ToBitmap(activeStitcher.Preview());
+                            Volatile.Write(ref lastPreviewRenderTick, nowTick);
+                        }
+                    }
+
+                    if (outcome == ScrollAppendStatus.LimitReached)
+                        stopCapture = true;
+
+                    bool queueEmpty = remaining == 0;
+                    _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                        ApplyManualStitchOutcome(outcome, preview, width, height, queueEmpty)));
+
+                    if (outcome == ScrollAppendStatus.LimitReached)
+                        break;
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception error)
+            {
+                _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                {
+                    if (!finished)
+                        PauseAutomatic($"长截图暂时中断：{error.Message}", warning: true);
+                }));
+            }
+            finally
+            {
+                if (gateEntered)
+                    stitchGate.Release();
+            }
+        }
+    }
+
+    private void ApplyManualStitchOutcome(ScrollAppendStatus outcome, BitmapSource? preview, int width, int height, bool queueEmpty)
+    {
+        if (finished || finalizing)
+            return;
+
+        switch (outcome)
+        {
+            case ScrollAppendStatus.Added:
+                consecutiveMismatches = 0;
+                capturedSegments++;
+                UpdateSegmentBadge();
+                if (preview is not null)
+                    UpdatePreview(preview, width, height);
+                else
+                    dimensions.Text = $"{width:N0} × {height:N0}";
+                select.IsEnabled = false;
+                Status(viewport is { } vp && vp.Size != selection.Size
+                    ? "已锁定滚动区域，继续向下滚动，按 Enter 完成"
+                    : "拼接正常，继续向下滚动，结束时点击「完成」");
+                break;
+            case ScrollAppendStatus.Reversed:
+                consecutiveMismatches = 0;
+                Status("检测到向上回滚，请回到下方继续向下滚动。", warning: true);
+                break;
+            case ScrollAppendStatus.Mismatch:
+                consecutiveMismatches++;
+                if (consecutiveMismatches >= 2 || queueEmpty)
+                    Status("滑动过快导致重叠不足，请稍微向上回滚一点即可自动续接。", warning: true);
+                break;
+            case ScrollAppendStatus.LimitReached:
+                Status("已达到 6400 万像素上限，可以点击「完成」。");
+                break;
+        }
     }
 
     private async Task Tick()
@@ -316,70 +538,82 @@ internal sealed class LongShotWindow : Window
             return;
         }
 
+        // Manual mode when not overlapping is handled continuously by the 36fps background capture/stitch pipeline.
+        if (!auto)
+        {
+            if (OverlapsSelection() && (DateTimeOffset.UtcNow - lastManualScrollUtc) <= TimeSpan.FromMilliseconds(1200))
+                EnqueueFrame(ReadFrameSync());
+            return;
+        }
+
         var activeStitcher = stitcher;
         processing = true;
         try
         {
             var now = DateTimeOffset.UtcNow;
-            if (auto && pendingAutomaticFrame && now < settleUntil)
+            if (pendingAutomaticFrame && now < settleUntil)
                 return;
-            if (auto && !pendingAutomaticFrame && now >= nextAutoScroll)
+            if (!pendingAutomaticFrame && now >= nextAutoScroll)
             {
                 if ((Native.GetAsyncKeyState(0x01) & 0x8000) != 0 || (Native.GetAsyncKeyState(0x02) & 0x8000) != 0)
                 {
                     PauseAutomatic("检测到鼠标操作，自动滚动已暂停。");
+                    return;
                 }
-                else
+                bool moved = await ScrollOnce();
+                if (finished || finalizing)
+                    return;
+                if (!moved)
                 {
-                    bool moved = await ScrollOnce();
-                    if (finished || finalizing)
-                        return;
-                    if (!moved)
-                        PauseAutomatic("已暂停自动滚动，请手动向下滚动或点击「完成」。");
-                    else
-                    {
-                        var afterScroll = DateTimeOffset.UtcNow;
-                        double baseInterval = Math.Clamp(settings.LongShotIntervalMilliseconds, 300, 5000) / 1000.0;
-                        double seconds = speedPreset switch
-                        {
-                            0 => Math.Max(0.75, baseInterval * 1.4),
-                            2 => Math.Max(0.28, baseInterval * 0.6),
-                            _ => baseInterval
-                        };
-                        nextAutoScroll = afterScroll.AddSeconds(seconds);
-                        settleUntil = afterScroll.AddMilliseconds(speedPreset == 2 ? 120 : 150);
-                        pendingAutomaticFrame = true;
-                        return;
-                    }
+                    PauseAutomatic("已暂停自动滚动，请手动向下滚动或点击「完成」。");
+                    return;
                 }
+                var afterScroll = DateTimeOffset.UtcNow;
+                double baseInterval = Math.Clamp(settings.LongShotIntervalMilliseconds, 300, 5000) / 1000.0;
+                double seconds = speedPreset switch
+                {
+                    0 => Math.Max(0.75, baseInterval * 1.4),
+                    2 => Math.Max(0.28, baseInterval * 0.6),
+                    _ => baseInterval
+                };
+                nextAutoScroll = afterScroll.AddSeconds(seconds);
+                settleUntil = afterScroll.AddMilliseconds(speedPreset == 2 ? 120 : 150);
+                pendingAutomaticFrame = true;
+                return;
             }
 
             bool overlaps = OverlapsSelection();
-            if (overlaps && !auto && (DateTimeOffset.UtcNow - lastManualScrollUtc) > TimeSpan.FromMilliseconds(1200))
-                return;
-
             (ScrollAppendStatus outcome, BitmapSource? preview) result;
-            if (overlaps)
+            await stitchGate.WaitAsync();
+            try
             {
-                var frame = ReadFrameSync();
-                result = await Task.Run(() =>
+                if (finished || finalizing) return;
+                if (overlaps)
                 {
-                    var outcome = activeStitcher.Append(frame);
-                    var preview = outcome == ScrollAppendStatus.Added
-                        ? ToBitmap(activeStitcher.Preview()) : null;
-                    return (outcome, preview);
-                });
+                    var frame = ReadFrameSync();
+                    result = await Task.Run(() =>
+                    {
+                        var outcome = activeStitcher.Append(frame);
+                        var preview = outcome == ScrollAppendStatus.Added
+                            ? ToBitmap(activeStitcher.Preview()) : null;
+                        return (outcome, preview);
+                    });
+                }
+                else
+                {
+                    result = await Task.Run(() =>
+                    {
+                        var frame = ToScrollFrame(capture(selection));
+                        var outcome = activeStitcher.Append(frame);
+                        var preview = outcome == ScrollAppendStatus.Added
+                            ? ToBitmap(activeStitcher.Preview()) : null;
+                        return (outcome, preview);
+                    });
+                }
             }
-            else
+            finally
             {
-                result = await Task.Run(() =>
-                {
-                    var frame = ToScrollFrame(capture(selection));
-                    var outcome = activeStitcher.Append(frame);
-                    var preview = outcome == ScrollAppendStatus.Added
-                        ? ToBitmap(activeStitcher.Preview()) : null;
-                    return (outcome, preview);
-                });
+                stitchGate.Release();
             }
             if (finished || finalizing)
                 return;
@@ -389,19 +623,16 @@ internal sealed class LongShotWindow : Window
                 case ScrollAppendStatus.Added:
                     pendingAutomaticFrame = false;
                     stationaryFrames = 0;
+                    consecutiveMismatches = 0;
                     capturedSegments++;
                     UpdateSegmentBadge();
                     if (result.preview is { } preview)
                         UpdatePreview(preview, activeStitcher.Width, activeStitcher.Height);
                     select.IsEnabled = false;
-                    Status(auto
-                        ? "正在自动滚动拼接… 点击窗口外或滚动滚轮可暂停"
-                        : viewport.Value.Size != selection.Size
-                            ? "已锁定滚动区域，继续向下滚动，按 Enter 完成"
-                            : "拼接正常，继续向下滚动，结束时点击「完成」");
+                    Status("正在自动滚动拼接… 点击窗口外或滚动滚轮可暂停");
                     break;
                 case ScrollAppendStatus.Unchanged:
-                    if (auto && pendingAutomaticFrame && DateTimeOffset.UtcNow >= nextAutoScroll)
+                    if (pendingAutomaticFrame && DateTimeOffset.UtcNow >= nextAutoScroll)
                     {
                         pendingAutomaticFrame = false;
                         if (++stationaryFrames >= 3)
@@ -414,8 +645,8 @@ internal sealed class LongShotWindow : Window
                     PauseAutomatic("检测到向上回滚，请回到下方继续向下滚动。", warning: true);
                     break;
                 case ScrollAppendStatus.Mismatch:
-                    if (!auto || !pendingAutomaticFrame || DateTimeOffset.UtcNow >= nextAutoScroll)
-                        PauseAutomatic("两屏重叠不足，请稍微回滚一点或调慢滚动速度。", warning: true);
+                    if (!pendingAutomaticFrame || DateTimeOffset.UtcNow >= nextAutoScroll)
+                        PauseAutomatic("两屏重叠不足，请稍微向上回滚一点或调慢滚动速度。", warning: true);
                     break;
                 case ScrollAppendStatus.LimitReached:
                     PauseAutomatic("已达到 6400 万像素上限，可以点击「完成」。");
@@ -433,8 +664,6 @@ internal sealed class LongShotWindow : Window
         finally
         {
             processing = false;
-            if (finalizing && !finished)
-                FinishImage();
         }
     }
 
@@ -461,7 +690,7 @@ internal sealed class LongShotWindow : Window
         try
         {
             Status("正在准备长截图…");
-            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromMilliseconds(700));
+            target = await Task.Run(() => FindScrollTarget(point)).WaitAsync(TimeSpan.FromMilliseconds(250));
             if (finished || finalizing)
                 return;
             bool allowAuto = !triggeredByUserScroll && startAutomatically;
@@ -491,6 +720,7 @@ internal sealed class LongShotWindow : Window
         target = null;
         viewport = selection;
         stitcher!.SetViewport(new PixelRect(0, 0, selection.Width, selection.Height));
+        viewportReady = true;
         LayoutPreview();
         timer.Start();
         if (allowAutoScroll)
@@ -500,6 +730,7 @@ internal sealed class LongShotWindow : Window
         }
         else
         {
+            frameSignal.Release();
             Status("在蓝框内向下滚动正文，按 Enter 完成");
         }
     }
@@ -579,22 +810,41 @@ internal sealed class LongShotWindow : Window
         (int)Math.Ceiling(bounds.Left), (int)Math.Ceiling(bounds.Top),
         (int)Math.Floor(bounds.Right), (int)Math.Floor(bounds.Bottom));
 
-    private void SelectViewport()
+    private async void SelectViewport()
     {
-        if (finished || processing || resolving || stitcher == null || stitcher.AddedRows > 0)
+        if (finished || processing || resolving || pickingViewport || stitcher == null || stitcher.AddedRows > 0)
             return;
+        pickingViewport = true;
+        bool hadViewport = viewportReady;
+        viewportReady = false;
         PauseAutomatic(null);
         timer.Stop();
+        await stitchGate.WaitAsync();
+        stitchGate.Release();
+        if (finished || finalizing || stitcher == null || stitcher.AddedRows > 0)
+        {
+            pickingViewport = false;
+            viewportReady = hadViewport;
+            return;
+        }
+        ClearBufferedFrames();
         Status("请在原选区内框选会滚动的部分，按回车确认。");
         var dialog = new ScrollViewportPicker(ToBitmap(stitcher.FirstFrame), selection, settings.SelectionBorder) { Owner = this };
-        if (dialog.ShowDialog() == true && dialog.Selection is PixelRect part)
+        bool? accepted;
+        try { accepted = dialog.ShowDialog(); }
+        finally { pickingViewport = false; }
+        if (accepted == true && dialog.Selection is PixelRect part)
         {
             part.Offset(selection.X, selection.Y);
             target = null;
             ConfigureViewport(part, allowAutoScroll: startAutomatically);
         }
         else if (viewport != null)
+        {
+            viewportReady = true;
             timer.Start();
+            frameSignal.Release();
+        }
         else
             Status("在蓝框内向下滚动正文，按 Enter 完成");
     }
@@ -605,6 +855,7 @@ internal sealed class LongShotWindow : Window
         part.Offset(-selection.X, -selection.Y);
         stitcher!.SetViewport(part);
         viewport = region;
+        viewportReady = true;
         LayoutPreview();
         timer.Start();
         if (allowAutoScroll)
@@ -614,6 +865,7 @@ internal sealed class LongShotWindow : Window
         }
         else
         {
+            frameSignal.Release();
             Status("在蓝框内向下滚动正文，按 Enter 完成");
         }
     }
@@ -631,6 +883,8 @@ internal sealed class LongShotWindow : Window
             return;
         }
         auto = true;
+        autoActive = true;
+        ClearBufferedFrames();
         autoCursorPositioned = false;
         stationaryFrames = 0;
         pendingAutomaticFrame = false;
@@ -741,27 +995,65 @@ internal sealed class LongShotWindow : Window
 
     private void PauseAutomatic(string? message, bool warning = false)
     {
+        bool wasAuto = auto;
         auto = false;
+        autoActive = false;
         autoCursorPositioned = false;
         pendingAutomaticFrame = false;
         stationaryFrames = 0;
         autoScroll.Content = "自动滚动";
+        if (wasAuto && !finalizing && !finished)
+        {
+            ClearBufferedFrames();
+            frameSignal.Release();
+        }
         if (message != null)
             Status(message, warning);
         else
             UpdateIndicator(warning: false);
     }
 
-    private void Complete()
+    private async void Complete()
     {
         if (stitcher == null || finished || finalizing)
             return;
         finalizing = true;
+        stopCapture = true;
         timer.Stop();
         PauseAutomatic("正在生成长图…");
         complete.IsEnabled = false;
-        if (!processing)
-            FinishImage();
+
+        await stitchGate.WaitAsync();
+        try
+        {
+            if (finished || stitcher == null) return;
+            // Drain any remaining buffered frames captured right before Complete so the last scroll isn't lost.
+            if (viewportReady)
+            {
+                var remainingFrames = new List<ScrollFrame>();
+                lock (frameQueueLock)
+                {
+                    while (frameQueue.Count > 0)
+                        remainingFrames.Add(frameQueue.Dequeue());
+                }
+                if (remainingFrames.Count > 0)
+                {
+                    var activeStitcher = stitcher;
+                    await Task.Run(() =>
+                    {
+                        foreach (var frame in remainingFrames)
+                            if (activeStitcher.Append(frame) == ScrollAppendStatus.LimitReached)
+                                break;
+                    });
+                }
+            }
+            if (!finished)
+                FinishImage();
+        }
+        finally
+        {
+            stitchGate.Release();
+        }
     }
 
     private void FinishImage()

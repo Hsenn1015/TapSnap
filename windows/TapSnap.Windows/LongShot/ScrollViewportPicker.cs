@@ -27,6 +27,7 @@ internal sealed class ScrollViewportPicker : Window
     private readonly WinButton apply = new() { Content = "确认滚动区域", IsDefault = true, IsEnabled = false, Padding = new Thickness(10, 4, 10, 4) };
     private readonly BitmapSource source;
     private WinPoint? anchor;
+    private bool rightClickCancel;
 
     public PixelRect? Selection { get; private set; }
 
@@ -110,6 +111,15 @@ internal sealed class ScrollViewportPicker : Window
         {
             if (e.Key == Key.Escape) { e.Handled = true; Close(); }
             if (e.Key == Key.Enter && Selection.HasValue) { e.Handled = true; DialogResult = true; }
+        };
+        PreviewMouseRightButtonDown += (_, e) => { rightClickCancel = true; e.Handled = true; };
+        PreviewMouseRightButtonUp += (_, e) =>
+        {
+            if (!rightClickCancel) return;
+            rightClickCancel = false;
+            e.Handled = true;
+            if (canvas.IsMouseCaptured) { anchor = null; canvas.ReleaseMouseCapture(); }
+            Close();
         };
         SelectionChanged += area => outline.Update(SelectionBorder.Outline(area,
             new Rect(0, 0, canvas.ActualWidth, canvas.ActualHeight)), false);

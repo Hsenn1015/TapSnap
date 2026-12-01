@@ -473,6 +473,29 @@ final class SelectionOverlayView: NSView {
         needsDisplay = true
     }
 
+    private var rightClickCanceling = false
+
+    override func rightMouseDown(with event: NSEvent) {
+        guard pendingAction == nil else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        if let sizeEditor, !sizeEditor.isHidden, sizeEditor.frame.contains(point) {
+            super.rightMouseDown(with: event)
+            return
+        }
+        rightClickCanceling = true
+    }
+
+    override func rightMouseUp(with event: NSEvent) {
+        guard rightClickCanceling else {
+            super.rightMouseUp(with: event)
+            return
+        }
+        rightClickCanceling = false
+        guard pendingAction == nil else { return }
+        if isEditingSize { dismissSizeEditor(commit: false) }
+        performBarAction(.cancel)
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if isEditingSize { return super.performKeyEquivalent(with: event) }
         return handleDockShortcut(event) || super.performKeyEquivalent(with: event)

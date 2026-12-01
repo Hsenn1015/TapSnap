@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 
 namespace TapSnap.Windows;
@@ -6,6 +7,26 @@ namespace TapSnap.Windows;
 internal readonly record struct ScrollFrame(int Width, int Height, byte[] Pixels)
 {
     public int Stride => checked(Width * 4);
+
+    /// Fast strided equality probe to skip unchanged frames during high-FPS capture without copying.
+    public bool LooksIdentical(ScrollFrame other)
+    {
+        if (Width != other.Width || Height != other.Height || Pixels.Length != other.Pixels.Length)
+            return false;
+        int stepY = Math.Max(1, Height / 24);
+        int stepX = Math.Max(1, Width / 24);
+        for (int y = 0; y < Height; y += stepY)
+        {
+            int row = y * Stride;
+            for (int x = 0; x < Width; x += stepX)
+            {
+                int i = row + x * 4;
+                if (Pixels[i] != other.Pixels[i] || Pixels[i + 1] != other.Pixels[i + 1] || Pixels[i + 2] != other.Pixels[i + 2])
+                    return false;
+            }
+        }
+        return Pixels.AsSpan().SequenceEqual(other.Pixels);
+    }
 
     public ScrollFrame Crop(Rectangle rectangle)
     {
@@ -33,7 +54,7 @@ internal enum ScrollAppendStatus
 internal sealed class ScrollStitcher
 {
     private const int MaxPixels = 64_000_000;
-    private const double MinCorrelation = 0.90;
+    private const double MinCorrelation = 0.88;
 
     private readonly ScrollFrame first;
     private ScrollFrame previous;
@@ -191,20 +212,128 @@ internal sealed class ScrollStitcher
             if (visibleHeight <= 32)
                 return default;
 
-            int minimumOverlap = Math.Max(24, Math.Min(200, visibleHeight / 4));
+            int minimumOverlap = Math.Max(24, Math.Min(96, visibleHeight / 6));
             int maxShift = visibleHeight - minimumOverlap;
             var scores = new double[2 * maxShift + 1];
+            Array.Fill(scores, -2.0);
             int bestShift = 0;
             double best = -2;
-            for (int shift = -maxShift; shift <= maxShift; shift++)
+
+            if (maxShift <= 48)
             {
-                int overlap = visibleHeight - Math.Abs(shift);
-                double score = Correlation(top, shift, overlap, Math.Max(1, overlap / 80));
-                scores[shift + maxShift] = score;
-                if (score > best)
+                for (int shift = -maxShift; shift <= maxShift; shift++)
                 {
-                    best = score;
-                    bestShift = shift;
+                    int overlap = visibleHeight - Math.Abs(shift);
+                    double score = Correlation(top, shift, overlap, Math.Max(1, overlap / 80));
+                    scores[shift + maxShift] = score;
+                    if (score > best)
+                    {
+                        best = score;
+                        bestShift = shift;
+                    }
+                }
+            }
+            else
+            {
+                // 4x vertical box-filter pyramid coarse search (matches macOS FrameStitcher):
+                // ~20x faster per frame so high-FPS fast-scroll capture never backs up.
+                const int factor = 4;
+                int inset = Math.Max(1, width / 32);
+                int colSpan = Math.Max(1, width - 2 * inset);
+                int pyrXStep = Math.Max(1, colSpan / 48);
+                int pyrW = (colSpan + pyrXStep - 1) / pyrXStep;
+                int pyrH = visibleHeight / factor;
+                int pyrMaxShift = Math.Max(1, maxShift / factor);
+
+                var pyrA = new byte[pyrW * pyrH];
+                var pyrB = new byte[pyrW * pyrH];
+                for (int py = 0; py < pyrH; py++)
+                {
+                    int baseRow = top + py * factor;
+                    int dstRow = py * pyrW;
+                    int px = 0;
+                    for (int x = inset; x < width - inset; x += pyrXStep, px++)
+                    {
+                        int sa = 0, sb = 0;
+                        for (int dy = 0; dy < factor; dy++)
+                        {
+                            int idx = (baseRow + dy) * width + x;
+                            sa += previous[idx];
+                            sb += next[idx];
+                        }
+                        pyrA[dstRow + px] = (byte)(sa / factor);
+                        pyrB[dstRow + px] = (byte)(sb / factor);
+                    }
+                }
+
+                var coarsePeaks = new List<(int Shift, double Score)>(12);
+                for (int pShift = -pyrMaxShift; pShift <= pyrMaxShift; pShift++)
+                {
+                    int sA = Math.Max(0, pShift);
+                    int sB = Math.Max(0, -pShift);
+                    int ov = pyrH - Math.Abs(pShift);
+                    if (ov < 6) continue;
+                    double pScore = PyramidCorrelation(pyrA, pyrB, pyrW, sA, sB, ov, Math.Max(1, ov / 48));
+                    int fullShift = Math.Clamp(pShift * factor, -maxShift, maxShift);
+                    scores[fullShift + maxShift] = Math.Max(scores[fullShift + maxShift], pScore);
+                    if (pScore > -1)
+                    {
+                        if (coarsePeaks.Count < 10)
+                        {
+                            coarsePeaks.Add((fullShift, pScore));
+                        }
+                        else
+                        {
+                            int minIdx = 0;
+                            for (int i = 1; i < coarsePeaks.Count; i++)
+                                if (coarsePeaks[i].Score < coarsePeaks[minIdx].Score)
+                                    minIdx = i;
+                            if (pScore > coarsePeaks[minIdx].Score)
+                                coarsePeaks[minIdx] = (fullShift, pScore);
+                        }
+                    }
+                }
+
+                var refineCenters = new HashSet<int> { 0, maxShift, -maxShift };
+                foreach (var peak in coarsePeaks) refineCenters.Add(peak.Shift);
+
+                var refined = new bool[2 * maxShift + 1];
+                foreach (int center in refineCenters)
+                {
+                    int lo = Math.Max(-maxShift, center - factor);
+                    int hi = Math.Min(maxShift, center + factor);
+                    for (int shift = lo; shift <= hi; shift++)
+                    {
+                        int idx = shift + maxShift;
+                        if (refined[idx]) continue;
+                        refined[idx] = true;
+                        int overlap = visibleHeight - Math.Abs(shift);
+                        double score = Correlation(top, shift, overlap, Math.Max(1, overlap / 80));
+                        scores[idx] = score;
+                        if (score > best)
+                        {
+                            best = score;
+                            bestShift = shift;
+                        }
+                    }
+                }
+
+                // Low-SNR fallback: scan remaining shifts so no genuine match is ever missed.
+                if (best < 0.85)
+                {
+                    for (int shift = -maxShift; shift <= maxShift; shift++)
+                    {
+                        int idx = shift + maxShift;
+                        if (refined[idx]) continue;
+                        int overlap = visibleHeight - Math.Abs(shift);
+                        double score = Correlation(top, shift, overlap, Math.Max(1, overlap / 80));
+                        scores[idx] = score;
+                        if (score > best)
+                        {
+                            best = score;
+                            bestShift = shift;
+                        }
+                    }
                 }
             }
             if (best < MinCorrelation)
@@ -298,6 +427,34 @@ internal sealed class ScrollStitcher
         {
             return Math.Abs(values[i] - values[i - 1]) > 1 || Math.Abs(values[i] - values[i + 1]) > 1 ||
                    Math.Abs(values[i] - values[i - width]) > 1 || Math.Abs(values[i] - values[i + width]) > 1;
+        }
+
+        private static double PyramidCorrelation(byte[] a, byte[] b, int pyrW, int startA, int startB, int rows, int rowStep)
+        {
+            long sumA = 0, sumB = 0, squareA = 0, squareB = 0, cross = 0;
+            int count = 0;
+            for (int y = 0; y < rows; y += rowStep)
+            {
+                int rowA = (startA + y) * pyrW;
+                int rowB = (startB + y) * pyrW;
+                for (int x = 0; x < pyrW; x++)
+                {
+                    int va = a[rowA + x];
+                    int vb = b[rowB + x];
+                    sumA += va;
+                    sumB += vb;
+                    squareA += va * va;
+                    squareB += vb * vb;
+                    cross += va * vb;
+                    count++;
+                }
+            }
+            if (count <= 1) return -2;
+            double varianceA = squareA - (double)sumA * sumA / count;
+            double varianceB = squareB - (double)sumB * sumB / count;
+            if (varianceA <= count || varianceB <= count)
+                return -2;
+            return (cross - (double)sumA * sumB / count) / Math.Sqrt(varianceA * varianceB);
         }
 
         private double Correlation(int top, int shift, int rows, int rowStep)

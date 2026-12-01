@@ -64,6 +64,7 @@ internal sealed class SelectionWindow : Window
     private bool showsToolbar = true;
     private bool CanSpan => !windowsOnly && action is not (CaptureAction.LongShot or CaptureAction.Record);
     private bool closed;
+    private bool rightClickCancel;
     private int snapGeneration;
 
     private SelectionWindow(DrawingRect monitor, BitmapSource screenshot, CaptureAction action, bool windowsOnly,
@@ -228,6 +229,28 @@ internal sealed class SelectionWindow : Window
             PublishSelection();
         };
         canvas.MouseLeave += (_, _) => { lens.Visibility = Visibility.Collapsed; };
+        PreviewMouseRightButtonDown += (_, e) =>
+        {
+            if (session.Finishing) return;
+            if (sizeEditor.Visibility == Visibility.Visible && e.OriginalSource is DependencyObject source &&
+                IsInside(source, sizeEditor))
+                return;
+            rightClickCancel = true;
+            e.Handled = true;
+        };
+        PreviewMouseRightButtonUp += (_, e) =>
+        {
+            if (!rightClickCancel) return;
+            rightClickCancel = false;
+            e.Handled = true;
+            if (session.Finishing) return;
+            if (canvas.IsMouseCaptured)
+            {
+                start = null;
+                canvas.ReleaseMouseCapture();
+            }
+            session.End();
+        };
         PreviewKeyDown += (_, e) =>
         {
             var actualKey = e.Key == Key.System ? e.SystemKey : e.Key;
@@ -810,6 +833,18 @@ internal sealed class SelectionWindow : Window
 
     private static double ClampPosition(double value, double extent, double size) =>
         Math.Clamp(value, 8, Math.Max(8, extent - size - 8));
+
+    private static bool IsInside(DependencyObject? current, DependencyObject ancestor)
+    {
+        while (current is not null)
+        {
+            if (ReferenceEquals(current, ancestor)) return true;
+            current = current is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(current)
+                : LogicalTreeHelper.GetParent(current);
+        }
+        return false;
+    }
 
     private Button Choice(string title, string help, CaptureAction? act, bool primary = false)
     {
