@@ -15,7 +15,10 @@ namespace TapSnap.Windows;
 
 internal sealed partial class RecordingPreview
 {
-    private void SaveGif(string path, double from, double to, int fps, int longestEdge, CancellationToken cancellation,
+    // MF_MT_DEFAULT_STRIDE in mfapi.h. A positive stride describes top-down WPF pixels.
+    private static readonly Guid DefaultStride = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
+
+    internal void SaveGif(string path, double from, double to, int fps, int longestEdge, CancellationToken cancellation,
         RecordingOverlay[] overlays, double speed = 1.0)
     {
         string temporary = path + ".tapsnap-" + Guid.NewGuid().ToString("N");
@@ -65,14 +68,16 @@ internal sealed partial class RecordingPreview
         finally { File.Delete(temporary); }
     }
 
-    private async Task SaveMp4(string path, double from, double to, CancellationToken cancellation, RecordingOverlay[]? overlays = null)
+    internal async Task SaveMp4(string path, double from, double to, CancellationToken cancellation, RecordingOverlay[]? overlays = null)
     {
         cancellation.ThrowIfCancellationRequested();
         int fps = videoRate;
         int w = frames.Width & ~1, h = frames.Height & ~1;
         if (w == 0 || h == 0) throw new InvalidOperationException("录屏区域太小。");
         int count = (int)Math.Ceiling((to - from) * fps);
+        int stride = checked(w * 4);
         var props = VideoEncodingProperties.CreateUncompressed(MediaEncodingSubtypes.Bgra8, (uint)w, (uint)h);
+        props.Properties[DefaultStride] = (uint)stride;
         props.FrameRate.Numerator = (uint)fps;
         props.FrameRate.Denominator = 1;
         var source = new MediaStreamSource(new VideoStreamDescriptor(props))
@@ -89,6 +94,9 @@ internal sealed partial class RecordingPreview
         }
         source.Starting += (_, e) => e.Request.SetActualStartPosition(TimeSpan.Zero);
         int index = 0;
+        int previousFrame = -1;
+        var pixels = new byte[checked(stride * h)];
+        byte[]? annotated = null;
         long audioOffset = 0;
         const int sampleRate = RecordingAudio.SampleRate, soundFrameBytes = RecordingAudio.FrameBytes;
         Exception? playbackError = null;
@@ -120,13 +128,27 @@ internal sealed partial class RecordingPreview
                 if (index >= count) { e.Request.Sample = null; return; }
                 double offsetSeconds = index++ / (double)fps;
                 double sourceTime = from + offsetSeconds;
-                var bitmap = new FormatConvertedBitmap(frames.Read(videoFile, sourceTime), PixelFormats.Bgra32, null, 0);
-                byte[] pixels = new byte[checked(w * h * 4)];
-                bitmap.CopyPixels(new Int32Rect(0, 0, w, h), pixels, w * 4, 0);
+                int frameIndex = frames.IndexAt(sourceTime);
+                if (frameIndex != previousFrame)
+                {
+                    var bitmap = new FormatConvertedBitmap(frames.ReadFrame(videoFile, frameIndex), PixelFormats.Bgra32, null, 0);
+                    bitmap.CopyPixels(new Int32Rect(0, 0, w, h), pixels, stride, 0);
+                    previousFrame = frameIndex;
+                }
+                var outputPixels = pixels;
                 if (overlays != null)
                     foreach (var layer in overlays)
-                        if (layer.Mark.Active(sourceTime)) layer.Paint(pixels, w * 4);
-                var sample = MediaStreamSample.CreateFromBuffer(CryptographicBuffer.CreateFromByteArray(pixels), TimeSpan.FromSeconds(offsetSeconds));
+                    {
+                        if (!layer.Mark.Active(sourceTime)) continue;
+                        if (outputPixels == pixels)
+                        {
+                            annotated ??= new byte[pixels.Length];
+                            pixels.CopyTo(annotated, 0);
+                            outputPixels = annotated;
+                        }
+                        layer.Paint(outputPixels, stride);
+                    }
+                var sample = MediaStreamSample.CreateFromBuffer(CryptographicBuffer.CreateFromByteArray(outputPixels), TimeSpan.FromSeconds(offsetSeconds));
                 sample.Duration = TimeSpan.FromSeconds(Math.Min(1d / fps, to - sourceTime));
                 e.Request.Sample = sample;
             }

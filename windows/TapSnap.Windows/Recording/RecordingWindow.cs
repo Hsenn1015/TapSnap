@@ -41,6 +41,7 @@ internal sealed class RecordingWindow : Window
     private bool controlsExcluded;
     private Window? outline;
     private GraphicsCapture? nativeCapture;
+    private BitmapSource? lastUnmodifiedFrame;
     private RecordingCamera? camera;
     private readonly RecordingInputOverlay input;
     private readonly string borderStyle;
@@ -134,7 +135,7 @@ internal sealed class RecordingWindow : Window
                 }
                 if (settings.RecordMicrophone || settings.RecordSystemAudio)
                     audio = new RecordingAudio(settings.RecordMicrophone, settings.RecordSystemAudio, frames.Folder);
-                if (!monitor.IsEmpty) nativeCapture = GraphicsCapture.StartMonitor(monitor);
+                if (!monitor.IsEmpty) nativeCapture = GraphicsCapture.StartMonitor(monitor, settings.RecordCursor);
                 ShowOutline(region);
                 PlaceControls();
                 clock.Start();
@@ -271,9 +272,12 @@ internal sealed class RecordingWindow : Window
     {
         try
         {
+            var time = clock.Elapsed;
             BitmapSource source;
-            if (nativeCapture?.LatestFrame is { } frame && frame.PixelWidth == monitor.Width && frame.PixelHeight == monitor.Height)
-                source = new CroppedBitmap(frame, new Int32Rect(captureRegion.X - monitor.X, captureRegion.Y - monitor.Y,
+            var frame = nativeCapture?.LatestFrame;
+            bool useNative = frame != null && frame.PixelWidth == monitor.Width && frame.PixelHeight == monitor.Height;
+            if (useNative)
+                source = new CroppedBitmap(frame!, new Int32Rect(captureRegion.X - monitor.X, captureRegion.Y - monitor.Y,
                     captureRegion.Width, captureRegion.Height));
             else
             {
@@ -283,9 +287,16 @@ internal sealed class RecordingWindow : Window
                 try { source = Desktop.Capture(captureRegion); }
                 finally { if (overlaps) Opacity = opacity; }
             }
-            source = input.Render(source, captureRegion, clock.Elapsed, camera?.Latest);
-            frames.Add(clock.Elapsed, source);
-            status.Text = $"{(int)clock.Elapsed.TotalMinutes:00}:{clock.Elapsed.Seconds:00}";
+            var rendered = input.Render(source, captureRegion, time, camera?.Latest, cursorAlreadyCaptured: useNative);
+            // The spool timestamps images on change. Preserve the first frame after an overlay disappears.
+            var unmodified = useNative && ReferenceEquals(rendered, source) ? frame : null;
+            if (unmodified == null || !ReferenceEquals(unmodified, lastUnmodifiedFrame))
+            {
+                if (frames.Add(time, rendered)) lastUnmodifiedFrame = unmodified;
+            }
+            status.Text = $"{(int)time.TotalMinutes:00}:{time.Seconds:00}";
+            // DispatcherTimer waits its interval after this callback completes.
+            timer.Interval = TimeSpan.FromMilliseconds(Math.Max(1, 1000d / rate - (clock.Elapsed - time).TotalMilliseconds));
         }
         catch (Exception error)
         {

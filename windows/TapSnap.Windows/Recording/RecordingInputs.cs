@@ -129,20 +129,22 @@ internal sealed class RecordingInputOverlay : IDisposable
 
     public void Dispose() => wheelHook?.Dispose();
 
-    public BitmapSource Render(BitmapSource frame, System.Drawing.Rectangle screen, TimeSpan time, BitmapSource? camera)
+    public BitmapSource Render(BitmapSource frame, System.Drawing.Rectangle screen, TimeSpan time, BitmapSource? camera, bool cursorAlreadyCaptured)
     {
-        Point pointer = new(Desktop.Cursor.X - screen.X, Desktop.Cursor.Y - screen.Y);
+        var cursorPosition = Desktop.Cursor;
+        Point pointer = new(cursorPosition.X - screen.X, cursorPosition.Y - screen.Y);
+        bool inside = screen.Contains(cursorPosition);
         if (clicks)
         {
             bool lDown = IsDown(1);
             bool rDown = IsDown(2);
-            if (lDown && !leftDown && screen.Contains(Desktop.Cursor))
+            if (lDown && !leftDown && inside)
             {
                 bool dbl = (time - lastLeftClick).TotalMilliseconds < 300;
                 lastLeftClick = time;
                 activeClicks.Add(new(pointer, time, false, dbl ? 2 : 1));
             }
-            if (rDown && !rightDown && screen.Contains(Desktop.Cursor))
+            if (rDown && !rightDown && inside)
                 activeClicks.Add(new(pointer, time, true, 1));
             leftDown = lDown;
             rightDown = rDown;
@@ -150,7 +152,7 @@ internal sealed class RecordingInputOverlay : IDisposable
         if (scrolls)
         {
             int delta = Interlocked.Exchange(ref pendingWheelDelta, 0);
-            if (delta != 0 && screen.Contains(Desktop.Cursor))
+            if (delta != 0 && inside)
             {
                 scrollPoint = pointer;
                 scrollDirection = delta < 0 ? 1 : -1;
@@ -164,9 +166,9 @@ internal sealed class RecordingInputOverlay : IDisposable
                 (IsDown(0x12) ? ModifierKeys.Alt : 0) | (IsDown(0x5b) || IsDown(0x5c) ? ModifierKeys.Windows : 0);
             for (int vk = 8; vk <= 0xde; vk++)
             {
+                if (!IsDown(vk)) { pressed.Remove(vk); continue; }
                 var key = KeyInterop.KeyFromVirtualKey(vk);
                 if (key is Key.None or Key.LeftCtrl or Key.RightCtrl or Key.LeftAlt or Key.RightAlt or Key.LeftShift or Key.RightShift or Key.LWin or Key.RWin) continue;
-                if (!IsDown(vk)) { pressed.Remove(vk); continue; }
                 if (!pressed.Add(vk)) continue;
                 string display = key.ToString();
                 if (display.Length == 2 && display[0] == 'D' && char.IsAsciiDigit(display[1])) display = display[1..];
@@ -180,7 +182,7 @@ internal sealed class RecordingInputOverlay : IDisposable
         double scrollAge = (time - scrollTime).TotalSeconds;
         bool drawScroll = scrolls && scrollAge >= 0 && scrollAge < 0.55;
         bool drawKey = keys && keyCaption != null && time - keyTime < TimeSpan.FromMilliseconds(1350);
-        bool drawCursor = cursor && screen.Contains(Desktop.Cursor);
+        bool drawCursor = cursor && !cursorAlreadyCaptured && inside;
         if (camera == null && !drawClick && !drawScroll && !drawKey && !drawCursor) return frame;
         var visual = new DrawingVisual();
         using (var dc = visual.RenderOpen())

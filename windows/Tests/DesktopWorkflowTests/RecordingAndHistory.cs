@@ -206,6 +206,72 @@ internal static partial class Program
         }
     }
 
+    private static async Task CheckRecordingOrientation()
+    {
+        // Use an odd selection so that the MP4's even-size crop is exercised too.
+        const int width = 161, height = 97;
+        Color[] colors = [Colors.Red, Colors.Lime, Colors.Blue, Colors.Yellow];
+        var pixels = new byte[width * height * 4];
+        for (int y = 0; y < height; y++)
+            for (int x = 0; x < width; x++)
+            {
+                var color = colors[(y >= height / 2 ? 2 : 0) + (x >= width / 2 ? 1 : 0)];
+                int offset = (y * width + x) * 4;
+                pixels[offset] = color.B;
+                pixels[offset + 1] = color.G;
+                pixels[offset + 2] = color.R;
+                pixels[offset + 3] = 255;
+            }
+        var image = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
+        var frames = new RecordingFrames(width, height);
+        using var preview = new RecordingPreview(frames, TimeSpan.FromSeconds(.5), 60, null);
+        frames.Add(TimeSpan.Zero, image);
+        frames.Stop();
+        await frames.Completion;
+
+        void CheckCorners(string format, int w, int h, Func<int, int, Color> pixel)
+        {
+            for (int corner = 0; corner < colors.Length; corner++)
+            {
+                var actual = pixel(w * ((corner & 1) * 2 + 1) / 4, h * ((corner >> 1) * 2 + 1) / 4);
+                var expected = colors[corner];
+                Require(Math.Abs(actual.R - expected.R) < 45 && Math.Abs(actual.G - expected.G) < 45 &&
+                    Math.Abs(actual.B - expected.B) < 45, $"{format} corner {corner}: expected {expected}, got {actual}.");
+            }
+        }
+
+        string gifPath = Path.Combine(frames.Folder, "orientation.gif");
+        preview.SaveGif(gifPath, 0, .5, 10, width, CancellationToken.None, []);
+        using (var gif = new MagickImageCollection(gifPath))
+        using (var gifPixels = gif[0].GetPixels())
+        {
+            Require(gif[0].Width == width && gif[0].Height == height, "Incorrect GIF dimensions.");
+            CheckCorners("GIF", width, height, (x, y) =>
+            {
+                var rgb = gifPixels.GetPixel(x, y).ToColor()!;
+                return Color.FromRgb(rgb.R, rgb.G, rgb.B);
+            });
+        }
+        string mp4Path = Path.Combine(frames.Folder, "orientation.mp4");
+        await preview.SaveMp4(mp4Path, 0, .5, CancellationToken.None);
+        var movie = new MediaComposition();
+        var clip = await MediaClip.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(mp4Path));
+        var video = clip.GetVideoEncodingProperties();
+        Require(video.Width == 160 && video.Height == 96, "Incorrect MP4 dimensions.");
+        movie.Clips.Add(clip);
+        using var stream = await movie.GetThumbnailAsync(TimeSpan.FromSeconds(.2), 160, 96, VideoFramePrecision.NearestFrame);
+        var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
+        var data = await decoder.GetPixelDataAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Ignore, new BitmapTransform(),
+            ExifOrientationMode.IgnoreExifOrientation, ColorManagementMode.DoNotColorManage);
+        var decoded = data.DetachPixelData();
+        CheckCorners("MP4", 160, 96, (x, y) =>
+        {
+            int offset = (y * 160 + x) * 4;
+            return Color.FromRgb(decoded[offset + 2], decoded[offset + 1], decoded[offset]);
+        });
+        Console.WriteLine("PASS four distinct corner colors in the exported Windows MP4 and GIF at 60 fps capture.");
+    }
+
     private static async Task CheckStaticFrameEdits(string folder)
     {
         var oneFrame = new RecordingMark(new(AnnotationTool.Privacy, new[] { new Point(), new Point(4, 4) }, new()), 23d / 15, 24d / 15);

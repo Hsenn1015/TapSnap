@@ -32,11 +32,11 @@ internal sealed class RecordingFrames
         Completion = Task.Run(WriteAsync);
     }
 
-    public void Add(TimeSpan time, BitmapSource image)
+    public bool Add(TimeSpan time, BitmapSource image)
     {
         if (Completion.IsFaulted) Completion.GetAwaiter().GetResult();
         if (!image.IsFrozen) image.Freeze();
-        pending.Writer.TryWrite((time, image));
+        return pending.Writer.TryWrite((time, image));
     }
 
     public void Stop() => pending.Writer.TryComplete();

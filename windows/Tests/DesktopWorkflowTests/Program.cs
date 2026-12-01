@@ -22,13 +22,20 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
-        if (args.Length != 3) throw new ArgumentException("Expected v0.2.3 TapSnap.dll, fixture artwork and output folder.");
-        args[2] = Path.GetFullPath(args[2]);
+        bool recordingOnly = args is ["--recording-orientation"];
+        if (!recordingOnly && args.Length != 3) throw new ArgumentException("Expected v0.2.3 TapSnap.dll, fixture artwork and output folder.");
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
         app.Startup += async (_, _) =>
         {
             try
             {
+                if (recordingOnly)
+                {
+                    await CheckRecordingOrientation();
+                    app.Shutdown(0);
+                    return;
+                }
+                args[2] = Path.GetFullPath(args[2]);
                 Directory.CreateDirectory(args[2]);
                 // Initialize the production WPF resources before loading the old
                 // encoder, whose assembly has the same name and pack URI.
