@@ -2,8 +2,8 @@ name: Build and release
 
 on:
   push:
-    branches: [main, verify/windows-editor-gif, 'sync/**']
-    tags: ['v*']
+    branches: [main, verify/windows-editor-gif, codex/windows-capture-and-pins, 'sync/**']
+    tags: ['v*', 'dev-*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       is_release: ${{ steps.version.outputs.is_release }}
+      dev_preview: ${{ steps.version.outputs.dev_preview }}
       release_tag: ${{ steps.version.outputs.release_tag }}
       label: ${{ steps.version.outputs.label }}
       macos: ${{ steps.version.outputs.macos }}
@@ -47,6 +48,7 @@ jobs:
           windows="0.0.0-ci.$GITHUB_RUN_NUMBER"
           prerelease=false
           is_release=false
+          dev_preview=false
           release_tag=""
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$REQUESTED_TAG" ]]; then
             if [[ "$GITHUB_REF" != refs/heads/main ]]; then
@@ -54,6 +56,16 @@ jobs:
               exit 1
             fi
             release_tag="$REQUESTED_TAG"
+          elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == dev-* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^dev-([0-9]+\.[0-9]+\.[0-9]+)-preview\.([1-9][0-9]*)$ ]]; then
+              echo "::error::Expected a development preview tag like dev-0.2.22-preview.1."
+              exit 1
+            fi
+            macos="${BASH_REMATCH[1]}"
+            windows="${GITHUB_REF_NAME#dev-}"
+            label="$GITHUB_REF_NAME"
+            dev_preview=true
+            prerelease=true
           elif [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_TYPE" == tag ]]; then
             release_tag="$GITHUB_REF_NAME"
           fi
@@ -74,6 +86,7 @@ jobs:
           # Run 30 preceded the locally distributed v0.2.7 (build 36).
           {
             echo "is_release=$is_release"
+            echo "dev_preview=$dev_preview"
             echo "release_tag=$release_tag"
             echo "label=$label"
             echo "macos=$macos"
@@ -112,8 +125,8 @@ jobs:
             done
             exit 1
           }
-      - name: Build the macOS release with its persistent signing identity
-        if: needs.version.outputs.is_release == 'true'
+      - name: Build the macOS distribution with its persistent signing identity
+        if: needs.version.outputs.is_release == 'true' || needs.version.outputs.dev_preview == 'true'
         shell: bash
         env:
           TAPSNAP_MAC_SIGNING_SHA1: ${{ vars.TAPSNAP_MAC_SIGNING_SHA1 }}
@@ -121,7 +134,7 @@ jobs:
           TAPSNAP_MAC_SIGNING_PASSWORD: ${{ secrets.TAPSNAP_MAC_SIGNING_PASSWORD }}
         run: bash Scripts/build-signed-macos.sh
       - name: Build the macOS CI package
-        if: needs.version.outputs.is_release != 'true'
+        if: needs.version.outputs.is_release != 'true' && needs.version.outputs.dev_preview != 'true'
         env:
           TAPSNAP_ALLOW_ADHOC_SIGNING: '1'
         run: Scripts/build-app.sh release
@@ -150,7 +163,7 @@ jobs:
           hdiutil create -volname TapSnap -srcfolder "$staging" -fs HFS+ -format UDZO "$dmg"
           hdiutil verify "$dmg"
       - name: Build and check the macOS installation wizard
-        if: needs.version.outputs.is_release == 'true'
+        if: needs.version.outputs.is_release == 'true' || needs.version.outputs.dev_preview == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -205,7 +218,17 @@ jobs:
             --link "$release_url/tag/$RELEASE_TAG" "$scratch/updates"
           test -s "$scratch/updates/appcast.xml"
           mv "$scratch/updates/appcast.xml" dist/appcast.xml
+      - name: Upload the macOS preview installer
+        if: needs.version.outputs.dev_preview == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TapSnap-${{ needs.version.outputs.label }}-macos-arm64
+          path: dist/*.pkg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.version.outputs.dev_preview != 'true'
         with:
           name: macos-packages
           path: |
@@ -223,7 +246,7 @@ jobs:
     timeout-minutes: 30
     env:
       TAPSNAP_VERSION: ${{ needs.version.outputs.windows }}
-      IS_RELEASE: ${{ needs.version.outputs.is_release }}
+      BUILD_INSTALLER: ${{ needs.version.outputs.is_release == 'true' || needs.version.outputs.dev_preview == 'true' }}
       TAPSNAP_NUMERIC_VERSION: ${{ needs.version.outputs.macos }}
       PACKAGE_LABEL: ${{ needs.version.outputs.label }}
     steps:
@@ -249,6 +272,14 @@ jobs:
           ref: v0.2.3
           path: .baseline-windows
           persist-credentials: false
+      - name: Verify Windows preview capture and export behavior
+        if: needs.version.outputs.dev_preview == 'true' || github.ref == 'refs/heads/codex/windows-capture-and-pins'
+        shell: pwsh
+        run: |
+          foreach ($suite in '--recording-orientation', '--capture-features') {
+            dotnet run --project windows/Tests/DesktopWorkflowTests -c Release --no-build -- $suite
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Test native selection, clipboard filters, timed video edits and GIF exports
         if: github.ref == 'refs/heads/verify/windows-editor-gif'
         timeout-minutes: 8
@@ -267,7 +298,7 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
       - name: Locate NSIS for the Windows installation wizards
-        if: needs.version.outputs.is_release == 'true'
+        if: env.BUILD_INSTALLER == 'true'
         shell: pwsh
         run: |
           if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
@@ -338,7 +369,7 @@ jobs:
               $archive.Dispose()
             }
 
-            if ($env:IS_RELEASE -eq 'true') {
+            if ($env:BUILD_INSTALLER -eq 'true') {
               $setup = Join-Path (Resolve-Path dist).Path "TapSnap-$($env:PACKAGE_LABEL)-windows-$arch-Setup.exe"
               makensis.exe /V2 "/DPAYLOAD=$publish" "/DOUTPUT=$setup" "/DARCH=$arch" "/DVERSION=$env:TAPSNAP_VERSION" "/DFILE_VERSION=$($env:TAPSNAP_NUMERIC_VERSION).0" windows/installer/TapSnap.nsi
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -347,7 +378,26 @@ jobs:
               }
             }
           }
+      - name: Upload the Windows x64 preview installer
+        if: needs.version.outputs.dev_preview == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TapSnap-${{ needs.version.outputs.label }}-windows-x64
+          path: dist/*-windows-x64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Upload the Windows ARM64 preview installer
+        if: needs.version.outputs.dev_preview == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: TapSnap-${{ needs.version.outputs.label }}-windows-arm64
+          path: dist/*-windows-arm64-Setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.version.outputs.dev_preview != 'true'
         with:
           name: windows-packages
           path: |
