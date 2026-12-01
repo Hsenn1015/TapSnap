@@ -361,6 +361,7 @@ public sealed partial class EditorWindow
                     }
                     stylePopup.IsOpen = false;
                 }));
+            stack.Children.Add(OptionAction("去除底部留白", TrimBottomMargin, closePopup: true));
             stylePopup.IsOpen = true;
             return;
         }

@@ -332,6 +332,29 @@ final class LongShotPreviewTests: XCTestCase {
         XCTAssertEqual(preview.displayScale * window.backingScaleFactor, 1, accuracy: 0.001)
     }
 
+    func testTrimBottomButtonKeepsOnePixelAndCanReset() throws {
+        try requireWindowServer()
+        let context = try XCTUnwrap(CGContext(data: nil, width: 120, height: 2001, bitsPerComponent: 8,
+                                             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        context.setFillColor(NSColor.white.cgColor)
+        context.fill(CGRect(x: 0, y: 0, width: 120, height: 2001))
+        context.setFillColor(NSColor.black.cgColor)
+        context.fill(CGRect(x: 119, y: 2000, width: 1, height: 1))
+        let original = try XCTUnwrap(context.makeImage())
+        let panel = LongShotPreviewPanel()
+        defer { panel.close() }
+        panel.showResult(original, actions: [], onClose: {})
+        let content = try XCTUnwrap(try previewWindow().contentView)
+        let button = try XCTUnwrap(descendants(content).compactMap { $0 as? NSButton }.first { $0.title == "去除底部留白" })
+        button.performClick(nil)
+        XCTAssertEqual(LongShotPreviewPanel.cropVertically(original, fraction: panel.verticalCropFraction).height, 1)
+        XCTAssertEqual(button.title, "还原底部留白")
+        button.performClick(nil)
+        XCTAssertEqual(panel.verticalCropFraction, 0...1)
+        XCTAssertEqual(button.title, "去除底部留白")
+    }
+
     func testLiveFollowsNewContentUnlessUserScrolledBack() throws {
         try requireWindowServer()
         let panel = LongShotPreviewPanel()

@@ -110,8 +110,10 @@ internal sealed class LongShotResultWindow : Window
         topSlider.ValueChanged += (_, _) =>
         {
             topFraction = topSlider.Value / 100.0;
+            bottomSlider.Maximum = MaxBottomPercent();
             UpdateTrimVisuals();
         };
+        bottomSlider.Maximum = MaxBottomPercent();
         bottomSlider.ValueChanged += (_, _) =>
         {
             bottomFraction = bottomSlider.Value / 100.0;
@@ -120,6 +122,7 @@ internal sealed class LongShotResultWindow : Window
         var trimRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         trimRow.Children.Add(MakeTrimGroup("去顶部", topSlider, topReadout));
         trimRow.Children.Add(MakeTrimGroup("去底部", bottomSlider, bottomReadout));
+        trimRow.Children.Add(MakeButton("去除底部留白", TrimBottomMargin));
         trimPanel = new Border
         {
             Child = trimRow,
@@ -280,6 +283,18 @@ internal sealed class LongShotResultWindow : Window
         UpdateTrimVisuals();
     }
 
+    private double MaxBottomPercent() =>
+        100.0 * (original.PixelHeight - TopPixels(original.PixelHeight, topFraction) - 1) / original.PixelHeight;
+
+    private void TrimBottomMargin()
+    {
+        var visible = CroppedImage();
+        int blank = BottomMargin.BlankRows(visible);
+        if (blank == 0) return;
+        int removed = original.PixelHeight - TopPixels(original.PixelHeight, topFraction) - visible.PixelHeight;
+        bottomSlider.Value = 100.0 * (removed + blank) / original.PixelHeight;
+    }
+
     private void BuildImageTiles()
     {
         for (int x = 0; x < original.PixelWidth; x += MaxTileEdge)
@@ -331,9 +346,8 @@ internal sealed class LongShotResultWindow : Window
 
     private void UpdateTrimVisuals()
     {
-        double keepFraction = Math.Max(0.05, 1.0 - topFraction - bottomFraction);
-        int outHeight = Math.Max(1, (int)Math.Round(original.PixelHeight * keepFraction));
-        bool trimmed = topFraction > 0.0005 || bottomFraction > 0.0005;
+        int outHeight = CroppedHeight(original.PixelHeight, topFraction, bottomFraction);
+        bool trimmed = outHeight != original.PixelHeight;
         dimensionLabel.Text = trimmed
             ? $"{original.PixelWidth:N0} × {outHeight:N0} 像素（已裁切）"
             : $"{original.PixelWidth:N0} × {original.PixelHeight:N0} 像素";
@@ -349,8 +363,8 @@ internal sealed class LongShotResultWindow : Window
         double w = canvasGrid.Width;
         if (double.IsNaN(h) || h <= 0 || double.IsNaN(w) || w <= 0) return;
 
-        bool showTop = topFraction > 0.0005;
-        bool showBottom = bottomFraction > 0.0005;
+        bool showTop = topFraction > 0;
+        bool showBottom = bottomFraction > 0;
         double topPx = Math.Round(h * topFraction);
         double bottomPx = Math.Round(h * bottomFraction);
 
@@ -367,15 +381,17 @@ internal sealed class LongShotResultWindow : Window
 
     private BitmapSource CroppedImage() => CropVertically(original, topFraction, bottomFraction);
 
+    private static int TopPixels(int height, double fraction) =>
+        Math.Min(height - 1, (int)Math.Round(height * Math.Clamp(fraction, 0, 0.45)));
+
+    private static int CroppedHeight(int height, double top, double bottom) =>
+        Math.Max(1, height - TopPixels(height, top) - (int)Math.Round(height * Math.Clamp(bottom, 0, 1)));
+
     internal static BitmapSource CropVertically(BitmapSource image, double topCut, double bottomCut)
     {
-        double top = Math.Clamp(topCut, 0, 0.45);
-        double bottom = Math.Clamp(bottomCut, 0, Math.Max(0, 0.95 - top));
-        if (top <= 0.0005 && bottom <= 0.0005)
-            return image;
-        int y = (int)Math.Round(image.PixelHeight * top);
-        int h = Math.Max(1, (int)Math.Round(image.PixelHeight * (1.0 - top - bottom)));
-        if (y + h > image.PixelHeight) h = Math.Max(1, image.PixelHeight - y);
+        int y = TopPixels(image.PixelHeight, topCut);
+        int h = CroppedHeight(image.PixelHeight, topCut, bottomCut);
+        if (h == image.PixelHeight) return image;
         var cropped = new CroppedBitmap(image, new Int32Rect(0, y, image.PixelWidth, h));
         cropped.Freeze();
         return cropped;

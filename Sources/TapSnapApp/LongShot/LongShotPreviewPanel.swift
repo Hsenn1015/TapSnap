@@ -199,14 +199,16 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
         showExisting()
     }
 
+    static func retainedRows(_ height: Int, fraction: ClosedRange<CGFloat>) -> Range<Int> {
+        let top = min(height - 1, max(0, Int((CGFloat(height) * fraction.lowerBound).rounded())))
+        let end = min(height, max(top + 1, Int((CGFloat(height) * fraction.upperBound).rounded())))
+        return top..<end
+    }
+
     static func cropVertically(_ image: CGImage, fraction: ClosedRange<CGFloat>) -> CGImage {
-        let top = max(0, min(0.45, fraction.lowerBound))
-        let bottom = max(top + 0.05, min(1, fraction.upperBound))
-        guard top > 0.001 || bottom < 0.999 else { return image }
-        let y = Int((CGFloat(image.height) * top).rounded())
-        let h = max(1, Int((CGFloat(image.height) * (bottom - top)).rounded()))
-        let rect = CGRect(x: 0, y: y, width: image.width, height: min(h, image.height - y))
-        return image.cropping(to: rect) ?? image
+        let rows = retainedRows(image.height, fraction: fraction)
+        guard rows.count != image.height else { return image }
+        return image.cropping(to: CGRect(x: 0, y: rows.lowerBound, width: image.width, height: rows.count)) ?? image
     }
 
     func close() {
@@ -340,6 +342,8 @@ private final class LongShotPreviewContentView: NSView {
     private let mode = NSSegmentedControl(labels: ["适合宽度", "原始像素"],
                                            trackingMode: .selectOne, target: nil, action: nil)
     private let cropToggleButton: LiquidGlassPillButton
+    private let trimBlankButton = NSButton(title: "去除底部留白", target: nil, action: nil)
+    private var cropBeforeTrim: ClosedRange<CGFloat>?
     private let topBadgeIsland: LiquidGlassIslandView
     private let topControlsIsland: LiquidGlassIslandView
     private let bottomDockIsland: LiquidGlassIslandView
@@ -399,6 +403,12 @@ private final class LongShotPreviewContentView: NSView {
                                    isDark: isDark, height: 24, horizontalPadding: 8)
         cropToggleButton.toolTip = "开启后可直接拖动长图顶部与底部裁剪条去除多余页眉页脚"
         cropToggleButton.isHidden = live
+        if !live {
+            trimBlankButton.controlSize = .small
+            trimBlankButton.target = self
+            trimBlankButton.action = #selector(trimBottomMargin)
+            addSubview(trimBlankButton)
+        }
 
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = true
@@ -493,7 +503,7 @@ private final class LongShotPreviewContentView: NSView {
             return
         }
         let frac = preview.verticalCropFraction
-        let croppedH = max(1, Int((CGFloat(image.height) * (frac.upperBound - frac.lowerBound)).rounded()))
+        let croppedH = LongShotPreviewPanel.retainedRows(image.height, fraction: frac).count
         if croppedH < image.height {
             info.stringValue = "\(image.width) × \(croppedH) 像素（已裁切）"
         } else {
@@ -558,6 +568,8 @@ private final class LongShotPreviewContentView: NSView {
     }
 
     @objc private func toggleQuickCrop() {
+        cropBeforeTrim = nil
+        trimBlankButton.title = "去除底部留白"
         preview.isQuickCropping.toggle()
         cropToggleButton.setTone(preview.isQuickCropping ? .accentSoft : .ghost)
         if !preview.isQuickCropping {
@@ -565,6 +577,28 @@ private final class LongShotPreviewContentView: NSView {
         }
         updateDimensionInfo()
         updateMinimap()
+    }
+
+    @objc private func trimBottomMargin() {
+        if let prior = cropBeforeTrim {
+            preview.setQuickCrop(prior)
+            cropBeforeTrim = nil
+            trimBlankButton.title = "去除底部留白"
+        } else {
+            let output: CGImage?
+            if let privacyEditor { output = privacyEditor.renderedForCrop() } else { output = preview.image }
+            guard let output else { return }
+            let prior = preview.verticalCropFraction
+            let cropped = LongShotPreviewPanel.cropVertically(output, fraction: prior)
+            let blank = ImageCrop.blankBottomRows(in: cropped)
+            guard blank > 0 else { return }
+            let range = LongShotPreviewPanel.retainedRows(output.height, fraction: prior)
+            let bottom = CGFloat(range.upperBound - blank) / CGFloat(output.height)
+            preview.setQuickCrop(CGFloat(range.lowerBound) / CGFloat(output.height)...bottom)
+            cropBeforeTrim = prior
+            trimBlankButton.title = "还原底部留白"
+        }
+        cropToggleButton.setTone(preview.isQuickCropping ? .accentSoft : .ghost)
     }
 
     override func layout() {
@@ -633,13 +667,15 @@ private final class LongShotPreviewContentView: NSView {
             // 副提示隐藏在超小窗口下，腾出给画布空间
             let showStatus = h >= 360
             status.isHidden = !showStatus
-            let statusH: CGFloat = showStatus ? 18 : 0
+            let statusH: CGFloat = 22
+            let trimW = trimBlankButton.intrinsicContentSize.width
+            trimBlankButton.frame = CGRect(x: w - sidePad - trimW, y: topY + headerH + 2, width: trimW, height: statusH)
             if showStatus {
                 status.frame = CGRect(x: sidePad + 4, y: topY + headerH + 4,
-                                      width: max(0, w - sidePad * 2 - 8), height: statusH)
+                                      width: max(0, w - sidePad * 2 - trimW - 12), height: statusH)
             }
 
-            let privacyY = topY + headerH + (showStatus ? statusH + 6 : 6)
+            let privacyY = topY + headerH + statusH + 6
             privacyBar?.frame = CGRect(x: sidePad, y: privacyY, width: max(0, w - sidePad * 2), height: barHeight)
 
             let stageTop = privacyY + barHeight + (barHeight > 0 ? 6 : 2)
@@ -876,6 +912,14 @@ final class LongShotPreviewView: NSView {
         needsDisplay = true
     }
 
+    func setQuickCrop(_ fraction: ClosedRange<CGFloat>) {
+        cropTopFraction = fraction.lowerBound
+        cropBottomFraction = fraction.upperBound
+        isQuickCropping = fraction != 0...1
+        needsDisplay = true
+        onCropChanged?()
+    }
+
     private var imageRect: CGRect {
         if let editorImageRect { return editorImageRect }
         guard let image else { return .zero }
@@ -1041,9 +1085,9 @@ final class LongShotPreviewView: NSView {
         let fraction = max(0, min(1, (point.y - rect.minY) / rect.height))
         switch target {
         case .top:
-            cropTopFraction = min(fraction, min(0.45, cropBottomFraction - 0.08))
+            cropTopFraction = min(fraction, min(0.45, max(cropTopFraction, cropBottomFraction - 0.08)))
         case .bottom:
-            cropBottomFraction = max(fraction, max(0.55, cropTopFraction + 0.08))
+            cropBottomFraction = max(fraction, min(cropBottomFraction, max(0.55, cropTopFraction + 0.08)))
         }
         needsDisplay = true
         onCropChanged?()

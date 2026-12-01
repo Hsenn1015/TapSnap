@@ -695,6 +695,11 @@ final class LongShotSession: NSObject {
             }),
         ], theme: environment.theme, privacyEditor: editor, dragImageProvider: renderedOutput, onEdit: { [weak self] in
             guard let self, self.state == .result, let editor = self.privacyEditor else { return }
+            var bounds = editor.document.outputPixelBounds
+            let kept = LongShotPreviewPanel.retainedRows(Int(bounds.height), fraction: self.preview.verticalCropFraction)
+            bounds.origin.y += CGFloat(kept.lowerBound)
+            bounds.size.height = CGFloat(kept.count)
+            editor.applyOutputCrop(bounds)
             // 同一个编辑文档交给编辑器，保留已加的遮盖和正在进行的扫描。
             self.privacyEditor = nil
             self.cancel()

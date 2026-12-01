@@ -31,9 +31,12 @@ struct EditCanvasView: View {
         GeometryReader { proxy in
             VStack(spacing: 0) {
                 if controller.isCropping {
-                    Picker("裁剪比例", selection: $controller.cropAspect) {
-                        ForEach(EditController.CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                    }.pickerStyle(.menu).fixedSize().padding(.vertical, 3)
+                    HStack {
+                        Picker("裁剪比例", selection: $controller.cropAspect) {
+                            ForEach(EditController.CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                        }.pickerStyle(.menu).fixedSize()
+                        Button("去除底部留白") { controller.trimBottomMargin() }
+                    }.padding(.vertical, 3)
                 }
                 if privacy.phase != .idle {
                     PrivacyStatusView(controller: controller, privacy: privacy, theme: theme, locate: { rect in

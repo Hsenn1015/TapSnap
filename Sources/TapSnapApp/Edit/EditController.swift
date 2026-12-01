@@ -568,7 +568,9 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func toggleCrop() {
         isCropping.toggle()
         if isCropping {
-            document.cropRect = cropAspect == .free ? nil : cropAspect.fit(CGRect(origin: .zero, size: document.canvasSize))
+            if document.cropRect == nil, cropAspect != .free {
+                document.cropRect = cropAspect.fit(CGRect(origin: .zero, size: document.canvasSize))
+            }
             selectedTool = nil
         }
         revision += 1
@@ -577,6 +579,34 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func updateCropRect(_ rect: CGRect?) {
         document.cropRect = rect
         revision += 1
+    }
+
+    func renderedForCrop() -> CGImage? {
+        requestFinishTextEditing()
+        return try? document.render()
+    }
+
+    func trimBottomMargin() {
+        guard let image = renderedForCrop() else { return }
+        let rows = ImageCrop.blankBottomRows(in: image)
+        guard rows > 0 else { return }
+        var pixels = document.outputPixelBounds
+        pixels.size.height -= CGFloat(rows)
+        applyOutputCrop(pixels)
+    }
+
+    func applyOutputCrop(_ pixels: CGRect) {
+        guard pixels != document.outputPixelBounds else { return }
+        let scale = 1 / document.scale
+        replaceCrop(pixels.applying(CGAffineTransform(scaleX: scale, y: scale)), aspect: .free)
+    }
+
+    private func replaceCrop(_ rect: CGRect?, aspect: CropAspect) {
+        let oldRect = document.cropRect, oldAspect = cropAspect
+        undoManager.registerUndo(withTarget: self) { $0.replaceCrop(oldRect, aspect: oldAspect) }
+        cropAspect = aspect
+        updateCropRect(rect)
+        updateUndoState()
     }
 
     func select(_ item: any EditItem) {

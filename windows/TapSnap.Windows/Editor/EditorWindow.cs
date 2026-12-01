@@ -519,6 +519,21 @@ public sealed partial class EditorWindow : Window
     }
 
     private static bool IsArea(Rect r) => !r.IsEmpty && r.Width > 0 && r.Height > 0;
+
+    internal void TrimBottomMargin()
+    {
+        FinishText(save: true);
+        var area = PixelCrop;
+        var image = items.Count > 0 ? canvas.Render(crop: true)
+            : crop.HasValue ? new CroppedBitmap(source, area) : source;
+        int blank = BottomMargin.BlankRows(image);
+        if (blank == 0) return;
+        Remember();
+        crop = new Rect(area.X, area.Y, area.Width, area.Height - blank);
+        cropRatio = 0;
+        RefreshSurface();
+    }
+
     private static bool SamePrivacyRegion(Rect a, Rect b)
     {
         Rect overlap = Rect.Intersect(a, b);
