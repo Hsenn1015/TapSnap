@@ -95,6 +95,8 @@ public final class WindowLayerMonitor {
 /// 通过 `NSWindow.sharingType` 控制窗口是否允许被截屏或录屏捕获。
 public enum ScreenCaptureProtection {
     @MainActor private static let trackedWindows = NSHashTable<NSWindow>.weakObjects()
+    @MainActor private static let pinWindows = NSHashTable<NSWindow>.weakObjects()
+    @MainActor private static var pinSnapshotCount = 0
     @MainActor public private(set) static var allowsWindowCapture = false
 
     public static func protect(_ window: NSWindow) {
@@ -106,19 +108,46 @@ public enum ScreenCaptureProtection {
     }
 
     /// 登记受保护窗口并按当前演示模式应用共享策略（须在主线程调用）。
-    public static func apply(to window: NSWindow) {
+    public static func apply(to window: NSWindow, isPin: Bool = false) {
         MainActor.assumeIsolated {
             trackedWindows.add(window)
-            window.sharingType = allowsWindowCapture ? .readOnly : .none
+            if isPin { pinWindows.add(window) }
+            window.sharingType = allowsWindowCapture || (isPin && pinSnapshotCount > 0) ? .readOnly : .none
         }
+    }
+
+    /// ScreenCaptureKit filters window IDs independently of the legacy sharing type.
+    @MainActor public static func excludedWindowIDs(includingPins: Bool) -> [CGWindowID] {
+        trackedWindows.allObjects.compactMap { window in
+            guard window.isVisible, window.windowNumber > 0,
+                  !includingPins || !pinWindows.contains(window) else { return nil }
+            return CGWindowID(window.windowNumber)
+        }
+    }
+
+    @MainActor public static func withCapturablePins<T>(_ capture: () async throws -> T) async rethrows -> T {
+        pinSnapshotCount += 1
+        if pinSnapshotCount == 1 {
+            for window in pinWindows.allObjects { window.sharingType = .readOnly }
+        }
+        defer {
+            pinSnapshotCount -= 1
+            if pinSnapshotCount == 0 && !allowsWindowCapture {
+                for window in pinWindows.allObjects { window.sharingType = .none }
+            }
+        }
+        return try await capture()
+    }
+
+    @MainActor public static var visiblePinWindowIDs: [CGWindowID] {
+        pinWindows.allObjects.compactMap { $0.isVisible && $0.windowNumber > 0 ? CGWindowID($0.windowNumber) : nil }
     }
 
     /// 切换演示模式并实时刷新所有已打开的受保护窗口。
     @MainActor public static func setAllowsWindowCapture(_ allowed: Bool) {
         allowsWindowCapture = allowed
-        let type: NSWindow.SharingType = allowed ? .readOnly : .none
         for window in trackedWindows.allObjects {
-            window.sharingType = type
+            window.sharingType = allowed || (pinSnapshotCount > 0 && pinWindows.contains(window)) ? .readOnly : .none
         }
     }
 }

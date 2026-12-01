@@ -4,6 +4,7 @@ import TapSnapActionsBar
 import TapSnapConfig
 import TapSnapCore
 import TapSnapScreen
+import TapSnapSystem
 import TapSnapTheme
 import TapSnapVision
 
@@ -73,15 +74,9 @@ final class CaptureCoordinator {
 
         Task { @MainActor in
             do {
-                let allowSelfCapture = environment.config.settings.capture.allowSelfCapture
-                let excludedWindowIDs = allowSelfCapture
-                    ? [environment.record.borderWindowID].compactMap { $0 }
-                    : [environment.record.borderWindowID, environment.toastPresenter.windowID].compactMap { $0 }
-                let frames = try await environment.capture.captureAllScreens(options: .init(
-                    excludingCurrentApplication: outcome == .longShot,
-                    excludedWindowIDs: excludedWindowIDs,
-                    hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons
-                ))
+                let frames = try await withCaptureOptions(for: outcome) { options in
+                    try await environment.capture.captureAllScreens(options: options)
+                }
                 guard session?.id == id else { return }
                 session?.frames = frames
                 if mode == .fullScreen, var capture = session,
@@ -99,6 +94,34 @@ final class CaptureCoordinator {
                     options: outputOptions, forcePrivacy: forcePrivacy))
             }
         }
+    }
+
+    @MainActor
+    func withCaptureOptions<T>(for outcome: Outcome, cleanHandoff: Bool = false,
+                               _ capture: (ScreenCaptureService.Options) async throws -> T) async rethrows -> T {
+        let settings = environment.config.settings.capture
+        let includesPins = settings.includesPinsInScreenshots && outcome != .longShot && outcome != .record
+        func snapshot() async throws -> T {
+            var excluded = [environment.record.borderWindowID].compactMap { $0 }
+            if !settings.allowSelfCapture {
+                excluded += ScreenCaptureProtection.excludedWindowIDs(includingPins: includesPins)
+                if let toast = environment.toastPresenter.windowID { excluded.append(toast) }
+            }
+            var options = ScreenCaptureService.Options(
+                excludingCurrentApplication: outcome == .longShot || (cleanHandoff && !settings.allowSelfCapture),
+                excludedWindowIDs: excluded, hideDesktopIcons: settings.hideDesktopIcons)
+            if includesPins && options.excludingCurrentApplication {
+                options.allowedCurrentApplicationWindows = ScreenCaptureProtection.visiblePinWindowIDs
+            }
+            return try await capture(options)
+        }
+        if includesPins && !settings.allowSelfCapture {
+            return try await ScreenCaptureProtection.withCapturablePins {
+                environment.pinGroups.rebuildPanelsForCaptureProtection()
+                return try await snapshot()
+            }
+        }
+        return try await snapshot()
     }
 
     @MainActor
@@ -496,9 +519,9 @@ final class CaptureCoordinator {
         self.forcePrivacy = forcePrivacy
         Task { @MainActor in
             do {
-                let frame = try await environment.capture.capture(screen: screen,
-                    options: .init(excludingCurrentApplication: !environment.config.settings.capture.allowSelfCapture,
-                                   hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons))
+                let frame = try await withCaptureOptions(for: outcome, cleanHandoff: true) { options in
+                    try await environment.capture.capture(screen: screen, options: options)
+                }
                 guard session?.id == pending.id else { return }
                 pending.frames = [frame]
                 complete(pending, outcome: outcome)
@@ -536,15 +559,9 @@ final class CaptureCoordinator {
         session = pending
         Task { @MainActor in
             do {
-                let allowSelfCapture = environment.config.settings.capture.allowSelfCapture
-                let excludedWindowIDs = allowSelfCapture
-                    ? [environment.record.borderWindowID].compactMap { $0 }
-                    : [environment.record.borderWindowID, environment.toastPresenter.windowID].compactMap { $0 }
-                let frames = try await environment.capture.captureAllScreens(options: .init(
-                    excludingCurrentApplication: false,
-                    excludedWindowIDs: excludedWindowIDs,
-                    hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons
-                ))
+                let frames = try await withCaptureOptions(for: .edit) { options in
+                    try await environment.capture.captureAllScreens(options: options)
+                }
                 guard session?.id == pending.id else { return }
                 pending.frames = frames
                 complete(pending, outcome: .edit)

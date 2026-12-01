@@ -1,6 +1,8 @@
 import AppKit
 import CoreText
 import TapSnapConfig
+import TapSnapScreen
+import TapSnapSystem
 import TapSnapToast
 import XCTest
 @testable import TapSnapApp
@@ -56,6 +58,137 @@ final class QuickOCRAndTextPinTests: XCTestCase {
         env.toast.performAction(for: toast.id)
         let openedResultWindows = NSApp.windows.filter { $0.isVisible && $0.title == "识别结果" }
         XCTAssertFalse(openedResultWindows.isEmpty, "点击 Toast 上的「查看结果」应按需打开结果窗")
+    }
+
+    func testImagePinMenuRecognizesPixelsAndPreservesClipboardWhenEmpty() async throws {
+        let app = NSApplication.shared
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ConfigStore(fileURL: directory.appendingPathComponent("settings.json"))
+        let env = AppEnvironment(config: config)
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally(); env.toast.dismissAll() }
+        let item = PinItem(image: try textImage("SAMPLE TEXT"), frame: CGRect(x: 0, y: 0, width: 280, height: 60), scale: 2)
+        let view = PinImageView(item: item)
+        view.onRecognizeText = { env.ocrCoordinator.recognizeSilently($0, to: board) }
+        func chooseTextAction() async throws {
+            let action = try XCTUnwrap(view.pinMenu().item(withTitle: "识别并复制文字")?.action)
+            XCTAssertTrue(app.sendAction(action, to: view, from: nil))
+            await view.recognitionTask?.value
+        }
+        try await chooseTextAction()
+        XCTAssertTrue(board.string(forType: .string)?.contains("SAMPLE") == true)
+        let previous = board.changeCount
+        view.item.image = try textImage("")
+        try await chooseTextAction()
+        XCTAssertEqual(board.changeCount, previous)
+        view.item.sourceText = "原始文字"
+        XCTAssertNotNil(view.pinMenu().item(withTitle: "复制文字"))
+        XCTAssertNil(view.pinMenu().item(withTitle: "识别并复制文字"))
+    }
+
+    func testPinScreenshotPreferenceFiltersVisiblePinsAndRestoresProtection() async throws {
+        let app = NSApplication.shared
+        guard let screen = NSScreen.main else { throw XCTSkip("需要 macOS WindowServer") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("settings.json")
+        let config = ConfigStore(fileURL: url)
+        let manager = PinGroupManager(config: config, storageDirectory: directory.appendingPathComponent("pins"))
+        let env = AppEnvironment(config: config, pinGroups: manager)
+        let item = manager.show(try textImage("PIN"), at: screen.visibleFrame.origin, scale: 2)
+        let toolbar = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 30, height: 30),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        ScreenCaptureProtection.apply(to: toolbar)
+        toolbar.orderFrontRegardless()
+        defer {
+            toolbar.close()
+            manager.closeAll()
+            manager.flushPersistence()
+            ScreenCaptureProtection.setAllowsWindowCapture(false)
+        }
+        func panel() throws -> PinPanel {
+            try XCTUnwrap(app.windows.compactMap { $0 as? PinPanel }.first {
+                ($0.contentView as? PinImageView)?.item.id == item.id && $0.isVisible
+            })
+        }
+        func excludes(_ window: NSWindow, _ options: ScreenCaptureService.Options) -> Bool {
+            let pid = ProcessInfo.processInfo.processIdentifier
+            return ScreenCaptureService.shouldExcludeWindow(id: CGWindowID(window.windowNumber),
+                processID: pid, layer: window.level.rawValue, options: options, currentProcessID: pid)
+        }
+        XCTAssertFalse(config.settings.capture.includesPinsInScreenshots)
+        try await env.captureCoordinator.withCaptureOptions(for: .edit) { options in
+            XCTAssertTrue(excludes(try panel(), options))
+            XCTAssertTrue(excludes(toolbar, options))
+        }
+        config.update { $0.capture.includesPinsInScreenshots = true }
+        XCTAssertTrue(ConfigStore(fileURL: url).settings.capture.includesPinsInScreenshots)
+        for clean in [false, true] {
+            try await env.captureCoordinator.withCaptureOptions(for: .edit, cleanHandoff: clean) { options in
+                let pin = try panel()
+                XCTAssertFalse(excludes(pin, options))
+                XCTAssertEqual(pin.sharingType, .readOnly)
+                let halo = try XCTUnwrap(pin.childWindows?.first as? PinHaloPanel)
+                XCTAssertFalse(excludes(halo, options))
+                XCTAssertEqual(halo.sharingType, .readOnly)
+                XCTAssertTrue(excludes(toolbar, options))
+            }
+            XCTAssertEqual(try panel().sharingType, .none)
+        }
+        try await env.captureCoordinator.withCaptureOptions(for: .longShot) { options in
+            XCTAssertTrue(excludes(try panel(), options))
+        }
+        config.update { $0.capture.allowSelfCapture = true }
+        try await env.captureCoordinator.withCaptureOptions(for: .edit) { options in
+            XCTAssertFalse(excludes(try panel(), options))
+            XCTAssertFalse(excludes(toolbar, options))
+        }
+    }
+
+    func testPinPixelsInSystemCaptureWhenPermissionAlreadyGranted() async throws {
+        guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.screens.first else {
+            throw XCTSkip("实屏像素检查需要已有录屏权限和显示器")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ConfigStore(fileURL: directory.appendingPathComponent("settings.json"))
+        config.update { $0.pin.showShadow = false; $0.pin.snapToEdges = false }
+        let manager = PinGroupManager(config: config, storageDirectory: directory.appendingPathComponent("pins"))
+        let env = AppEnvironment(config: config, pinGroups: manager)
+        let rect = CGRect(x: screen.visibleFrame.midX, y: screen.visibleFrame.midY, width: 80, height: 80)
+        let backdrop = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                               backing: .buffered, defer: false)
+        backdrop.backgroundColor = .green
+        backdrop.level = .floating
+        backdrop.orderFrontRegardless()
+        defer { manager.closeAll(); manager.flushPersistence(); backdrop.close() }
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let color = try XCTUnwrap(CGContext(data: nil, width: 80, height: 80, bitsPerComponent: 8,
+            bytesPerRow: 320, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        color.setFillColor(red: 1, green: 0, blue: 0, alpha: 1)
+        color.fill(CGRect(x: 0, y: 0, width: 80, height: 80))
+        let item = manager.show(try XCTUnwrap(color.makeImage()), at: rect.origin)
+        let sample = CGRect(x: rect.midX, y: screen.frame.maxY - rect.midY, width: 2, height: 2)
+        for include in [false, true, false] {
+            config.update { $0.capture.includesPinsInScreenshots = include }
+            let captured = try await env.captureCoordinator.withCaptureOptions(for: .edit) { options in
+                let pin = try XCTUnwrap(NSApp.windows.compactMap { $0 as? PinPanel }.first {
+                    $0.isVisible && ($0.contentView as? PinImageView)?.item.id == item.id
+                })
+                pin.level = .statusBar
+                pin.displayIfNeeded()
+                try await Task.sleep(for: .milliseconds(90))
+                return try await env.capture.capture(rect: sample, options: options)
+            }
+            var bytes = [UInt8](repeating: 0, count: 4)
+            let context = try XCTUnwrap(CGContext(data: &bytes, width: 1, height: 1, bitsPerComponent: 8,
+                bytesPerRow: 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue))
+            context.draw(captured, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            XCTAssertGreaterThan(include ? bytes[0] : bytes[1], 155)
+            XCTAssertLessThan(include ? bytes[1] : bytes[0], 90)
+        }
     }
 
     func testTextPinRendersCardPreservesSourceTextAcrossPersistenceAndCopiesTextOrImage() throws {

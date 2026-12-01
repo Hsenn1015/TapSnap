@@ -22,6 +22,7 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--capture-features"]) return RunCaptureFeatureChecks();
         bool recordingOnly = args is ["--recording-orientation"];
         if (!recordingOnly && args.Length != 3) throw new ArgumentException("Expected v0.2.3 TapSnap.dll, fixture artwork and output folder.");
         var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };

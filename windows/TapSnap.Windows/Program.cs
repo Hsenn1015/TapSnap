@@ -37,7 +37,7 @@ internal sealed class TapSnapHost : IDisposable
     private readonly Settings settings = Settings.Load();
     private readonly Shortcuts shortcuts = new();
     private readonly ClipboardHistory history = new();
-    private readonly PinManager pins = new();
+    private readonly PinManager pins;
     private readonly StatusToast toast = new();
     private readonly AppUpdater updater;
     private readonly Forms.NotifyIcon tray;
@@ -64,6 +64,7 @@ internal sealed class TapSnapHost : IDisposable
         app = application;
         Desktop.AllowSelfCapture = settings.AllowSelfCapture;
         SnapTheme.Initialize(app, settings.DarkTheme);
+        pins = new PinManager(toast);
         TranslationEngine.Prewarm(RecognitionService.Settings);
         updater = new AppUpdater(
             settings,
@@ -320,7 +321,7 @@ internal sealed class TapSnapHost : IDisposable
         string? sourceApp = Desktop.ForegroundAppName();
         toast.Dismiss();
         Desktop.Flush();
-        var image = Desktop.CaptureDesktop(region, settings.HideDesktopIcons);
+        var image = Desktop.CaptureDesktop(region, settings.HideDesktopIcons, settings.IncludePinsInScreenshots);
         Complete(new Selection(image, region, CaptureAction.Confirm) { SourceAppName = sourceApp });
     }
 
@@ -328,7 +329,7 @@ internal sealed class TapSnapHost : IDisposable
     {
         string? sourceApp = Desktop.ForegroundAppName();
         toast.Dismiss();
-        Complete(new Selection(Desktop.CaptureDesktop(region, settings.HideDesktopIcons), region, CaptureAction.Edit)
+        Complete(new Selection(Desktop.CaptureDesktop(region, settings.HideDesktopIcons, settings.IncludePinsInScreenshots), region, CaptureAction.Edit)
         {
             SourceAppName = sourceApp
         }, preset);
@@ -449,7 +450,13 @@ internal sealed class TapSnapHost : IDisposable
                     sourceAppName: shot.SourceAppName, onPresented: dismissOverlay);
                 else { dismissOverlay?.Invoke(); EditorWindow.PrintImage(shot.Image, "TapSnap"); }
                 break;
-            case CaptureAction.LongShot: dismissOverlay?.Invoke(); StartLongShot(shot.ScreenRegion, shot.RequiresPrivacy, shot.Image); break;
+            case CaptureAction.LongShot:
+                dismissOverlay?.Invoke();
+                // A selection transferred from a screenshot can include pins which
+                // will be protected again in subsequent scrolling frames.
+                StartLongShot(shot.ScreenRegion, shot.RequiresPrivacy,
+                    settings.IncludePinsInScreenshots && !settings.AllowSelfCapture ? null : shot.Image);
+                break;
             case CaptureAction.Record: dismissOverlay?.Invoke(); StartRecording(shot.ScreenRegion); break;
             case CaptureAction.Text: Recognize(RecognitionMode.Text); break;
             case CaptureAction.QuickOcr:
@@ -1322,6 +1329,8 @@ internal sealed class TapSnapHost : IDisposable
         SettingsLayout.Row(SettingsLayout.Group(privacy, "识别与打码"), "脱敏规则与识别模型",
             RecordingWindow.Button("打开设置…", RecognitionService.OpenSettings));
         SettingsLayout.Row(SettingsLayout.Group(pin, "分组"), "贴图分组", RecordingWindow.Button("管理…", pins.Groups));
+        Option(SettingsLayout.Group(pin, "截图"), "普通截图包含桌面贴图", settings.IncludePinsInScreenshots,
+            v => settings.IncludePinsInScreenshots = v, "将可见贴图一起截入区域或全屏截图。");
         pin.Children.Add(pins.PreferencesContent());
         var product = SettingsLayout.Group(about, "TapSnap");
         var versionBadge = new TextBlock { Text = versionText, FontSize = 12, VerticalAlignment = VerticalAlignment.Center };

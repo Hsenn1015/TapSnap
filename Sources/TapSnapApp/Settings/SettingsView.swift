@@ -798,6 +798,9 @@ private struct PinSettings: View {
 
     var body: some View {
         SettingsPage(section: .pin, theme: theme) {
+            SnapSettingGroup("截图", theme: theme) {
+                row("普通截图包含桌面贴图", bind(\.capture.includesPinsInScreenshots))
+            }
             SnapSettingGroup("阴影与外观", theme: theme) {
                 row("显示阴影", bind(\.pin.showShadow))
                 if config.settings.pin.showShadow {

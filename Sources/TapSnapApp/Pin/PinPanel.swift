@@ -32,7 +32,7 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         // NSPanel 默认随 App 失活隐藏；贴图必须一直贴着，不然切个 App 就没了。
         hidesOnDeactivate = false
         // 默认贴图自身不出现在截图结果里；开启演示模式后允许被截屏/录屏捕获。
-        ScreenCaptureProtection.apply(to: self)
+        ScreenCaptureProtection.apply(to: self, isPin: true)
         if self.frame != frame { setFrame(frame, display: false) }
         delegate = self
     }
@@ -43,6 +43,7 @@ final class PinPanel: NSPanel, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) { onFrameChanged?(frame) }
+    func windowWillClose(_ notification: Notification) { (contentView as? PinImageView)?.recognitionTask?.cancel() }
     func windowDidResize(_ notification: Notification) {
         if let halo { halo.setFrame(PinHaloPanel.frame(around: frame, spread: haloAppearance.spread), display: true) }
         onFrameChanged?(frame)
@@ -98,6 +99,8 @@ final class PinImageView: NSView {
     var onClose: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCopyImage: (() -> Void)?
+    var onRecognizeText: ((CGImage) -> Task<Void, Never>?)?
+    private(set) var recognitionTask: Task<Void, Never>?
     var onSave: (() -> Void)?
     var onRotate: ((Bool) -> Void)?
     var onFlip: ((Bool) -> Void)?
@@ -168,9 +171,13 @@ final class PinImageView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        NSMenu.popUpContextMenu(pinMenu(), with: event, for: self)
+    }
+
+    func pinMenu() -> NSMenu {
         let menu = NSMenu()
         var primaryEntries: [(String, Selector)] = item.sourceText == nil
-            ? [("复制", #selector(copyAction))]
+            ? [("复制", #selector(copyAction)), ("识别并复制文字", #selector(recognizeTextAction))]
             : [("复制文字", #selector(copyAction)), ("复制为图片", #selector(copyImageAction))]
         primaryEntries.append(contentsOf: [
             ("另存为…", #selector(saveAction)),
@@ -227,7 +234,7 @@ final class PinImageView: NSView {
             shadowEntry.submenu = shadowMenu
             menu.addItem(shadowEntry)
         }
-        NSMenu.popUpContextMenu(menu, with: event, for: self)
+        return menu
     }
 
     @objc private func selectShadowStyleAction(_ sender: NSMenuItem) {
@@ -242,6 +249,10 @@ final class PinImageView: NSView {
         onMoveToGroup?(name?.isEmpty == false ? name : nil)
     }
     @objc private func copyAction() { onCopy?() }
+    @objc private func recognizeTextAction() {
+        recognitionTask?.cancel()
+        recognitionTask = onRecognizeText?(item.image)
+    }
     @objc private func copyImageAction() { onCopyImage?() }
     @objc private func closeAction() { onClose?() }
     @objc private func saveAction() { onSave?() }

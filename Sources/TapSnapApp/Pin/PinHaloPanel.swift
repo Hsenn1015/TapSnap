@@ -380,7 +380,7 @@ final class PinHaloPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        ScreenCaptureProtection.apply(to: self)
+        ScreenCaptureProtection.apply(to: self, isPin: true)
         contentView = haloView
     }
 

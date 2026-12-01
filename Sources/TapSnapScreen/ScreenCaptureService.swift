@@ -54,6 +54,7 @@ public final class ScreenCaptureService {
         public var includeCursor: Bool
         public var captureAllDisplays: Bool
         public var excludingCurrentApplication: Bool
+        public var allowedCurrentApplicationWindows: [CGWindowID] = []
         public var excludedWindowIDs: [CGWindowID]
         public var hideDesktopIcons: Bool
 
@@ -143,7 +144,8 @@ public final class ScreenCaptureService {
     public static func shouldExcludeWindow(id: CGWindowID, processID: pid_t?, layer: Int,
                                            options: Options, currentProcessID: pid_t) -> Bool {
         options.excludedWindowIDs.contains(id)
-            || (options.excludingCurrentApplication && processID == currentProcessID)
+            || (options.excludingCurrentApplication && processID == currentProcessID
+                && !options.allowedCurrentApplicationWindows.contains(id))
             || (options.hideDesktopIcons && layer == Int(CGWindowLevelForKey(.desktopIconWindow)))
     }
 

@@ -58,10 +58,10 @@ internal static class Desktop
         finally { bitmap.UnlockBits(data); }
     }
 
-    public static BitmapSource CaptureDesktop(Rectangle region, bool hideDesktopIcons) =>
-        CaptureDesktop([region], hideDesktopIcons)[0];
+    public static BitmapSource CaptureDesktop(Rectangle region, bool hideDesktopIcons, bool includePins = false) =>
+        CaptureDesktop([region], hideDesktopIcons, includePins)[0];
 
-    public static BitmapSource[] CaptureDesktop(IReadOnlyList<Rectangle> regions, bool hideDesktopIcons)
+    public static BitmapSource[] CaptureDesktop(IReadOnlyList<Rectangle> regions, bool hideDesktopIcons, bool includePins = false)
     {
         IntPtr icons = IntPtr.Zero;
         if (hideDesktopIcons)
@@ -78,13 +78,39 @@ internal static class Desktop
                 break;
             }
         }
+        // Only expose visible pins for this desktop snapshot. Recording and other
+        // floating windows keep their normal protection.
+        var changedPins = new List<(IntPtr Handle, uint Affinity)>();
+        var hiddenPins = new List<IntPtr>();
         try
         {
+            if (!AllowSelfCapture && Application.Current is { } app)
+            {
+                foreach (Window window in app.Windows)
+                {
+                    if (window is not PinWindow || !window.IsVisible) continue;
+                    IntPtr handle = new WindowInteropHelper(window).Handle;
+                    bool hasAffinity = GetWindowDisplayAffinity(handle, out uint affinity);
+                    if (includePins && (!hasAffinity || affinity != 0) && SetWindowDisplayAffinity(handle, 0))
+                        changedPins.Add((handle, hasAffinity ? affinity : 0x11u));
+                    // Some Windows compositors reject display affinity on layered
+                    // windows. Hide just those pins while taking an excluded snapshot.
+                    else if (!includePins && (!hasAffinity || affinity != 0x11u) && ShowWindow(handle, 0))
+                        hiddenPins.Add(handle);
+                }
+                if (changedPins.Count != 0 || hiddenPins.Count != 0) Flush();
+            }
             var frames = new BitmapSource[regions.Count];
             for (int i = 0; i < regions.Count; i++) frames[i] = Capture(regions[i]);
             return frames;
         }
-        finally { if (icons != IntPtr.Zero) ShowWindow(icons, 8); }
+        finally
+        {
+            foreach (var (handle, affinity) in changedPins) SetWindowDisplayAffinity(handle, affinity);
+            foreach (var handle in hiddenPins) ShowWindow(handle, 8);
+            if (icons != IntPtr.Zero) ShowWindow(icons, 8);
+            if (changedPins.Count != 0 || hiddenPins.Count != 0) Flush();
+        }
     }
 
     public static BitmapSource CaptureWindow(IntPtr window, Rectangle bounds)
@@ -219,6 +245,8 @@ internal static class Desktop
     private static extern bool SetWindowPos(IntPtr window, IntPtr relative, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowDisplayAffinity(IntPtr window, out uint affinity);
     [DllImport("dwmapi.dll")]
     private static extern int DwmFlush();
     [DllImport("dwmapi.dll")]

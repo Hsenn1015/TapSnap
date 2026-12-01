@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Threading;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -81,14 +82,16 @@ internal sealed class PinManager
     private readonly HashSet<string> groups = ["默认"];
     private readonly HashSet<string> hiddenGroups = [];
     private readonly DispatcherTimer fullscreenMonitor = new() { Interval = TimeSpan.FromMilliseconds(750) };
+    private readonly StatusToast toast;
     private PinPreferences preferences = new();
     private Window? groupWindow;
     private bool allHidden;
     private bool otherAppFullscreen;
     private bool quitting;
 
-    public PinManager()
+    public PinManager(StatusToast toast)
     {
+        this.toast = toast;
         fullscreenMonitor.Tick += (_, _) =>
         {
             bool fullscreen = IsOtherForegroundFullscreen();
@@ -313,7 +316,7 @@ internal sealed class PinManager
 
     private PinWindow Show(PinInfo info, BitmapSource image, bool activate = false, Action? onPresented = null)
     {
-        var pin = new PinWindow(info, image, preferences, style =>
+        var pin = new PinWindow(info, image, preferences, toast, style =>
             SetPreferences(preferences with { Shadow = true, ShadowStyle = style }));
         open.Add(pin);
         pin.Changed += Save;
@@ -572,7 +575,7 @@ internal sealed class PinWindow : Window
     private readonly Action<string>? selectShadowStyle;
     private PinPreferences preferences;
 
-    public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, Action<string>? selectShadowStyle = null)
+    public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, StatusToast toast, Action<string>? selectShadowStyle = null)
     {
         Info = info;
         this.preferences = preferences;
@@ -658,6 +661,17 @@ internal sealed class PinWindow : Window
         else
         {
             Add("复制", () => Images.Copy(Image));
+            var recognize = new MenuItem { Header = "识别并复制文字" };
+            recognize.Click += async (_, _) =>
+            {
+                recognize.IsEnabled = false;
+                using var cancellation = new CancellationTokenSource();
+                void Cancel(object? sender, EventArgs e) => cancellation.Cancel();
+                Closed += Cancel;
+                try { await RecognitionService.RunQuickOcrAsync(Image, toast, cancellation.Token); }
+                finally { Closed -= Cancel; recognize.IsEnabled = true; }
+            };
+            ContextMenu.Items.Add(recognize);
         }
         PreviewKeyDown += (_, e) =>
         {

@@ -362,7 +362,8 @@ internal sealed class SelectionWindow : Window
         var screens = Desktop.Monitors();
         if (screens.Count == 0) return null;
         session.Bounds = screens.Select(screen => screen.Bounds).Aggregate(DrawingRect.Union);
-        var images = Desktop.CaptureDesktop(screens.Select(screen => screen.Bounds).ToArray(), settings.HideDesktopIcons);
+        bool includePins = settings.IncludePinsInScreenshots && action is not (CaptureAction.LongShot or CaptureAction.Record);
+        var images = Desktop.CaptureDesktop(screens.Select(screen => screen.Bounds).ToArray(), settings.HideDesktopIcons, includePins);
         bool dismissed = false;
         void Dismiss()
         {

@@ -217,12 +217,14 @@ public static class RecognitionService
     }
 
     /// 极速取字：后台静默 OCR 并按段落复制到剪贴板，不弹结果窗、不抢键盘焦点；Toast 保留「查看结果」按钮。
-    internal static async Task RunQuickOcrAsync(BitmapSource image, StatusToast toast)
+    internal static async Task RunQuickOcrAsync(BitmapSource image, StatusToast toast,
+        CancellationToken cancellationToken = default)
     {
-        image = RecognitionEngine.Freeze(image);
         try
         {
-            var lines = await ReadTextAsync(image, Settings.OcrLanguages, CancellationToken.None);
+            image = RecognitionEngine.Freeze(image);
+            var lines = await ReadTextAsync(image, Settings.OcrLanguages, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             var document = OcrTextDocument.From(lines);
             string text = document.CopyText(false).Trim();
             if (text.Length == 0)
@@ -234,6 +236,7 @@ public static class RecognitionService
             toast.Show($"已复制 {text.Length} 个字符", actionTitle: "查看结果",
                 onAction: () => OpenResult(image, RecognitionMode.Text), durationSeconds: 3.5);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
         catch (Exception error)
         {
             toast.Show($"识别失败：{error.Message}", durationSeconds: 3.0);

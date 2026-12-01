@@ -76,7 +76,7 @@ final class AppEnvironment {
         editor != nil || captureCoordinator.isCaptureActive || record.isRecordingOrEditing || longShot.hasActiveSession
     }
 
-    init(config: ConfigStore = .shared,
+    init(config: ConfigStore = .shared, pinGroups: PinGroupManager? = nil,
          selectScreenshotFile: ((ImageFormat, URL) -> URL?)? = nil) {
         self.config = config
         self.selectScreenshotFile = selectScreenshotFile
@@ -85,7 +85,8 @@ final class AppEnvironment {
         self.capture = ScreenCaptureService()
         self.ocr = OCRService()
         self.stitcher = FrameStitcher()
-        self.pinGroups = PinGroupManager(config: config)
+        self.pinGroups = pinGroups ?? PinGroupManager(config: config)
+        self.pinGroups.recognizeImageText = { [weak self] image in self?.ocrCoordinator.recognizeSilently(image) }
         self.captureProtectionObservation = config.$settings
             .map(\.capture.allowSelfCapture)
             .removeDuplicates()

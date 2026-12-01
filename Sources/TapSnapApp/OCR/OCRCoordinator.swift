@@ -59,10 +59,13 @@ final class OCRCoordinator {
     }
 
     /// 静默识别并按段落复制，不主动弹出结果窗；Toast 上保留「查看结果」兜底入口。
-    func recognizeSilently(_ image: CGImage, to pasteboard: NSPasteboard = .general) {
+    @discardableResult
+    func recognizeSilently(_ image: CGImage, to pasteboard: NSPasteboard = .general) -> Task<Void, Never> {
         Task { @MainActor in
             do {
                 _ = try await runSilently(image, to: pasteboard)
+            } catch where Task.isCancelled {
+                return
             } catch {
                 environment.toast.error("识别失败：\(error.localizedDescription)")
             }
@@ -75,6 +78,7 @@ final class OCRCoordinator {
         let settings = environment.config.settings.ocr
         let options = OCRService.Options(languages: settings.languages)
         let result = try await environment.ocr.recognize(image, options: options)
+        try Task.checkCancellation()
 
         guard !result.isEmpty else {
             environment.toast.warning("没有识别到文字")

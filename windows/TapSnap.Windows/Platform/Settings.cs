@@ -40,6 +40,7 @@ internal sealed class Settings
     public bool ShowMagnifier { get; set; } = true;
     public bool ShowSelectionSize { get; set; } = true;
     public bool AllowSelfCapture { get; set; }
+    public bool IncludePinsInScreenshots { get; set; }
     public string SelectionBorder { get; set; } = "液态玻璃";
     public string SelectionBorderMotion { get; set; } = "静谧折光";
     public string SelectionBorderPalette { get; set; } = "冰川白晶";

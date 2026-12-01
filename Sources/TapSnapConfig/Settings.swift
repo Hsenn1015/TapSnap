@@ -505,6 +505,11 @@ public struct Settings: Codable, Hashable, Sendable {
         public var showMagnifier = true
         public var showSelectionSize = true
         private var allowDemoCapture: Bool?
+        private var includePinsInScreenshots: Bool?
+        public var includesPinsInScreenshots: Bool {
+            get { includePinsInScreenshots ?? false }
+            set { includePinsInScreenshots = newValue ? true : nil }
+        }
         /// 演示模式：开启后允许系统录屏、第三方录屏或双开 TapSnap 捕获本应用的选区、贴图与工具栏。
         public var allowSelfCapture: Bool {
             get { allowDemoCapture ?? false }

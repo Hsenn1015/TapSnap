@@ -58,6 +58,7 @@ final class PinGroupManager: ObservableObject {
     @Published private(set) var closedStack: [PinItem] = []
     private var hiddenGroups: Set<String> = []
     private var panels: [UUID: PinPanel] = [:]
+    var recognizeImageText: ((CGImage) -> Task<Void, Never>?)?
     private var ambientPalettes: [UUID: (imageID: UUID, palette: PinAmbientPalette)] = [:]
     private let config: ConfigStore
     private let archive: LocalImageArchive<Manifest>
@@ -126,7 +127,10 @@ final class PinGroupManager: ObservableObject {
                 guard let old = panels[item.id], old.sharingType == .none else { continue }
                 panels.removeValue(forKey: item.id)
                 present(item)
-                refreshVisibility()
+                if old.isVisible, let replacement = panels[item.id] {
+                    replacement.orderFrontRegardless()
+                    replacement.order(.above, relativeTo: old.windowNumber)
+                }
                 old.onFrameChanged = nil
                 old.close()
             }
@@ -267,6 +271,7 @@ final class PinGroupManager: ObservableObject {
         view.onClose = { [weak self] in self?.close(item.id) }
         view.onCopy = { [weak self] in self?.copyToPasteboard(item.id) }
         view.onCopyImage = { [weak self] in self?.copyImageToPasteboard(item.id) }
+        view.onRecognizeText = { [weak self] image in self?.recognizeImageText?(image) }
         view.onSave = { [weak self] in self?.save(item.id) }
         view.onRotate = { [weak self] clockwise in self?.rotate(item.id, clockwise: clockwise) }
         view.onFlip = { [weak self] horizontal in self?.flip(item.id, horizontal: horizontal) }
