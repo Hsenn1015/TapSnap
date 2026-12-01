@@ -5,6 +5,7 @@ import TapSnapImageIO
 import TapSnapScreen
 import TapSnapSystem
 import TapSnapTheme
+import TapSnapToast
 import UniformTypeIdentifiers
 
 /// 液态玻璃长截图工作台：实时拼接悬浮窗 + 结果预览（首尾快捷裁切、右侧迷你小地图、原生拖出发送与居中玻璃浮岛操作栏）。
@@ -591,7 +592,10 @@ private final class LongShotPreviewContentView: NSView {
             let range = LongShotPreviewPanel.retainedRows(height, fraction: prior)
             let blank = privacyEditor?.blankBottomRows(in: range) ??
                 ImageCrop.blankBottomRows(in: LongShotPreviewPanel.cropVertically(image, fraction: prior))
-            guard blank > 0 else { return }
+            guard blank > 0 else {
+                ToastCenter.shared.info("未检测到纯白或透明底部留白")
+                return
+            }
             let bottom = CGFloat(range.upperBound - blank) / CGFloat(height)
             preview.setQuickCrop(CGFloat(range.lowerBound) / CGFloat(height)...bottom)
             cropBeforeTrim = prior

@@ -564,4 +564,40 @@ final class PinHistoryPersistenceTests: XCTestCase {
             XCTAssertLessThan(center.alphaComponent, 0.01, "Style \(style.rawValue) should keep pin interior transparent")
         }
     }
+
+    func testInteractiveZoomAnchorsCursorAndUpdatesHalo() throws {
+        guard let screen = NSScreen.main else { throw XCTSkip("需要 macOS WindowServer") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ConfigStore(fileURL: directory.appendingPathComponent("settings.json"))
+        let manager = PinGroupManager(config: config, storageDirectory: directory.appendingPathComponent("pins"))
+        defer {
+            manager.closeAll()
+            manager.flushPersistence()
+        }
+
+        let ctx = try XCTUnwrap(CGContext(data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 0,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.9, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
+        let origin = CGPoint(x: screen.visibleFrame.minX + 120, y: screen.visibleFrame.minY + 120)
+        let item = manager.show(try XCTUnwrap(ctx.makeImage()), at: origin, scale: 1)
+        let pin = try XCTUnwrap(NSApp.windows.compactMap { $0 as? PinPanel }.first {
+            ($0.contentView as? PinImageView)?.item.id == item.id && $0.isVisible
+        })
+        let halo = try XCTUnwrap(pin.childWindows?.first as? PinHaloPanel)
+
+        let anchor = CGPoint(x: pin.frame.minX + pin.frame.width * 0.25,
+                             y: pin.frame.minY + pin.frame.height * 0.75)
+        let beforeWidth = pin.frame.width
+        manager.zoomInteractively(item.id, deltaY: -40, precise: true, anchor: anchor)
+        XCTAssertGreaterThan(pin.frame.width, beforeWidth)
+        XCTAssertEqual((anchor.x - pin.frame.minX) / pin.frame.width, 0.25, accuracy: 0.02)
+        XCTAssertEqual((anchor.y - pin.frame.minY) / pin.frame.height, 0.75, accuracy: 0.02)
+        XCTAssertEqual(halo.frame, PinHaloPanel.frame(around: pin.frame))
+
+        manager.flushPersistence()
+        XCTAssertEqual(manager.items[0].frame.width, pin.frame.width, accuracy: 0.5)
+    }
 }

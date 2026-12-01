@@ -96,11 +96,17 @@ public final class WindowLayerMonitor {
 public enum ScreenCaptureProtection {
     @MainActor private static let trackedWindows = NSHashTable<NSWindow>.weakObjects()
     @MainActor private static let pinWindows = NSHashTable<NSWindow>.weakObjects()
+    /// 记录曾经被设为 `.none` 的窗口：macOS WindowServer 会单向锁定此类窗口，
+    /// 即使后续把 `sharingType` 改回 `.readOnly`，也需要重建窗口才能重新被截屏捕获。
+    @MainActor private static let everProtectedWindows = NSHashTable<NSWindow>.weakObjects()
     @MainActor private static var pinSnapshotCount = 0
     @MainActor public private(set) static var allowsWindowCapture = false
 
     public static func protect(_ window: NSWindow) {
         window.sharingType = .none
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { everProtectedWindows.add(window) }
+        }
     }
 
     public static func unprotect(_ window: NSWindow) {
@@ -112,8 +118,15 @@ public enum ScreenCaptureProtection {
         MainActor.assumeIsolated {
             trackedWindows.add(window)
             if isPin { pinWindows.add(window) }
-            window.sharingType = allowsWindowCapture || (isPin && pinSnapshotCount > 0) ? .readOnly : .none
+            let capturable = allowsWindowCapture || (isPin && pinSnapshotCount > 0)
+            window.sharingType = capturable ? .readOnly : .none
+            if !capturable { everProtectedWindows.add(window) }
         }
+    }
+
+    /// 窗口是否曾被禁止截屏（因而需要在允许捕获前重建新窗口实例）。
+    @MainActor public static func needsRebuildForCapture(_ window: NSWindow) -> Bool {
+        window.sharingType == .none || everProtectedWindows.contains(window)
     }
 
     /// ScreenCaptureKit filters window IDs independently of the legacy sharing type.
@@ -133,7 +146,10 @@ public enum ScreenCaptureProtection {
         defer {
             pinSnapshotCount -= 1
             if pinSnapshotCount == 0 && !allowsWindowCapture {
-                for window in pinWindows.allObjects { window.sharingType = .none }
+                for window in pinWindows.allObjects {
+                    window.sharingType = .none
+                    everProtectedWindows.add(window)
+                }
             }
         }
         return try await capture()
@@ -147,7 +163,9 @@ public enum ScreenCaptureProtection {
     @MainActor public static func setAllowsWindowCapture(_ allowed: Bool) {
         allowsWindowCapture = allowed
         for window in trackedWindows.allObjects {
-            window.sharingType = allowed || (pinSnapshotCount > 0 && pinWindows.contains(window)) ? .readOnly : .none
+            let capturable = allowed || (pinSnapshotCount > 0 && pinWindows.contains(window))
+            window.sharingType = capturable ? .readOnly : .none
+            if !capturable { everProtectedWindows.add(window) }
         }
     }
 }

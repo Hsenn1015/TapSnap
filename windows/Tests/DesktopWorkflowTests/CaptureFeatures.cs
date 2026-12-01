@@ -18,6 +18,7 @@ internal static partial class Program
             {
                 SnapTheme.Initialize(app, false);
                 CheckLongShotTiles();
+                CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
                 await CheckPinActions();
                 app.Shutdown(0);
@@ -38,6 +39,18 @@ internal static partial class Program
         var settings = new Settings { IncludePinsInScreenshots = true };
         Require(JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(settings))!.IncludePinsInScreenshots,
             "The pin capture preference must survive settings serialization.");
+
+        // Verify smooth proportional zoom math & cursor-anchored atomic bounds, plus editor double-click copy rules.
+        double smallStep = PinWindow.ZoomScaleFactor(30, 400, 300, 32, 32, 2800, 1800);
+        double fullStep = PinWindow.ZoomScaleFactor(120, 400, 300, 32, 32, 2800, 1800);
+        Require(smallStep > 1.0 && smallStep < fullStep && Math.Abs(fullStep - 1.12) < 0.001,
+            "Wheel zoom should scale proportionally for precision touchpads and smooth-scroll mice.");
+        var anchored = PinWindow.ComputeAnchoredBounds(448, 336, anchorScreenX: 200, anchorScreenY: 175, ratioX: 0.25, ratioY: 0.5);
+        Require(anchored == (88, 7, 448, 336), $"Anchored zoom bounds mismatch: {anchored}");
+        Require(EditorWindow.AllowsDoubleClickCopy(null) && EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Arrow) &&
+                EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Rectangle) && !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Number) &&
+                !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Polygon) && !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Text),
+            "Editor double-click copy should allow drag/idle tools and stay out of single-click or polygon tools.");
 
         var screen = Desktop.CursorMonitor;
         var info = new PinInfo(Guid.NewGuid(), "test", screen.Left + 40, screen.Top + 40, 200, 100, 1, true, false);

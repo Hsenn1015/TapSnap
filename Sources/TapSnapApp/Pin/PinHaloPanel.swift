@@ -385,16 +385,33 @@ final class PinHaloPanel: NSPanel {
     }
 
     func update(appearance: PinShadowAppearance, pinFrame: NSRect) {
+        let appearanceChanged = self.shadowAppearance != appearance
         self.shadowAppearance = appearance
         let pad = Self.padding(for: appearance.spread)
         let targetFrame = pinFrame.insetBy(dx: -pad, dy: -pad)
+        haloView.isInteractiveResizing = false
         haloView.padding = pad
         haloView.shadowAppearance = appearance
         if frame != targetFrame {
             setFrame(targetFrame, display: true)
-        } else {
+        } else if appearanceChanged {
             haloView.needsDisplay = true
         }
+    }
+
+    /// 缩放贴图期间同步阴影窗口外框：交互缩放时由 GPU 直接拉伸已有阴影图层，停止后再重绘清晰阴影。
+    func follow(pinFrame: NSRect, interactive: Bool) {
+        let pad = Self.padding(for: shadowAppearance.spread)
+        let targetFrame = pinFrame.insetBy(dx: -pad, dy: -pad)
+        haloView.isInteractiveResizing = interactive
+        guard frame != targetFrame else { return }
+        setFrame(targetFrame, display: !interactive)
+    }
+
+    func finishInteractiveResize() {
+        guard haloView.isInteractiveResizing else { return }
+        haloView.isInteractiveResizing = false
+        haloView.needsDisplay = true
     }
 
     override var canBecomeKey: Bool { false }
@@ -404,11 +421,15 @@ final class PinHaloPanel: NSPanel {
 private final class PinHaloView: NSView {
     var shadowAppearance: PinShadowAppearance { didSet { if shadowAppearance != oldValue { needsDisplay = true } } }
     var padding: CGFloat { didSet { if padding != oldValue { needsDisplay = true } } }
+    var isInteractiveResizing = false
 
     init(frame: NSRect, shadowAppearance: PinShadowAppearance, padding: CGFloat) {
         self.shadowAppearance = shadowAppearance
         self.padding = padding
         super.init(frame: frame)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layerContentsPlacement = .scaleAxesIndependently
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -416,7 +437,7 @@ private final class PinHaloView: NSView {
     override func setFrameSize(_ newSize: NSSize) {
         let changed = frame.size != newSize
         super.setFrameSize(newSize)
-        if changed { needsDisplay = true }
+        if changed && !isInteractiveResizing { needsDisplay = true }
     }
 
     override func draw(_ dirtyRect: NSRect) {

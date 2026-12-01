@@ -60,6 +60,37 @@ final class PinGroupManager: ObservableObject {
     private var panels: [UUID: PinPanel] = [:]
     var recognizeImageText: ((CGImage) -> Task<Void, Never>?)?
     private var ambientPalettes: [UUID: (imageID: UUID, palette: PinAmbientPalette)] = [:]
+    private final class ZoomSession {
+        var currentScale: CGFloat
+        var targetScale: CGFloat
+        var currentFrame: CGRect
+        var anchorScreen: CGPoint
+        var anchorRatioX: CGFloat
+        var anchorRatioY: CGFloat
+        var lastTimestamp: TimeInterval
+        var animationTimer: Timer?
+        var settleTimer: Timer?
+
+        init(scale: CGFloat, frame: CGRect, anchor: CGPoint, ratioX: CGFloat, ratioY: CGFloat, now: TimeInterval) {
+            currentScale = scale
+            targetScale = scale
+            currentFrame = frame
+            anchorScreen = anchor
+            anchorRatioX = ratioX
+            anchorRatioY = ratioY
+            lastTimestamp = now
+        }
+
+        func invalidate() {
+            animationTimer?.invalidate()
+            animationTimer = nil
+            settleTimer?.invalidate()
+            settleTimer = nil
+        }
+    }
+    private var zoomSessions: [UUID: ZoomSession] = [:]
+    private var persistTimer: Timer?
+    private var persistPending = false
     private let config: ConfigStore
     private let archive: LocalImageArchive<Manifest>
     private let presentsWindows: Bool
@@ -115,26 +146,37 @@ final class PinGroupManager: ObservableObject {
         }
     }
 
-    func flushPersistence() { archive.flush() }
+    func flushPersistence() {
+        commitAllInteractiveZooms(persistNow: false)
+        if persistPending { persist() }
+        archive.flush()
+    }
 
-    /// macOS 对已设为 `.none` 的窗口会单向锁定共享策略；开启演示模式时无感重建已打开的贴图窗口以立即生效。
+    /// macOS 对已设为 `.none` 的窗口会单向锁定共享策略；开启演示模式或截图包含贴图时无感重建已打开的贴图窗口以立即生效。
+    @MainActor
     func rebuildPanelsForCaptureProtection() {
+        commitAllInteractiveZooms(persistNow: false)
         guard presentsWindows, !panels.isEmpty else { return }
+        var rebuilt = false
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
             context.allowsImplicitAnimation = false
             for item in items {
-                guard let old = panels[item.id], old.sharingType == .none else { continue }
+                guard let old = panels[item.id],
+                      ScreenCaptureProtection.needsRebuildForCapture(old) else { continue }
                 panels.removeValue(forKey: item.id)
                 present(item)
                 if old.isVisible, let replacement = panels[item.id] {
                     replacement.orderFrontRegardless()
                     replacement.order(.above, relativeTo: old.windowNumber)
+                    replacement.displayIfNeeded()
                 }
                 old.onFrameChanged = nil
                 old.close()
+                rebuilt = true
             }
         }
+        if rebuilt { CATransaction.flush() }
     }
 
     private func updateFullScreenMonitoring() {
@@ -276,6 +318,9 @@ final class PinGroupManager: ObservableObject {
         view.onRotate = { [weak self] clockwise in self?.rotate(item.id, clockwise: clockwise) }
         view.onFlip = { [weak self] horizontal in self?.flip(item.id, horizontal: horizontal) }
         view.onScaleChange = { [weak self] scale in self?.rescale(item.id, to: scale) }
+        view.onInteractiveZoom = { [weak self] deltaY, precise, anchor in
+            self?.zoomInteractively(item.id, deltaY: deltaY, precise: precise, anchor: anchor)
+        }
         view.onOpacityChange = { [weak self] value in self?.setOpacity(item.id, value: value) }
         view.onToggleClickThrough = { [weak self, weak view] in
             guard let view else { return }; self?.setClickThrough(item.id, enabled: !view.item.isClickThrough)
@@ -356,10 +401,11 @@ final class PinGroupManager: ObservableObject {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return }
         items[index].opacity = min(1, max(0.1, value))
         updatePanel(items[index])
-        persist()
+        schedulePersist()
     }
 
     func updatePosition(_ id: UUID, frame: CGRect) {
+        commitInteractiveZoom(id, persistNow: false)
         guard let index = items.firstIndex(where: { $0.id == id }), items[index].frame != frame else { return }
         let screen = NSScreen.screens.first { $0.visibleFrame.intersects(frame) }
         let adjusted = pinSettings.snapToEdges && screen != nil
@@ -389,6 +435,7 @@ final class PinGroupManager: ObservableObject {
     }
 
     func close(_ id: UUID) {
+        commitInteractiveZoom(id, persistNow: false)
         if let item = items.first(where: { $0.id == id }) { closedStack.append(item) }
         panels.removeValue(forKey: id)?.orderOut(nil)
         ambientPalettes.removeValue(forKey: id)
@@ -413,6 +460,7 @@ final class PinGroupManager: ObservableObject {
     }
 
     func closeAll() {
+        commitAllInteractiveZooms(persistNow: false)
         closedStack.append(contentsOf: items)
         panels.values.forEach { $0.orderOut(nil) }
         panels.removeAll()
@@ -460,7 +508,20 @@ final class PinGroupManager: ObservableObject {
         }
     }
 
+    private func schedulePersist() {
+        persistPending = true
+        persistTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.35, repeats: false) { [weak self] _ in
+            self?.persist()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        persistTimer = timer
+    }
+
     private func persist() {
+        persistTimer?.invalidate()
+        persistTimer = nil
+        persistPending = false
         let all = items + closedStack
         // 过大的单张贴图可继续显示，但不把无上限的大文件写入历史。
         let storable = Set(all.filter { $0.image.bytesPerRow * $0.image.height <= byteLimit }.map(\.id))
@@ -510,18 +571,20 @@ final class PinGroupManager: ObservableObject {
     }
 
     func rotate(_ id: UUID, clockwise: Bool) {
+        commitInteractiveZoom(id, persistNow: false)
         guard let index = items.firstIndex(where: { $0.id == id }),
               let image = items[index].image.rotated(clockwise: clockwise) else { return }
         items[index].image = image
         items[index].imageID = UUID()
         items[index].frame.size = CGSize(width: CGFloat(image.width) / items[index].scale,
                                          height: CGFloat(image.height) / items[index].scale)
-        panels[id]?.setContentSize(items[index].frame.size)
+        panels[id]?.applyZoomFrame(items[index].frame, interactive: false)
         updatePanel(items[index])
         persist()
     }
 
     func flip(_ id: UUID, horizontal: Bool) {
+        commitInteractiveZoom(id, persistNow: false)
         guard let index = items.firstIndex(where: { $0.id == id }),
               let image = items[index].image.flipped(horizontally: horizontal) else { return }
         items[index].image = image
@@ -531,15 +594,141 @@ final class PinGroupManager: ObservableObject {
     }
 
     func rescale(_ id: UUID, to scale: CGFloat) {
+        commitInteractiveZoom(id, persistNow: false)
         guard let index = items.firstIndex(where: { $0.id == id }), scale.isFinite, scale > 0 else { return }
         let scale = min(8, max(0.1, scale))
         items[index].scale = scale
         items[index].frame.size = CGSize(width: CGFloat(items[index].image.width) / scale,
                                          height: CGFloat(items[index].image.height) / scale)
-        panels[id]?.setContentSize(items[index].frame.size)
-        updatePanel(items[index])
+        if let panel = panels[id] {
+            panel.applyZoomFrame(items[index].frame, interactive: false)
+            (panel.contentView as? PinImageView)?.item = items[index]
+        }
         persist()
     }
 
-    deinit { fullScreenMonitor.stop(); archive.flush() }
+    static func anchoredZoomFrame(imageSize: CGSize, scale: CGFloat, anchor: CGPoint,
+                                  ratioX: CGFloat, ratioY: CGFloat) -> CGRect {
+        let clamped = min(8, max(0.1, scale))
+        let width = imageSize.width / clamped
+        let height = imageSize.height / clamped
+        return CGRect(x: anchor.x - width * ratioX, y: anchor.y - height * ratioY, width: width, height: height)
+    }
+
+    /// 交互式滚轮/触控板缩放：以光标为中心，缩放期间跳过 CPU 阴影重绘与磁盘写入，停止后再提交清晰阴影与持久化。
+    func zoomInteractively(_ id: UUID, deltaY: CGFloat, precise: Bool, anchor: CGPoint) {
+        guard let index = items.firstIndex(where: { $0.id == id }), deltaY.isFinite, deltaY != 0 else { return }
+        let imageSize = CGSize(width: CGFloat(items[index].image.width), height: CGFloat(items[index].image.height))
+        let now = ProcessInfo.processInfo.systemUptime
+        let session: ZoomSession
+        if let existing = zoomSessions[id] {
+            session = existing
+        } else {
+            let baseFrame = panels[id]?.frame ?? items[index].frame
+            let ratioX = min(1, max(0, (anchor.x - baseFrame.minX) / max(1, baseFrame.width)))
+            let ratioY = min(1, max(0, (anchor.y - baseFrame.minY) / max(1, baseFrame.height)))
+            session = ZoomSession(scale: items[index].scale, frame: baseFrame, anchor: anchor,
+                                  ratioX: ratioX, ratioY: ratioY, now: now)
+            zoomSessions[id] = session
+        }
+
+        let ratioX = min(1, max(0, (anchor.x - session.currentFrame.minX) / max(1, session.currentFrame.width)))
+        let ratioY = min(1, max(0, (anchor.y - session.currentFrame.minY) / max(1, session.currentFrame.height)))
+        session.anchorScreen = anchor
+        session.anchorRatioX = ratioX
+        session.anchorRatioY = ratioY
+
+        let clampedDelta = Double(min(max(deltaY, precise ? -80 : -6), precise ? 80 : 6))
+        let factor = CGFloat(precise ? exp(clampedDelta / 200.0) : pow(1.10, clampedDelta))
+        session.targetScale = min(8, max(0.1, session.targetScale * factor))
+
+        if precise {
+            session.animationTimer?.invalidate()
+            session.animationTimer = nil
+            session.currentScale = session.targetScale
+            let newFrame = Self.anchoredZoomFrame(imageSize: imageSize, scale: session.currentScale,
+                                                  anchor: anchor, ratioX: ratioX, ratioY: ratioY)
+            session.currentFrame = newFrame
+            panels[id]?.applyZoomFrame(newFrame, interactive: true)
+            scheduleZoomSettle(for: id, session: session, delay: 0.14)
+        } else {
+            session.settleTimer?.invalidate()
+            session.settleTimer = nil
+            if session.animationTimer == nil {
+                session.lastTimestamp = now
+                let timer = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                    self?.stepInteractiveZoom(id)
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                session.animationTimer = timer
+            }
+        }
+    }
+
+    private func stepInteractiveZoom(_ id: UUID) {
+        guard let session = zoomSessions[id],
+              let index = items.firstIndex(where: { $0.id == id }) else {
+            zoomSessions.removeValue(forKey: id)?.invalidate()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = min(0.05, max(0.001, now - session.lastTimestamp))
+        session.lastTimestamp = now
+
+        let alpha = CGFloat(1 - exp(-dt * 24))
+        let currentLog = log(session.currentScale)
+        let targetLog = log(session.targetScale)
+        let nextScale = exp(currentLog + (targetLog - currentLog) * alpha)
+        let settled = abs(session.targetScale - nextScale) / max(0.1, session.targetScale) < 0.002
+        session.currentScale = settled ? session.targetScale : nextScale
+
+        let imageSize = CGSize(width: CGFloat(items[index].image.width), height: CGFloat(items[index].image.height))
+        let newFrame = Self.anchoredZoomFrame(imageSize: imageSize, scale: session.currentScale,
+                                              anchor: session.anchorScreen,
+                                              ratioX: session.anchorRatioX, ratioY: session.anchorRatioY)
+        session.currentFrame = newFrame
+        panels[id]?.applyZoomFrame(newFrame, interactive: true)
+
+        if settled {
+            session.animationTimer?.invalidate()
+            session.animationTimer = nil
+            scheduleZoomSettle(for: id, session: session, delay: 0.12)
+        }
+    }
+
+    private func scheduleZoomSettle(for id: UUID, session: ZoomSession, delay: TimeInterval) {
+        session.settleTimer?.invalidate()
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.commitInteractiveZoom(id, persistNow: false)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        session.settleTimer = timer
+    }
+
+    private func commitInteractiveZoom(_ id: UUID, persistNow: Bool) {
+        guard let session = zoomSessions.removeValue(forKey: id) else { return }
+        session.invalidate()
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return }
+        let finalFrame = panels[id]?.frame ?? session.currentFrame
+        items[index].frame = finalFrame
+        items[index].scale = min(8, max(0.1, CGFloat(items[index].image.width) / max(1, finalFrame.width)))
+        if let panel = panels[id] {
+            (panel.contentView as? PinImageView)?.item = items[index]
+            panel.finishInteractiveZoom()
+        }
+        if persistNow { persist() } else { schedulePersist() }
+    }
+
+    private func commitAllInteractiveZooms(persistNow: Bool) {
+        for id in Array(zoomSessions.keys) {
+            commitInteractiveZoom(id, persistNow: persistNow)
+        }
+    }
+
+    deinit {
+        persistTimer?.invalidate()
+        zoomSessions.values.forEach { $0.invalidate() }
+        fullScreenMonitor.stop()
+        archive.flush()
+    }
 }

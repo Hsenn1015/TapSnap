@@ -14,6 +14,7 @@ final class PinPanel: NSPanel, NSWindowDelegate {
     private var haloEnabled = false
     private var haloAppearance = PinShadowAppearance()
     private var placingInitialFrame = true
+    private var suppressFrameNotification = false
 
     init(frame: CGRect) {
         super.init(
@@ -42,11 +43,38 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         placingInitialFrame ? frameRect : super.constrainFrameRect(frameRect, to: screen)
     }
 
-    func windowDidMove(_ notification: Notification) { onFrameChanged?(frame) }
-    func windowWillClose(_ notification: Notification) { (contentView as? PinImageView)?.recognitionTask?.cancel() }
-    func windowDidResize(_ notification: Notification) {
-        if let halo { halo.setFrame(PinHaloPanel.frame(around: frame, spread: haloAppearance.spread), display: true) }
+    func windowDidMove(_ notification: Notification) {
+        guard !suppressFrameNotification else { return }
         onFrameChanged?(frame)
+    }
+    func windowWillClose(_ notification: Notification) {
+        (contentView as? PinImageView)?.recognitionTask?.cancel()
+        removeHalo()
+    }
+    func windowDidResize(_ notification: Notification) {
+        guard !suppressFrameNotification else { return }
+        halo?.follow(pinFrame: frame, interactive: false)
+        onFrameChanged?(frame)
+    }
+
+    /// 原子更新贴图与阴影外框；交互缩放期间跳过 `windowDidResize` 回调和 CPU 阴影重绘，保持高帧率。
+    func applyZoomFrame(_ newFrame: CGRect, interactive: Bool) {
+        suppressFrameNotification = true
+        defer { suppressFrameNotification = false }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0
+            context.allowsImplicitAnimation = false
+            setFrame(newFrame, display: !interactive)
+            contentView?.frame = CGRect(origin: .zero, size: newFrame.size)
+            halo?.follow(pinFrame: newFrame, interactive: interactive)
+        }
+        CATransaction.commit()
+    }
+
+    func finishInteractiveZoom() {
+        halo?.finishInteractiveResize()
     }
 
     func updateHalo(enabled: Bool, appearance: PinShadowAppearance? = nil) {
@@ -105,6 +133,7 @@ final class PinImageView: NSView {
     var onRotate: ((Bool) -> Void)?
     var onFlip: ((Bool) -> Void)?
     var onScaleChange: ((CGFloat) -> Void)?
+    var onInteractiveZoom: ((CGFloat, Bool, CGPoint) -> Void)?
     var onOpacityChange: ((Double) -> Void)?
     var onToggleClickThrough: (() -> Void)?
     var onToggleAlwaysOnTop: (() -> Void)?
@@ -134,11 +163,15 @@ final class PinImageView: NSView {
 
     override func scrollWheel(with event: NSEvent) {
         // 滚轮缩放贴图，按住 Option 滚动可调整透明度。
+        let deltaY = event.scrollingDeltaY
+        guard deltaY != 0 else { return }
         if event.modifierFlags.contains(.option) {
-            let delta = Double(event.scrollingDeltaY) / 200
-            onOpacityChange?(min(max(item.opacity + delta, 0.1), 1))
+            let step = event.hasPreciseScrollingDeltas ? Double(deltaY) / 200 : Double(deltaY) * 0.06
+            onOpacityChange?(min(max(item.opacity + step, 0.1), 1))
+        } else if let onInteractiveZoom {
+            onInteractiveZoom(deltaY, event.hasPreciseScrollingDeltas, NSEvent.mouseLocation)
         } else {
-            let factor = 1 + (event.scrollingDeltaY / 200)
+            let factor = CGFloat(exp(Double(min(max(deltaY, -80), 80)) / 200.0))
             let newScale = min(max(item.scale * factor, 0.1), 8)
             onScaleChange?(newScale)
         }

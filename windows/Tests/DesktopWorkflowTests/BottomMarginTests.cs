@@ -50,13 +50,28 @@ internal static partial class Program
             Click("去除底部留白");
             Click("复制");
             Require(result?.PixelHeight == 3, "Long-shot output should use the exact pixel boundary even beyond 95%.");
+            Click("还原底部留白");
+            Click("贴图");
+            Require(ReferenceEquals(result, source), "Restoring bottom margin should return the prior crop.");
+            Click("去除底部留白");
             Click("重置裁切");
             Click("贴图");
             Require(ReferenceEquals(result, source), "Reset must restore the complete original on output.");
         }
         finally { if (preview.IsVisible) preview.Close(); }
         pixels[(height - 1) * width * 4 + 3] = 1;
-        Require(BottomMargin.BlankRows(Image()) == 0, "A partially transparent mark on the last row must survive.");
+        var noBlank = Image();
+        Require(BottomMargin.BlankRows(noBlank) == 0, "A partially transparent mark on the last row must survive.");
+        var noBlankPreview = new LongShotResultWindow(noBlank, _ => { }, _ => false, _ => { }, _ => { });
+        try
+        {
+            noBlankPreview.Show();
+            ButtonNamed(noBlankPreview, "首尾裁切").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ButtonNamed(noBlankPreview, "去除底部留白").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(Descendants<TextBlock>(noBlankPreview).Any(tb => tb.Visibility == Visibility.Visible && tb.Text.Contains("未检测到")),
+                "Clicking trim on an image with no blank margin should display inline feedback.");
+        }
+        finally { if (noBlankPreview.IsVisible) noBlankPreview.Close(); }
         Console.WriteLine("PASS bottom margin crop in editor and long-shot output, blank image and edge marks.");
     }
 }

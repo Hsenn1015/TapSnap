@@ -125,8 +125,12 @@ final class QuickOCRAndTextPinTests: XCTestCase {
         config.update { $0.capture.includesPinsInScreenshots = true }
         XCTAssertTrue(ConfigStore(fileURL: url).settings.capture.includesPinsInScreenshots)
         for clean in [false, true] {
+            let beforeCapture = try panel()
+            XCTAssertTrue(ScreenCaptureProtection.needsRebuildForCapture(beforeCapture))
             try await env.captureCoordinator.withCaptureOptions(for: .edit, cleanHandoff: clean) { options in
                 let pin = try panel()
+                XCTAssertTrue(pin !== beforeCapture, "曾设为 .none 的贴图窗口必须在截屏前重建为新窗口实例")
+                XCTAssertFalse(ScreenCaptureProtection.needsRebuildForCapture(pin))
                 XCTAssertFalse(excludes(pin, options))
                 XCTAssertEqual(pin.sharingType, .readOnly)
                 let halo = try XCTUnwrap(pin.childWindows?.first as? PinHaloPanel)
@@ -134,12 +138,18 @@ final class QuickOCRAndTextPinTests: XCTestCase {
                 XCTAssertEqual(halo.sharingType, .readOnly)
                 XCTAssertTrue(excludes(toolbar, options))
             }
-            XCTAssertEqual(try panel().sharingType, .none)
+            let afterCapture = try panel()
+            XCTAssertEqual(afterCapture.sharingType, .none)
+            XCTAssertTrue(ScreenCaptureProtection.needsRebuildForCapture(afterCapture))
         }
         try await env.captureCoordinator.withCaptureOptions(for: .longShot) { options in
             XCTAssertTrue(excludes(try panel(), options))
         }
+        let beforeDemo = try panel()
         config.update { $0.capture.allowSelfCapture = true }
+        let afterDemo = try panel()
+        XCTAssertTrue(afterDemo !== beforeDemo, "开启演示模式时应重建曾被保护的贴图窗口")
+        XCTAssertFalse(ScreenCaptureProtection.needsRebuildForCapture(afterDemo))
         try await env.captureCoordinator.withCaptureOptions(for: .edit) { options in
             XCTAssertFalse(excludes(try panel(), options))
             XCTAssertFalse(excludes(toolbar, options))

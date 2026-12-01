@@ -207,7 +207,7 @@ internal sealed class ScrollStitcher
             if (previous.AsSpan().SequenceEqual(next))
             {
                 // A shift by a whole row period can look stationary at the sampled resolution.
-                var exact = UniqueExactOverlap(0, height, height - MinimumOverlap(height));
+                var (exact, _) = UniqueExactOverlap(0, height, height - MinimumOverlap(height));
                 return exact.Confidence == 1 ? exact : new ShiftMatch(0, 1, 0, height);
             }
 
@@ -348,7 +348,7 @@ internal sealed class ScrollStitcher
 
             for (int shift = -maxShift; shift <= maxShift; shift++)
                 if (Math.Abs(shift - bestShift) > 2 && best - scores[shift + maxShift] < 0.02)
-                    return UniqueExactOverlap(top, bottom, maxShift);
+                    return ResolveAmbiguousOverlap(top, bottom, maxShift, scores, best);
 
             double verified = Correlation(top, bestShift, visibleHeight - Math.Abs(bestShift), 1);
             return new ShiftMatch(bestShift, Math.Min(best, verified), top, bottom);
@@ -357,11 +357,21 @@ internal sealed class ScrollStitcher
         private static int MinimumOverlap(int visibleHeight) => Math.Clamp(visibleHeight / 6, 24, 96);
 
         // Similar list rows can tie on the sampled grayscale columns even though their text differs.
-        // Accept an ambiguous displacement only if exactly one full-color overlap matches.
-        private ShiftMatch UniqueExactOverlap(int top, int bottom, int maxShift)
+        // First accept a unique full-color exact overlap; if none is bit-exact (e.g. a moving
+        // scrollbar or subpixel rendering jitter), disambiguate tied peaks using full-interior RGB.
+        private ShiftMatch ResolveAmbiguousOverlap(int top, int bottom, int maxShift, double[] scores, double best)
+        {
+            var (exact, exactCount) = UniqueExactOverlap(top, bottom, maxShift);
+            if (exactCount == 1) return exact;
+            if (exactCount > 1) return default;
+            return ResolveTolerantInteriorOverlap(top, bottom, maxShift, scores, best);
+        }
+
+        private (ShiftMatch Match, int Count) UniqueExactOverlap(int top, int bottom, int maxShift)
         {
             int stride = originalA.Stride;
             ShiftMatch match = default;
+            int count = 0;
             for (int shift = -maxShift; shift <= maxShift; shift++)
             {
                 int rows = bottom - top - Math.Abs(shift);
@@ -371,10 +381,102 @@ internal sealed class ScrollStitcher
                 if (!originalA.Pixels.AsSpan(a + lastRow, stride).SequenceEqual(originalB.Pixels.AsSpan(b + lastRow, stride))) continue;
                 if (!originalA.Pixels.AsSpan(a, rows * stride).SequenceEqual(originalB.Pixels.AsSpan(b, rows * stride)))
                     continue;
-                if (match.Confidence != 0) return default;
+                count++;
+                if (count > 1) return (default, count);
                 match = new ShiftMatch(shift, 1, top, bottom);
             }
-            return match;
+            return (match, count);
+        }
+
+        private ShiftMatch ResolveTolerantInteriorOverlap(int top, int bottom, int maxShift, double[] scores, double best)
+        {
+            double threshold = best - 0.03;
+            var candidates = new List<(int Shift, double Score)>();
+            int shift = -maxShift;
+            while (shift <= maxShift)
+            {
+                if (scores[shift + maxShift] < threshold) { shift++; continue; }
+                int peakShift = shift;
+                double peakScore = scores[shift + maxShift];
+                shift++;
+                while (shift <= maxShift && scores[shift + maxShift] >= threshold)
+                {
+                    if (scores[shift + maxShift] > peakScore)
+                    {
+                        peakScore = scores[shift + maxShift];
+                        peakShift = shift;
+                    }
+                    shift++;
+                }
+                candidates.Add((peakShift, peakScore));
+            }
+            if (candidates.Count < 2) return default;
+
+            // Exclude a narrow right scrollbar strip so thumb movement does not block disambiguation.
+            int rightInset = originalA.Width > 80 ? Math.Min(originalA.Width / 12, 24) : 0;
+            int interiorWidth = originalA.Width - rightInset;
+            if (interiorWidth <= 16) return default;
+
+            var ranked = new List<(int Shift, double Score, int Mismatches, int TotalPixels)>(candidates.Count);
+            foreach (var candidate in candidates)
+            {
+                int rows = bottom - top - Math.Abs(candidate.Shift);
+                if (rows <= 0) continue;
+                int totalPixels = checked(rows * interiorWidth);
+                int cap = Math.Max(64, (int)(totalPixels * 0.05));
+                int mismatches = InteriorStrongMismatches(top, bottom, candidate.Shift, interiorWidth, cap);
+                ranked.Add((candidate.Shift, candidate.Score, mismatches, totalPixels));
+            }
+            if (ranked.Count < 2) return default;
+
+            ranked.Sort((a, b) =>
+            {
+                int cmp = a.Mismatches.CompareTo(b.Mismatches);
+                return cmp != 0 ? cmp : b.Score.CompareTo(a.Score);
+            });
+
+            var winner = ranked[0];
+            if (winner.Mismatches > winner.TotalPixels * 0.015) return default;
+
+            var runnerUp = ranked.Find(c => Math.Abs(c.Shift - winner.Shift) > 2);
+            if (runnerUp.TotalPixels == 0) return default;
+            if (runnerUp.Mismatches < Math.Max(12, winner.Mismatches * 4)) return default;
+
+            double verified = Correlation(top, winner.Shift, bottom - top - Math.Abs(winner.Shift), 1);
+            if (verified < MinCorrelation) return default;
+            return new ShiftMatch(winner.Shift, Math.Min(winner.Score, verified), top, bottom);
+        }
+
+        private int InteriorStrongMismatches(int top, int bottom, int shift, int interiorWidth, int cap)
+        {
+            int rows = bottom - top - Math.Abs(shift);
+            int stride = originalA.Stride;
+            int rowAStart = top + Math.Max(0, shift);
+            int rowBStart = top + Math.Max(0, -shift);
+            int interiorBytes = interiorWidth * 4;
+            var pixelsA = originalA.Pixels;
+            var pixelsB = originalB.Pixels;
+            int mismatches = 0;
+
+            for (int y = 0; y < rows; y++)
+            {
+                int offA = (rowAStart + y) * stride;
+                int offB = (rowBStart + y) * stride;
+                for (int x = 0; x < interiorBytes; x += 4)
+                {
+                    int iA = offA + x;
+                    int iB = offB + x;
+                    int db = Math.Abs(pixelsA[iA] - pixelsB[iB]);
+                    int dg = Math.Abs(pixelsA[iA + 1] - pixelsB[iB + 1]);
+                    int dr = Math.Abs(pixelsA[iA + 2] - pixelsB[iB + 2]);
+                    if (db > 16 || dg > 16 || dr > 16)
+                    {
+                        mismatches++;
+                        if (mismatches >= cap) return mismatches;
+                    }
+                }
+            }
+            return mismatches;
         }
 
         public int ChooseSeam(ShiftMatch match)

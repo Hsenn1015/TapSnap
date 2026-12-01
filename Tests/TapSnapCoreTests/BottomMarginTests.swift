@@ -73,4 +73,13 @@ final class BottomMarginTests: XCTestCase {
         XCTAssertTrue(bounds.contains(shape.bounds))
         XCTAssertLessThan(bounds.height, CGFloat(bitmap.height))
     }
+
+    func testTrimBottomMarginShowsFeedbackWhenNoBlankMarginExists() throws {
+        let bitmap = try image(lastMark: 440)
+        let environment = AppEnvironment()
+        let controller = EditController(environment: environment, image: bitmap, scale: 1, style: EditItemStyle())
+        controller.trimBottomMargin()
+        XCTAssertEqual(controller.document.outputPixelBounds.height, CGFloat(bitmap.height))
+        XCTAssertEqual(environment.toast.messages.last?.text, "未检测到纯白或透明底部留白")
+    }
 }

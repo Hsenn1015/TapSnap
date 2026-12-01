@@ -600,7 +600,10 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     func trimBottomMargin() {
         let rows = blankBottomRows()
-        guard rows > 0 else { return }
+        guard rows > 0 else {
+            environment.toast.info("未检测到纯白或透明底部留白")
+            return
+        }
         var pixels = document.outputPixelBounds
         pixels.size.height -= CGFloat(rows)
         applyOutputCrop(pixels)
@@ -996,6 +999,17 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
             return image
         }
         catch { environment.toast.error("渲染失败：\(error.localizedDescription)"); return nil }
+    }
+
+    /// 画布双击快捷复制并关闭（复用隐私检查与渲染输出流程）。
+    func copyAndClose() {
+        requestFinishTextEditing(commit: true)
+        setStyleEditing(false)
+        defer { manuallyReviewedOutput = false }
+        guard outputReady(), reviewPrivacyOutput(ActionKind.copy.title) else { return }
+        if copyToPasteboard() {
+            close()
+        }
     }
 
     @discardableResult

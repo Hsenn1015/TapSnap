@@ -471,7 +471,8 @@ final class EditItemLayerView: NSView {
         guard let controller else { return }
         onCanvasPress?()
         updateInteractionState()
-        if inlineTextEditor != nil { finishInlineText(commit: true) }
+        let wasEditingText = inlineTextEditor != nil
+        if wasEditingText { finishInlineText(commit: true) }
         window?.makeFirstResponder(self)
         let point = docPoint(event)
         hoverPoint = point
@@ -515,6 +516,11 @@ final class EditItemLayerView: NSView {
             mode = .resizing(item: selected, handle: handle, original: selected.bounds,
                              originalTextWidth: (selected as? TextItem)?.textContainerWidth)
             needsDisplay = true
+            return
+        }
+        if event.clickCount == 2, !wasEditingText, allowsDoubleClickCopy(at: point, controller: controller) {
+            mode = .idle
+            controller.copyAndClose()
             return
         }
         if let item = hit,
@@ -628,6 +634,17 @@ final class EditItemLayerView: NSView {
 
     private func acceptsClick(_ kind: EditItemKind) -> Bool {
         [.serialNumber, .text, .magnifier, .watermark, .highlight].contains(kind)
+    }
+
+    /// 仅在无工具或拖拽型绘图工具下支持双击快捷复制，避免与连续盖章、文字放置或隐私建议点击冲突。
+    private func allowsDoubleClickCopy(at point: CGPoint, controller: EditController) -> Bool {
+        if controller.selectedTool == .privacy,
+           controller.privacySuggestions.contains(where: { controller.documentRect(for: $0).contains(point) }) {
+            return false
+        }
+        guard let tool = controller.selectedTool,
+              let kind = EditItemFactory.itemKind(for: tool) else { return true }
+        return !acceptsClick(kind)
     }
 
     private func makeCreationItem(kind: EditItemKind, start: CGPoint, end: CGPoint) -> (any EditItem)? {

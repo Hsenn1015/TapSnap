@@ -75,6 +75,8 @@ public sealed partial class EditorWindow : Window
     private readonly List<Rect> knownPrivacyBounds = new();
     private readonly List<Rect> ignoredPrivacyBounds = new();
     private bool showStatus;
+    private string? transientNotice;
+    private System.Windows.Threading.DispatcherTimer? noticeTimer;
     private int laidOutSlots;
     private bool longShotLayout;
     private bool originalLongShotPixels;
@@ -225,7 +227,11 @@ public sealed partial class EditorWindow : Window
         PreviewKeyDown += HandleKey;
         Deactivated += (_, _) => CloseStylePopup();
         LocationChanged += (_, _) => CloseStylePopup();
-        Closed += (_, _) => CloseStylePopup();
+        Closed += (_, _) =>
+        {
+            noticeTimer?.Stop();
+            CloseStylePopup();
+        };
         RefreshSurface();
     }
 
@@ -520,6 +526,10 @@ public sealed partial class EditorWindow : Window
 
     private static bool IsArea(Rect r) => !r.IsEmpty && r.Width > 0 && r.Height > 0;
 
+    internal static bool AllowsDoubleClickCopy(AnnotationTool? activeTool) => activeTool is not (
+        AnnotationTool.Polygon or AnnotationTool.Number or AnnotationTool.Eraser or
+        AnnotationTool.Crop or AnnotationTool.Text or AnnotationTool.Watermark or AnnotationTool.Magnifier);
+
     internal void TrimBottomMargin()
     {
         FinishText(save: true);
@@ -529,10 +539,31 @@ public sealed partial class EditorWindow : Window
         int blank = BottomMargin.BlankRows(image);
         if (blank != 0 && items.Count > 0 && BottomMargin.NeedsNativePrecision(source.Format))
             blank = Math.Min(blank, BottomMargin.BlankRows(original));
-        if (blank == 0) return;
+        if (blank == 0)
+        {
+            ShowTransientNotice("未检测到纯白或透明底部留白");
+            return;
+        }
+        transientNotice = null;
+        noticeTimer?.Stop();
         Remember();
         crop = new Rect(area.X, area.Y, area.Width, area.Height - blank);
         cropRatio = 0;
+        RefreshSurface();
+    }
+
+    private void ShowTransientNotice(string message)
+    {
+        transientNotice = message;
+        noticeTimer?.Stop();
+        noticeTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2200) };
+        noticeTimer.Tick += (_, _) =>
+        {
+            noticeTimer?.Stop();
+            transientNotice = null;
+            RefreshSurface();
+        };
+        noticeTimer.Start();
         RefreshSurface();
     }
 
@@ -647,6 +678,7 @@ public sealed partial class EditorWindow : Window
         AnnotationHandle? cropGrip = tool == AnnotationTool.Crop && crop is Rect currentCrop ? canvas.HitHandle(currentCrop, point) : null;
         if (!canvas.ImageRect.Contains(point) && cropGrip is null) return;
         if (stylePopup is not null) stylePopup.IsOpen = false;
+        bool wasEditingText = inline is not null;
         FinishText(save: true);
         canvas.Focus();
 
@@ -701,6 +733,11 @@ public sealed partial class EditorWindow : Window
                  canvas.HitHandle(items[selected], point) is AnnotationHandle handle)
         {
             BeginTransform(point, selected, handle);
+        }
+        else if (args.ClickCount == 2 && !wasEditingText && AllowsDoubleClickCopy(tool))
+        {
+            CancelDrag();
+            Export(copy, close: true);
         }
         else if (hit >= 0 && (tool != AnnotationTool.Privacy || items[hit].IsPrivacyMask))
         {
@@ -1166,11 +1203,11 @@ public sealed partial class EditorWindow : Window
         canvas.InvalidateVisual();
         canvas.Cursor = tool == AnnotationTool.Number && draft is not null ? Cursors.None :
             tool == AnnotationTool.Text ? Cursors.IBeam : tool is null ? Cursors.Arrow : Cursors.Cross;
-        status.Visibility = showStatus ? Visibility.Visible : Visibility.Collapsed;
+        status.Visibility = showStatus || transientNotice is not null ? Visibility.Visible : Visibility.Collapsed;
         review.Content = $"待打码 {candidates.Count}";
-        review.Visibility = candidates.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        stop.Visibility = scanning && stopScan is not null ? Visibility.Visible : Visibility.Collapsed;
-        statusLabel.Text = scanProgress ?? (scanning ? "正在扫描图片…" :
+        review.Visibility = showStatus && candidates.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        stop.Visibility = showStatus && scanning && stopScan is not null ? Visibility.Visible : Visibility.Collapsed;
+        statusLabel.Text = transientNotice ?? scanProgress ?? (scanning ? "正在扫描图片…" :
             items.Count(item => item.IsPrivacyMask) is int masked && masked > 0 ? $"已打码 {masked} 处" :
             candidates.Count > 0 ? "请选择要遮盖的内容" : "未识别到敏感内容");
         UpdateButtons();

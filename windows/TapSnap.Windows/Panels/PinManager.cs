@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
@@ -573,7 +574,15 @@ internal sealed class PinWindow : Window
     private readonly Image imageView;
     private readonly Color ambientColor;
     private readonly Action<string>? selectShadowStyle;
+    private readonly DispatcherTimer persistTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
+    private readonly DispatcherTimer zoomSettleTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private PinPreferences preferences;
+    private bool zoomAnimating;
+    private double curPhysW, curPhysH;
+    private double targetPhysW, targetPhysH;
+    private double anchorRatioX = 0.5, anchorRatioY = 0.5;
+    private double anchorScreenX, anchorScreenY;
+    private long lastZoomTick;
 
     public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, StatusToast toast, Action<string>? selectShadowStyle = null)
     {
@@ -610,9 +619,27 @@ internal sealed class PinWindow : Window
             Desktop.Exclude(this);
             if (Info.ClickThrough) ApplyClickThrough(true);
         };
+        persistTimer.Tick += (_, _) =>
+        {
+            persistTimer.Stop();
+            Changed?.Invoke();
+        };
+        zoomSettleTimer.Tick += (_, _) =>
+        {
+            zoomSettleTimer.Stop();
+            if (!zoomAnimating)
+                RenderOptions.SetBitmapScalingMode(imageView, BitmapScalingMode.HighQuality);
+        };
+        Closed += (_, _) =>
+        {
+            StopZoomAnimation(restoreQuality: false);
+            persistTimer.Stop();
+            zoomSettleTimer.Stop();
+        };
         Activated += (_, _) => Keyboard.Focus(this);
         MouseLeftButtonDown += (_, e) =>
         {
+            StopZoomAnimation(restoreQuality: true);
             Activate();
             Keyboard.Focus(this);
             if (e.ClickCount == 2 && this.preferences.DoubleClickToClose) { Close(); return; }
@@ -638,19 +665,16 @@ internal sealed class PinWindow : Window
         {
             if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
             {
-                Opacity = Math.Clamp(Opacity + (e.Delta > 0 ? 0.08 : -0.08), 0.15, 1);
+                double delta = 0.08 * (e.Delta / 120.0);
+                Opacity = Math.Clamp(Opacity + delta, 0.15, 1);
                 Info = Info with { Opacity = Opacity };
+                SchedulePersist();
             }
             else
             {
-                double scale = Math.Clamp((e.Delta > 0 ? 1.12 : 1 / 1.12),
-                    Math.Min(1, Math.Max(32 / Width, 32 / Height)),
-                    Math.Max(1, Math.Min(2800 / Width, 1800 / Height)));
-                Width *= scale;
-                Height *= scale;
-                Info = Info with { Width = Width, Height = Height };
+                ZoomByWheel(e.Delta);
             }
-            Changed?.Invoke();
+            e.Handled = true;
         };
         ContextMenu = new ContextMenu();
         if (!string.IsNullOrEmpty(info.SourceText))
@@ -848,6 +872,7 @@ internal sealed class PinWindow : Window
 
     private void Rotate(int direction)
     {
+        StopZoomAnimation(restoreQuality: true);
         Info = Info with { QuarterTurns = (Info.QuarterTurns + direction + 4) % 4,
             Width = Height, Height = Width, FlipHorizontal = Info.FlipVertical, FlipVertical = Info.FlipHorizontal };
         (Width, Height) = (Info.Width, Info.Height);
@@ -857,10 +882,143 @@ internal sealed class PinWindow : Window
 
     private void Flip(bool horizontal)
     {
+        StopZoomAnimation(restoreQuality: true);
         Info = horizontal ? Info with { FlipHorizontal = !Info.FlipHorizontal }
             : Info with { FlipVertical = !Info.FlipVertical };
         ApplyImageTransform();
         Changed?.Invoke();
+    }
+
+    private void SchedulePersist()
+    {
+        persistTimer.Stop();
+        persistTimer.Start();
+    }
+
+    private void ZoomByWheel(int wheelDelta)
+    {
+        if (wheelDelta == 0) return;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        double dpiX = Math.Max(1.0, dpi.DpiScaleX);
+        double dpiY = Math.Max(1.0, dpi.DpiScaleY);
+
+        if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+        {
+            double fallback = ZoomScaleFactor(wheelDelta, Width, Height, 32, 32, 2800, 1800);
+            Width *= fallback;
+            Height *= fallback;
+            Info = Info with { Width = Width, Height = Height };
+            SchedulePersist();
+            return;
+        }
+
+        double currentW = Math.Max(1.0, rect.Right - rect.Left);
+        double currentH = Math.Max(1.0, rect.Bottom - rect.Top);
+        if (!zoomAnimating)
+        {
+            curPhysW = targetPhysW = currentW;
+            curPhysH = targetPhysH = currentH;
+        }
+
+        var cursor = Desktop.Cursor;
+        anchorScreenX = cursor.X;
+        anchorScreenY = cursor.Y;
+        anchorRatioX = Math.Clamp((cursor.X - rect.Left) / currentW, 0, 1);
+        anchorRatioY = Math.Clamp((cursor.Y - rect.Top) / currentH, 0, 1);
+
+        double applied = ZoomScaleFactor(wheelDelta, targetPhysW, targetPhysH, 32 * dpiX, 32 * dpiY, 2800 * dpiX, 1800 * dpiY);
+        targetPhysW *= applied;
+        targetPhysH *= applied;
+
+        RenderOptions.SetBitmapScalingMode(imageView, BitmapScalingMode.Linear);
+        zoomSettleTimer.Stop();
+        if (!zoomAnimating)
+        {
+            zoomAnimating = true;
+            lastZoomTick = Stopwatch.GetTimestamp();
+            CompositionTarget.Rendering += OnZoomRendering;
+        }
+        SchedulePersist();
+    }
+
+    private void OnZoomRendering(object? sender, EventArgs e)
+    {
+        if (!zoomAnimating) return;
+        long now = Stopwatch.GetTimestamp();
+        double dt = Math.Clamp((now - lastZoomTick) / (double)Stopwatch.Frequency, 0.001, 0.05);
+        lastZoomTick = now;
+
+        double alpha = 1.0 - Math.Exp(-dt * 24.0);
+        curPhysW += (targetPhysW - curPhysW) * alpha;
+        curPhysH += (targetPhysH - curPhysH) * alpha;
+
+        bool settled = Math.Abs(targetPhysW - curPhysW) < 0.75 && Math.Abs(targetPhysH - curPhysH) < 0.75;
+        if (settled)
+        {
+            curPhysW = targetPhysW;
+            curPhysH = targetPhysH;
+        }
+
+        ApplyAtomicZoomBounds(curPhysW, curPhysH);
+
+        if (settled)
+        {
+            StopZoomAnimation(restoreQuality: false);
+            zoomSettleTimer.Stop();
+            zoomSettleTimer.Start();
+            SchedulePersist();
+        }
+    }
+
+    private void ApplyAtomicZoomBounds(double physW, double physH)
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == IntPtr.Zero) return;
+        var (x, y, w, h) = ComputeAnchoredBounds(physW, physH, anchorScreenX, anchorScreenY, anchorRatioX, anchorRatioY);
+        // Single atomic Win32 move+resize prevents the 2-step aspect-ratio flicker caused by setting Width then Height.
+        SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, 0x0014u);
+        var dpi = VisualTreeHelper.GetDpi(this);
+        Info = Info with
+        {
+            X = x,
+            Y = y,
+            Width = w / Math.Max(1.0, dpi.DpiScaleX),
+            Height = h / Math.Max(1.0, dpi.DpiScaleY)
+        };
+    }
+
+    private void StopZoomAnimation(bool restoreQuality)
+    {
+        if (zoomAnimating)
+        {
+            zoomAnimating = false;
+            CompositionTarget.Rendering -= OnZoomRendering;
+        }
+        if (restoreQuality)
+        {
+            zoomSettleTimer.Stop();
+            RenderOptions.SetBitmapScalingMode(imageView, BitmapScalingMode.HighQuality);
+        }
+    }
+
+    internal static double ZoomScaleFactor(int wheelDelta, double width, double height,
+        double minWidth, double minHeight, double maxWidth, double maxHeight)
+    {
+        double raw = Math.Pow(1.12, wheelDelta / 120.0);
+        double lo = Math.Min(1.0, Math.Max(minWidth / Math.Max(1.0, width), minHeight / Math.Max(1.0, height)));
+        double hi = Math.Max(1.0, Math.Min(maxWidth / Math.Max(1.0, width), maxHeight / Math.Max(1.0, height)));
+        return Math.Clamp(raw, lo, hi);
+    }
+
+    internal static (int X, int Y, int Width, int Height) ComputeAnchoredBounds(
+        double width, double height, double anchorScreenX, double anchorScreenY, double ratioX, double ratioY)
+    {
+        int w = Math.Max(32, (int)Math.Round(width));
+        int h = Math.Max(32, (int)Math.Round(height));
+        int x = (int)Math.Round(anchorScreenX - w * ratioX);
+        int y = (int)Math.Round(anchorScreenY - h * ratioY);
+        return (x, y, w, h);
     }
 
     private void ApplyImageTransform()
@@ -889,6 +1047,7 @@ internal sealed class PinWindow : Window
 
     [StructLayout(LayoutKind.Sequential)] private struct NativeRect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr relative, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern int GetWindowLongW(IntPtr window, int index);
     [DllImport("user32.dll")] private static extern int SetWindowLongW(IntPtr window, int index, int value);
 }

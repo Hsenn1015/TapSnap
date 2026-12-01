@@ -40,11 +40,16 @@ internal sealed class LongShotResultWindow : Window
     private readonly Slider bottomSlider;
     private readonly TextBlock topReadout = new() { FontSize = 11.5, MinWidth = 42, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock bottomReadout = new() { FontSize = 11.5, MinWidth = 42, TextAlignment = TextAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock trimFeedback = new() { FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0), Visibility = Visibility.Collapsed };
     private readonly Button trimToggle;
+    private readonly Button trimBlankButton;
     private readonly Button resetTrim;
     private readonly Button copyButton;
+    private DispatcherTimer? trimFeedbackTimer;
     private double topFraction;
     private double bottomFraction;
+    private double? bottomFractionBeforeTrim;
+    private bool updatingBottomTrim;
     private bool trimVisible;
 
     public LongShotResultWindow(
@@ -75,6 +80,7 @@ internal sealed class LongShotResultWindow : Window
         dimensionLabel.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
         topReadout.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
         bottomReadout.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        trimFeedback.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
 
         var root = new DockPanel { Margin = new Thickness(16, 14, 16, 14) };
 
@@ -105,24 +111,35 @@ internal sealed class LongShotResultWindow : Window
         root.Children.Add(topBar);
 
         // Collapsible quick top/bottom trim bar
-        topSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.5, IsSnapToTickEnabled = true, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
-        bottomSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.5, IsSnapToTickEnabled = true, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
+        trimBlankButton = MakeButton("去除底部留白", TrimBottomMargin);
+        topSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.1, SmallChange = 0.5, LargeChange = 5, IsSnapToTickEnabled = false, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
+        bottomSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.1, SmallChange = 0.5, LargeChange = 5, IsSnapToTickEnabled = false, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
         topSlider.ValueChanged += (_, _) =>
         {
             topFraction = topSlider.Value / 100.0;
             bottomSlider.Maximum = MaxBottomPercent();
+            bottomFractionBeforeTrim = null;
+            trimBlankButton.Content = "去除底部留白";
+            HideTrimFeedback();
             UpdateTrimVisuals();
         };
         bottomSlider.Maximum = MaxBottomPercent();
         bottomSlider.ValueChanged += (_, _) =>
         {
             bottomFraction = bottomSlider.Value / 100.0;
+            if (!updatingBottomTrim)
+            {
+                bottomFractionBeforeTrim = null;
+                trimBlankButton.Content = "去除底部留白";
+                HideTrimFeedback();
+            }
             UpdateTrimVisuals();
         };
         var trimRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
         trimRow.Children.Add(MakeTrimGroup("去顶部", topSlider, topReadout));
         trimRow.Children.Add(MakeTrimGroup("去底部", bottomSlider, bottomReadout));
-        trimRow.Children.Add(MakeButton("去除底部留白", TrimBottomMargin));
+        trimRow.Children.Add(trimBlankButton);
+        trimRow.Children.Add(trimFeedback);
         trimPanel = new Border
         {
             Child = trimRow,
@@ -231,6 +248,7 @@ internal sealed class LongShotResultWindow : Window
             LayoutPreview();
             imageTiles.InvalidateVisual();
         };
+        Closed += (_, _) => trimFeedbackTimer?.Stop();
         DpiChanged += (_, _) => LayoutPreview();
 
         PreviewKeyDown += (_, e) =>
@@ -276,6 +294,9 @@ internal sealed class LongShotResultWindow : Window
 
     private void ResetTrim()
     {
+        bottomFractionBeforeTrim = null;
+        trimBlankButton.Content = "去除底部留白";
+        HideTrimFeedback();
         topSlider.Value = 0;
         bottomSlider.Value = 0;
         topFraction = 0;
@@ -288,11 +309,47 @@ internal sealed class LongShotResultWindow : Window
 
     private void TrimBottomMargin()
     {
+        if (bottomFractionBeforeTrim is double prior)
+        {
+            updatingBottomTrim = true;
+            try { bottomSlider.Value = Math.Clamp(prior * 100.0, 0, bottomSlider.Maximum); }
+            finally { updatingBottomTrim = false; }
+            bottomFractionBeforeTrim = null;
+            trimBlankButton.Content = "去除底部留白";
+            HideTrimFeedback();
+            return;
+        }
         var visible = CroppedImage();
         int blank = BottomMargin.BlankRows(visible);
-        if (blank == 0) return;
+        if (blank == 0)
+        {
+            ShowTrimFeedback("未检测到纯白或透明底部留白");
+            return;
+        }
+        double previous = bottomFraction;
         int removed = original.PixelHeight - TopPixels(original.PixelHeight, topFraction) - visible.PixelHeight;
-        bottomSlider.Value = 100.0 * (removed + blank) / original.PixelHeight;
+        updatingBottomTrim = true;
+        try { bottomSlider.Value = Math.Clamp(100.0 * (removed + blank) / original.PixelHeight, 0, bottomSlider.Maximum); }
+        finally { updatingBottomTrim = false; }
+        bottomFractionBeforeTrim = previous;
+        trimBlankButton.Content = "还原底部留白";
+        HideTrimFeedback();
+    }
+
+    private void ShowTrimFeedback(string message)
+    {
+        trimFeedback.Text = message;
+        trimFeedback.Visibility = Visibility.Visible;
+        trimFeedbackTimer?.Stop();
+        trimFeedbackTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(2200) };
+        trimFeedbackTimer.Tick += (_, _) => HideTrimFeedback();
+        trimFeedbackTimer.Start();
+    }
+
+    private void HideTrimFeedback()
+    {
+        trimFeedbackTimer?.Stop();
+        trimFeedback.Visibility = Visibility.Collapsed;
     }
 
     private void BuildImageTiles()

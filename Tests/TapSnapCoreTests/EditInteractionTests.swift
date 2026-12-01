@@ -534,4 +534,53 @@ final class EditInteractionTests: XCTestCase {
             XCTAssertEqual(serial.bounds.midY, point.y)
         }
     }
+
+    func testDoubleClickCanvasCopiesAndClosesWithoutBreakingTextEditOrPolygon() throws {
+        // 1. 双击文字标注仍进入文字编辑，不触发复制
+        do {
+            let (controller, view, window) = fixture(displayScale: 1)
+            defer { window.close() }
+            let text = TextItem(text: "Hello", bounds: CGRect(x: 40, y: 40, width: 80, height: 28))
+            controller.add(text)
+            NSPasteboard.general.clearContents()
+            let center = CGPoint(x: text.bounds.midX, y: text.bounds.midY)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(center, to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 2, pressure: 1))
+            view.mouseDown(with: event)
+            XCTAssertEqual(controller.textEditingItem?.id, text.id)
+            XCTAssertNil(NSPasteboard.general.data(forType: .png))
+        }
+
+        // 2. 拖拽型标注工具（如箭头）下双击画布空白处直接复制
+        do {
+            let (controller, view, window) = fixture(displayScale: 1)
+            defer { window.close() }
+            controller.perform(.arrow)
+            NSPasteboard.general.clearContents()
+            let point = CGPoint(x: 80, y: 70)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 2, pressure: 1))
+            view.mouseDown(with: event)
+            XCTAssertNotNil(NSPasteboard.general.data(forType: .png))
+        }
+
+        // 3. 连续盖章序号工具下双击不触发复制
+        do {
+            let (controller, view, window) = fixture(displayScale: 1)
+            defer { window.close() }
+            controller.perform(.serialNumber)
+            NSPasteboard.general.clearContents()
+            let point = CGPoint(x: 80, y: 70)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown, location: view.convert(point, to: nil), modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                clickCount: 2, pressure: 1))
+            view.mouseDown(with: event)
+            XCTAssertNil(NSPasteboard.general.data(forType: .png))
+        }
+    }
 }
