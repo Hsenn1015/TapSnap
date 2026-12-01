@@ -9,13 +9,18 @@ import TapSnapCore
 public enum ImageCrop {
     /// 从底部连续数完全透明或不透明纯白的像素行；整张空白时保留原图。
     public static func blankBottomRows(in image: CGImage) -> Int {
-        let stride = image.width * 4
+        // Keep integer RGB16 samples at their native precision. HDR/float samples
+        // may be outside the SDR white range; leave that content intact.
+        let deep = image.bitsPerComponent > 8
+        guard !image.bitmapInfo.contains(.floatComponents), !deep || (image.bitsPerComponent <= 16 && image.colorSpace?.model == .rgb) else { return 0 }
+        let stride = image.width * (deep ? 8 : 4)
         let tileHeight = min(image.height, max(1, 262_144 / stride))
         let space = image.colorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpaceCreateDeviceRGB()
-        guard let context = CGContext(data: nil, width: image.width, height: tileHeight, bitsPerComponent: 8,
-                                      bytesPerRow: stride, space: space,
-                                      bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue),
-              let pixels = context.data?.assumingMemoryBound(to: UInt32.self) else { return 0 }
+        let info = deep ? CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+                        : CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let context = CGContext(data: nil, width: image.width, height: tileHeight, bitsPerComponent: deep ? 16 : 8,
+                                      bytesPerRow: stride, space: space, bitmapInfo: info),
+              let data = context.data else { return 0 }
         context.setBlendMode(.copy)
         context.interpolationQuality = .none
         var end = image.height
@@ -25,12 +30,16 @@ public enum ImageCrop {
             // Upper-align the final partial tile so its first row is at byte zero.
             context.draw(tile, in: CGRect(x: 0, y: tileHeight - rows, width: image.width, height: rows))
             for row in (0..<rows).reversed() {
-                for x in row * image.width..<(row + 1) * image.width {
-                    let argb = pixels[x]
-                    if argb != UInt32.max && argb >> 24 != 0 {
-                        return image.height - (end - rows + row + 1)
-                    }
+                let indices = row * image.width..<(row + 1) * image.width
+                let colored: Bool
+                if deep {
+                    let pixels = data.assumingMemoryBound(to: UInt64.self)
+                    colored = indices.contains { pixels[$0] != .max && pixels[$0] >> 48 != 0 }
+                } else {
+                    let pixels = data.assumingMemoryBound(to: UInt32.self)
+                    colored = indices.contains { pixels[$0] != .max && pixels[$0] >> 24 != 0 }
                 }
+                if colored { return image.height - (end - rows + row + 1) }
             }
             end -= rows
         }

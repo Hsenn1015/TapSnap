@@ -585,16 +585,15 @@ private final class LongShotPreviewContentView: NSView {
             cropBeforeTrim = nil
             trimBlankButton.title = "去除底部留白"
         } else {
-            let output: CGImage?
-            if let privacyEditor { output = privacyEditor.renderedForCrop() } else { output = preview.image }
-            guard let output else { return }
+            guard let image = preview.image else { return }
             let prior = preview.verticalCropFraction
-            let cropped = LongShotPreviewPanel.cropVertically(output, fraction: prior)
-            let blank = ImageCrop.blankBottomRows(in: cropped)
+            let height = privacyEditor.map { Int($0.document.outputPixelBounds.height) } ?? image.height
+            let range = LongShotPreviewPanel.retainedRows(height, fraction: prior)
+            let blank = privacyEditor?.blankBottomRows(in: range) ??
+                ImageCrop.blankBottomRows(in: LongShotPreviewPanel.cropVertically(image, fraction: prior))
             guard blank > 0 else { return }
-            let range = LongShotPreviewPanel.retainedRows(output.height, fraction: prior)
-            let bottom = CGFloat(range.upperBound - blank) / CGFloat(output.height)
-            preview.setQuickCrop(CGFloat(range.lowerBound) / CGFloat(output.height)...bottom)
+            let bottom = CGFloat(range.upperBound - blank) / CGFloat(height)
+            preview.setQuickCrop(CGFloat(range.lowerBound) / CGFloat(height)...bottom)
             cropBeforeTrim = prior
             trimBlankButton.title = "还原底部留白"
         }

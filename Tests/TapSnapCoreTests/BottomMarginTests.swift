@@ -28,6 +28,24 @@ final class BottomMarginTests: XCTestCase {
         XCTAssertEqual(ImageCrop.blankBottomRows(in: try image(lastMark: nil)), 0)
     }
 
+    func testRGB16NearWhiteSurvivesBeforeAndAfterAddingMarksToACrop() throws {
+        let width = 64, height = 48
+        var samples = [UInt16](repeating: .max, count: width * height * 4)
+        samples[0] = 0
+        samples[(40 * width + 20) * 4] = .max - 1
+        let data = samples.withUnsafeBytes { Data($0) }
+        let bitmap = try XCTUnwrap(CGImage(width: width, height: height, bitsPerComponent: 16, bitsPerPixel: 64,
+            bytesPerRow: width * 8, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: .init(rawValue: CGBitmapInfo.byteOrder16Little.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
+            provider: try XCTUnwrap(CGDataProvider(data: data as CFData)), decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        XCTAssertEqual(ImageCrop.blankBottomRows(in: bitmap), 7)
+        let editor = EditController(environment: AppEnvironment(), image: bitmap, scale: 1, style: EditItemStyle())
+        editor.updateCropRect(CGRect(x: 4, y: 2, width: 56, height: 42))
+        editor.add(ShapeItem(kind: .rectangle, bounds: CGRect(x: 8, y: 8, width: 10, height: 10)))
+        editor.trimBottomMargin()
+        XCTAssertEqual(editor.document.outputPixelBounds, CGRect(x: 4, y: 2, width: 56, height: 39))
+    }
+
     func testEditorTrimsCurrentRetinaCropAndSupportsUndoRedo() throws {
         let bitmap = try image(lastMark: 121)
         let controller = EditController(environment: AppEnvironment(), image: bitmap, scale: 2, style: EditItemStyle())

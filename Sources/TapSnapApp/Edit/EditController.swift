@@ -581,14 +581,25 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         revision += 1
     }
 
-    func renderedForCrop() -> CGImage? {
+    func blankBottomRows(in rows: Range<Int>? = nil) -> Int {
         requestFinishTextEditing()
-        return try? document.render()
+        let base = document.baseImage
+        var bounds = document.outputPixelBounds
+        let range = rows ?? 0..<Int(bounds.height)
+        let region = CGRect(x: 0, y: range.lowerBound, width: Int(bounds.width), height: range.count)
+        bounds = region.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        guard let original = base.cropping(to: bounds) else { return 0 }
+        if document.items.isEmpty { return ImageCrop.blankBottomRows(in: original) }
+        guard let rendered = try? document.render(), let marked = rendered.cropping(to: region) else { return 0 }
+        let blank = ImageCrop.blankBottomRows(in: marked)
+        // The annotation compositor is 8-bit. An editable deep-color original may contain
+        // near-white detail that disappears when rendered alongside ordinary annotations.
+        if blank > 0 && base.bitsPerComponent > 8 { return min(blank, ImageCrop.blankBottomRows(in: original)) }
+        return blank
     }
 
     func trimBottomMargin() {
-        guard let image = renderedForCrop() else { return }
-        let rows = ImageCrop.blankBottomRows(in: image)
+        let rows = blankBottomRows()
         guard rows > 0 else { return }
         var pixels = document.outputPixelBounds
         pixels.size.height -= CGFloat(rows)

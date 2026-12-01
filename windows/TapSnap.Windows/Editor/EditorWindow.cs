@@ -524,9 +524,11 @@ public sealed partial class EditorWindow : Window
     {
         FinishText(save: true);
         var area = PixelCrop;
-        var image = items.Count > 0 ? canvas.Render(crop: true)
-            : crop.HasValue ? new CroppedBitmap(source, area) : source;
+        var original = crop.HasValue ? new CroppedBitmap(source, area) : source;
+        var image = items.Count > 0 ? canvas.Render(crop: true) : original;
         int blank = BottomMargin.BlankRows(image);
+        if (blank != 0 && items.Count > 0 && BottomMargin.NeedsNativePrecision(source.Format))
+            blank = Math.Min(blank, BottomMargin.BlankRows(original));
         if (blank == 0) return;
         Remember();
         crop = new Rect(area.X, area.Y, area.Width, area.Height - blank);

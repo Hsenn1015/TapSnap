@@ -8,6 +8,22 @@ internal static partial class Program
 {
     private static void CheckBottomMarginCrop()
     {
+        const int w = 64, h = 48;
+        ushort[] samples = Enumerable.Repeat(ushort.MaxValue, w * h * 4).ToArray();
+        samples[0] = 0;
+        samples[(40 * w + 20) * 4]--;
+        var deep = BitmapSource.Create(w, h, 96, 96, PixelFormats.Rgba64, null, samples, w * 8);
+        Require(BottomMargin.BlankRows(deep) == 7, "Preserve a 65534/65535 edge in a 16-bit image.");
+        var deepEditor = new EditorWindow(deep, _ => { }, _ => { }, _ => { }, () => { }, () => { }, _ => { });
+        try
+        {
+            var mark = new Annotation(AnnotationTool.Arrow, [new Point(8, 8), new Point(18, 18)], new AnnotationStyle());
+            deepEditor.RestoreDraft(new(deep, DateTime.Now, [mark], new Rect(4, 2, 56, 42)));
+            deepEditor.TrimBottomMargin();
+            Require(deepEditor.PixelCrop == new Int32Rect(4, 2, 56, 39), "Keep deep-color detail when annotations render at 8 bits.");
+        }
+        finally { deepEditor.Close(); }
+
         const int width = 19, height = 1501;
         byte[] pixels = Enumerable.Repeat((byte)255, width * height * 4).ToArray();
         BitmapSource Image() => BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgra32, null, pixels, width * 4);
