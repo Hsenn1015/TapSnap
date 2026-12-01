@@ -189,9 +189,13 @@ internal sealed class ScrollStitcher
         private readonly int height;
         private readonly byte[] previous;
         private readonly byte[] next;
+        private readonly ScrollFrame originalA;
+        private readonly ScrollFrame originalB;
 
         public MatchImages(ScrollFrame a, ScrollFrame b)
         {
+            originalA = a;
+            originalB = b;
             width = Math.Min(480, a.Width);
             height = a.Height;
             previous = Grayscale(a);
@@ -201,7 +205,11 @@ internal sealed class ScrollStitcher
         public ShiftMatch FindShift()
         {
             if (previous.AsSpan().SequenceEqual(next))
-                return new ShiftMatch(0, 1, 0, height);
+            {
+                // A shift by a whole row period can look stationary at the sampled resolution.
+                var exact = UniqueExactOverlap(0, height, height - MinimumOverlap(height));
+                return exact.Confidence == 1 ? exact : new ShiftMatch(0, 1, 0, height);
+            }
 
             int top = 0;
             int bottom = height;
@@ -212,7 +220,7 @@ internal sealed class ScrollStitcher
             if (visibleHeight <= 32)
                 return default;
 
-            int minimumOverlap = Math.Max(24, Math.Min(96, visibleHeight / 6));
+            int minimumOverlap = MinimumOverlap(visibleHeight);
             int maxShift = visibleHeight - minimumOverlap;
             var scores = new double[2 * maxShift + 1];
             Array.Fill(scores, -2.0);
@@ -275,7 +283,6 @@ internal sealed class ScrollStitcher
                     if (ov < 6) continue;
                     double pScore = PyramidCorrelation(pyrA, pyrB, pyrW, sA, sB, ov, Math.Max(1, ov / 48));
                     int fullShift = Math.Clamp(pShift * factor, -maxShift, maxShift);
-                    scores[fullShift + maxShift] = Math.Max(scores[fullShift + maxShift], pScore);
                     if (pScore > -1)
                     {
                         if (coarsePeaks.Count < 10)
@@ -319,7 +326,7 @@ internal sealed class ScrollStitcher
                 }
 
                 // Low-SNR fallback: scan remaining shifts so no genuine match is ever missed.
-                if (best < 0.85)
+                if (best < MinCorrelation)
                 {
                     for (int shift = -maxShift; shift <= maxShift; shift++)
                     {
@@ -341,10 +348,33 @@ internal sealed class ScrollStitcher
 
             for (int shift = -maxShift; shift <= maxShift; shift++)
                 if (Math.Abs(shift - bestShift) > 2 && best - scores[shift + maxShift] < 0.02)
-                    return default;
+                    return UniqueExactOverlap(top, bottom, maxShift);
 
             double verified = Correlation(top, bestShift, visibleHeight - Math.Abs(bestShift), 1);
             return new ShiftMatch(bestShift, Math.Min(best, verified), top, bottom);
+        }
+
+        private static int MinimumOverlap(int visibleHeight) => Math.Clamp(visibleHeight / 6, 24, 96);
+
+        // Similar list rows can tie on the sampled grayscale columns even though their text differs.
+        // Accept an ambiguous displacement only if exactly one full-color overlap matches.
+        private ShiftMatch UniqueExactOverlap(int top, int bottom, int maxShift)
+        {
+            int stride = originalA.Stride;
+            ShiftMatch match = default;
+            for (int shift = -maxShift; shift <= maxShift; shift++)
+            {
+                int rows = bottom - top - Math.Abs(shift);
+                int a = (top + Math.Max(0, shift)) * stride;
+                int b = (top + Math.Max(0, -shift)) * stride;
+                int lastRow = (rows - 1) * stride;
+                if (!originalA.Pixels.AsSpan(a + lastRow, stride).SequenceEqual(originalB.Pixels.AsSpan(b + lastRow, stride))) continue;
+                if (!originalA.Pixels.AsSpan(a, rows * stride).SequenceEqual(originalB.Pixels.AsSpan(b, rows * stride)))
+                    continue;
+                if (match.Confidence != 0) return default;
+                match = new ShiftMatch(shift, 1, top, bottom);
+            }
+            return match;
         }
 
         public int ChooseSeam(ShiftMatch match)

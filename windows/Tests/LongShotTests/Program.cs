@@ -19,6 +19,7 @@ TestFixedRegions(body);
 TestFixedRegions(new Rectangle(width - body.Width, body.Top, body.Width, body.Height));
 TestRejectedFrames();
 TestFloatingButton();
+TestRepeatingRows();
 Console.WriteLine("Long screenshot pixel checks passed.");
 
 void TestFixedRegions(Rectangle viewport)
@@ -88,6 +89,44 @@ void TestFloatingButton()
                 frame.Pixels.AsSpan((y * viewWidth + x) * 4, 3).Fill(6);
         return frame;
     }
+}
+
+void TestRepeatingRows()
+{
+    const int w = 960, h = 157, period = 16;
+    byte[] pattern = new byte[w * period];
+    new Random(711).NextBytes(pattern);
+
+    ScrollFrame View(int offset, bool includeRowNumber)
+    {
+        var frame = new ScrollFrame(w, h, new byte[w * h * 4]);
+        for (int y = 0; y < h; y++)
+        {
+            for (int x = 0; x < w; x++)
+            {
+                byte value = pattern[(y + offset) % period * w + x];
+                var pixel = frame.Pixels.AsSpan((y * w + x) * 4, 4);
+                // Narrow row numbers sit between the columns sampled by the matcher.
+                pixel[..3].Fill(x == 15 && includeRowNumber ? (byte)(y + offset) : value);
+                pixel[3] = 255;
+            }
+        }
+        return frame;
+    }
+
+    foreach (int displacement in new[] { 11, period })
+    {
+        var stitcher = new ScrollStitcher(View(0, true));
+        var next = View(displacement, true);
+        Require(stitcher.Append(next) == ScrollAppendStatus.Added, "Distinct row numbers were lost in repeated content.");
+        var output = stitcher.Render();
+        Require(output.Height == h + displacement && output.Pixels.AsSpan(displacement * w * 4).SequenceEqual(next.Pixels),
+            "Ambiguous list rows produced a duplicate or a hole.");
+        Require(stitcher.Append(View(0, true)) == ScrollAppendStatus.Reversed, "Reverse motion in a repeated list was stitched.");
+    }
+    var identicalRows = new ScrollStitcher(View(0, false));
+    Require(identicalRows.Append(View(11, false)) == ScrollAppendStatus.Mismatch,
+        "A scroll with multiple equally valid alignments should leave the result untouched.");
 }
 
 ScrollFrame Capture(Rectangle viewport, int offset)

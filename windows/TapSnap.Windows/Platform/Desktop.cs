@@ -195,6 +195,10 @@ internal static class Desktop
 
     public static void Flush() => DwmFlush();
 
+    public static bool ExcludeFromCapture(Window window) =>
+        OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) &&
+        SetWindowDisplayAffinity(new WindowInteropHelper(window).EnsureHandle(), 0x11u);
+
     public static void DisableTransitions(Window window)
     {
         IntPtr handle = new WindowInteropHelper(window).EnsureHandle();

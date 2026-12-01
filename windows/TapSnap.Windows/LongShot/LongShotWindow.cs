@@ -91,6 +91,7 @@ internal sealed class LongShotWindow : Window
     private DateTimeOffset lastManualScrollUtc;
     private bool pendingAutomaticFrame;
     private IntPtr hwnd;
+    private bool controlsExcluded;
 
     public LongShotWindow(PixelRect physicalRegion, Func<PixelRect, BitmapSource> capture, Action<BitmapSource> finish,
                           Settings? settings = null, BitmapSource? initialImage = null)
@@ -263,6 +264,7 @@ internal sealed class LongShotWindow : Window
         SourceInitialized += (_, _) =>
         {
             hwnd = new WindowInteropHelper(this).Handle;
+            controlsExcluded = Desktop.ExcludeFromCapture(this);
             PlaceWindow();
         };
         Loaded += (_, _) =>
@@ -373,7 +375,7 @@ internal sealed class LongShotWindow : Window
         {
             try
             {
-                if (autoActive || pickingViewport || OverlapsSelection())
+                if (autoActive || pickingViewport || MustHideForCapture())
                 {
                     await Task.Delay(100, token);
                     continue;
@@ -517,7 +519,7 @@ internal sealed class LongShotWindow : Window
             case ScrollAppendStatus.Mismatch:
                 consecutiveMismatches++;
                 if (consecutiveMismatches >= 2 || queueEmpty)
-                    Status("滑动过快导致重叠不足，请稍微向上回滚一点即可自动续接。", warning: true);
+                    Status("未能匹配相邻画面。请稍微向上回滚；若页面有重复内容，可框选带有不同文字的正文。", warning: true);
                 break;
             case ScrollAppendStatus.LimitReached:
                 Status("已达到 6400 万像素上限，可以点击「完成」。");
@@ -538,10 +540,10 @@ internal sealed class LongShotWindow : Window
             return;
         }
 
-        // Manual mode when not overlapping is handled continuously by the 36fps background capture/stitch pipeline.
+        // Only the fallback that must hide the controls captures on the UI thread.
         if (!auto)
         {
-            if (OverlapsSelection() && (DateTimeOffset.UtcNow - lastManualScrollUtc) <= TimeSpan.FromMilliseconds(1200))
+            if (MustHideForCapture() && (DateTimeOffset.UtcNow - lastManualScrollUtc) <= TimeSpan.FromMilliseconds(1200))
                 EnqueueFrame(ReadFrameSync());
             return;
         }
@@ -582,13 +584,13 @@ internal sealed class LongShotWindow : Window
                 return;
             }
 
-            bool overlaps = OverlapsSelection();
+            bool hideControls = MustHideForCapture();
             (ScrollAppendStatus outcome, BitmapSource? preview) result;
             await stitchGate.WaitAsync();
             try
             {
                 if (finished || finalizing) return;
-                if (overlaps)
+                if (hideControls)
                 {
                     var frame = ReadFrameSync();
                     result = await Task.Run(() =>
@@ -646,7 +648,7 @@ internal sealed class LongShotWindow : Window
                     break;
                 case ScrollAppendStatus.Mismatch:
                     if (!pendingAutomaticFrame || DateTimeOffset.UtcNow >= nextAutoScroll)
-                        PauseAutomatic("两屏重叠不足，请稍微向上回滚一点或调慢滚动速度。", warning: true);
+                        PauseAutomatic("未能匹配相邻画面，自动滚动已暂停。请稍微向上回滚，或框选特征更明显的正文。", warning: true);
                     break;
                 case ScrollAppendStatus.LimitReached:
                     PauseAutomatic("已达到 6400 万像素上限，可以点击「完成」。");
@@ -1078,8 +1080,8 @@ internal sealed class LongShotWindow : Window
         }
     }
 
-    private bool OverlapsSelection() =>
-        Native.IsWindowVisible(hwnd) && VisibleWindowBounds() is { } live && live.IntersectsWith(selection);
+    private bool MustHideForCapture() =>
+        !controlsExcluded && Native.IsWindowVisible(hwnd) && VisibleWindowBounds() is { } live && live.IntersectsWith(selection);
 
     private PixelRect? VisibleWindowBounds()
     {
@@ -1091,7 +1093,7 @@ internal sealed class LongShotWindow : Window
 
     private ScrollFrame ReadFrameSync()
     {
-        bool hide = OverlapsSelection();
+        bool hide = MustHideForCapture();
         if (hide)
         {
             Native.ShowWindow(hwnd, 0);

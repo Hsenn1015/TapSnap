@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -15,7 +14,7 @@ namespace TapSnap.Windows;
 /// full-width scrollable preview, top/bottom quick trim curtains, and one-click Copy/Save/Pin/Edit.
 internal sealed class LongShotResultWindow : Window
 {
-    private const int MaxTileHeight = 2048;
+    private const int MaxTileEdge = 2048;
 
     private readonly BitmapSource original;
     private readonly Action<BitmapSource> onCopy;
@@ -29,8 +28,7 @@ internal sealed class LongShotResultWindow : Window
         HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled
     };
     private readonly Grid canvasGrid = new() { HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
-    private readonly StackPanel imageStack = new() { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Top };
-    private readonly List<(Image View, int PixelHeight)> imageTiles = [];
+    private readonly Grid imageTiles = new() { VerticalAlignment = VerticalAlignment.Top };
     private readonly Rectangle topMask = new() { Fill = SnapTheme.Brush(0x0b0d14u, 150), VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
     private readonly Border topCutLine = new() { Height = 2, VerticalAlignment = VerticalAlignment.Top, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
     private readonly Rectangle bottomMask = new() { Fill = SnapTheme.Brush(0x0b0d14u, 150), VerticalAlignment = VerticalAlignment.Bottom, Visibility = Visibility.Collapsed, IsHitTestVisible = false };
@@ -171,10 +169,9 @@ internal sealed class LongShotResultWindow : Window
         root.Children.Add(actionBar);
 
         // Center scrollable image card.
-        // Slice tall bitmaps into vertical tiles so WPF Direct3D9 never exceeds GPU max texture height,
-        // and keep DropShadowEffect on a sibling backdrop border so ScrollViewer never renders through an offscreen shader surface.
+        // Limit both texture dimensions; the shadow belongs to a sibling so tiles render directly.
         BuildImageTiles();
-        canvasGrid.Children.Add(imageStack);
+        canvasGrid.Children.Add(imageTiles);
         canvasGrid.Children.Add(topMask);
         canvasGrid.Children.Add(topCutLine);
         canvasGrid.Children.Add(bottomMask);
@@ -229,7 +226,7 @@ internal sealed class LongShotResultWindow : Window
         ContentRendered += (_, _) =>
         {
             LayoutPreview();
-            imageStack.InvalidateVisual();
+            imageTiles.InvalidateVisual();
         };
         DpiChanged += (_, _) => LayoutPreview();
 
@@ -285,39 +282,30 @@ internal sealed class LongShotResultWindow : Window
 
     private void BuildImageTiles()
     {
-        imageStack.Children.Clear();
-        imageTiles.Clear();
-
-        if (original.PixelHeight <= MaxTileHeight)
-        {
-            var tile = new Image
+        for (int x = 0; x < original.PixelWidth; x += MaxTileEdge)
+            imageTiles.ColumnDefinitions.Add(new ColumnDefinition
             {
-                Source = original,
-                Stretch = Stretch.Fill,
-                VerticalAlignment = VerticalAlignment.Top,
-                SnapsToDevicePixels = true
-            };
-            RenderOptions.SetBitmapScalingMode(tile, BitmapScalingMode.HighQuality);
-            imageTiles.Add((tile, original.PixelHeight));
-            imageStack.Children.Add(tile);
-            return;
-        }
-
-        for (int y = 0; y < original.PixelHeight; y += MaxTileHeight)
+                Width = new GridLength(Math.Min(MaxTileEdge, original.PixelWidth - x), GridUnitType.Star)
+            });
+        for (int y = 0; y < original.PixelHeight; y += MaxTileEdge)
         {
-            int sliceHeight = Math.Min(MaxTileHeight, original.PixelHeight - y);
-            var slice = new CroppedBitmap(original, new Int32Rect(0, y, original.PixelWidth, sliceHeight));
-            slice.Freeze();
-            var tile = new Image
+            int height = Math.Min(MaxTileEdge, original.PixelHeight - y);
+            imageTiles.RowDefinitions.Add(new RowDefinition { Height = new GridLength(height, GridUnitType.Star) });
+            for (int x = 0; x < original.PixelWidth; x += MaxTileEdge)
             {
-                Source = slice,
-                Stretch = Stretch.Fill,
-                VerticalAlignment = VerticalAlignment.Top,
-                SnapsToDevicePixels = true
-            };
-            RenderOptions.SetBitmapScalingMode(tile, BitmapScalingMode.HighQuality);
-            imageTiles.Add((tile, sliceHeight));
-            imageStack.Children.Add(tile);
+                int width = Math.Min(MaxTileEdge, original.PixelWidth - x);
+                BitmapSource source = original;
+                if (width != original.PixelWidth || height != original.PixelHeight)
+                {
+                    source = new CroppedBitmap(original, new Int32Rect(x, y, width, height));
+                    source.Freeze();
+                }
+                var tile = new Image { Source = source, Stretch = Stretch.Fill, SnapsToDevicePixels = true };
+                RenderOptions.SetBitmapScalingMode(tile, BitmapScalingMode.HighQuality);
+                Grid.SetColumn(tile, x / MaxTileEdge);
+                Grid.SetRow(tile, y / MaxTileEdge);
+                imageTiles.Children.Add(tile);
+            }
         }
     }
 
@@ -333,19 +321,8 @@ internal sealed class LongShotResultWindow : Window
         double displayWidth = Math.Min(available, Math.Max(240, naturalWidth));
         double displayHeight = displayWidth * original.PixelHeight / Math.Max(1, original.PixelWidth);
 
-        int cumulativePixels = 0;
-        double totalPixels = Math.Max(1, original.PixelHeight);
-        foreach (var (tileView, tilePixels) in imageTiles)
-        {
-            double y0 = Math.Round(displayHeight * cumulativePixels / totalPixels);
-            cumulativePixels += tilePixels;
-            double y1 = Math.Round(displayHeight * cumulativePixels / totalPixels);
-            tileView.Width = displayWidth;
-            tileView.Height = Math.Max(1, y1 - y0);
-        }
-
-        imageStack.Width = displayWidth;
-        imageStack.Height = displayHeight;
+        imageTiles.Width = displayWidth;
+        imageTiles.Height = displayHeight;
         canvasGrid.Width = displayWidth;
         canvasGrid.Height = displayHeight;
         canvasGrid.HorizontalAlignment = displayWidth < available ? HorizontalAlignment.Center : HorizontalAlignment.Left;
