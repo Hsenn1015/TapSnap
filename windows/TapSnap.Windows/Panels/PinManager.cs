@@ -1147,13 +1147,12 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
 
     private readonly Action<string> onCopySelection;
     private readonly Typeface pillTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
-    private static readonly SolidColorBrush HoverFill = CreateFrozenBrush(Color.FromArgb(26, 10, 132, 255));
-    private static readonly SolidColorBrush SelectFill = CreateFrozenBrush(Color.FromArgb(88, 10, 132, 255));
-    private static readonly Pen SelectPen = CreateFrozenPen(Color.FromArgb(165, 10, 132, 255), 0.9);
-    private static readonly SolidColorBrush PillShadow = CreateFrozenBrush(Color.FromArgb(90, 0, 0, 0));
-    private static readonly SolidColorBrush PillFill = CreateFrozenBrush(Color.FromRgb(10, 132, 255));
-    private static readonly SolidColorBrush PillHotFill = CreateFrozenBrush(Color.FromRgb(45, 149, 255));
-    private static readonly Pen PillBorder = CreateFrozenPen(Color.FromArgb(72, 255, 255, 255), 0.8);
+    private static readonly SolidColorBrush HoverFill = CreateFrozenBrush(Color.FromArgb(24, 10, 132, 255));
+    private static readonly SolidColorBrush SelectFill = CreateFrozenBrush(Color.FromArgb(72, 10, 132, 255));
+    private static readonly SolidColorBrush PillShadow = CreateFrozenBrush(Color.FromArgb(48, 0, 0, 0));
+    private static readonly SolidColorBrush PillFill = CreateFrozenBrush(Color.FromArgb(236, 24, 28, 36));
+    private static readonly SolidColorBrush PillHotFill = CreateFrozenBrush(Color.FromArgb(246, 38, 44, 56));
+    private static readonly Pen PillBorder = CreateFrozenPen(Color.FromArgb(46, 255, 255, 255), 0.85);
     private List<CharBox> chars = [];
     private List<LineBox> lineBoxes = [];
     private int imagePixelWidth;
@@ -1490,41 +1489,43 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         {
             int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, chars.Count - 1);
             int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, chars.Count - 1);
-            var bands = new Dictionary<int, Rect>();
-            var orderedLines = new List<int>();
+            // 按视觉行合并所有选中字符（即使 OCR 把同一行拆成多个逻辑行也不产生重叠气泡）。
+            var mergedBands = new List<Rect>();
             Rect union = Rect.Empty;
             for (int i = lo; i <= hi; i++)
             {
-                var ch = chars[i];
-                var r = ToViewRect(ch.PixelBounds, content);
-                if (bands.TryGetValue(ch.LineIndex, out var existing))
-                    bands[ch.LineIndex] = Rect.Union(existing, r);
-                else
-                {
-                    bands[ch.LineIndex] = r;
-                    orderedLines.Add(ch.LineIndex);
-                }
+                var r = ToViewRect(chars[i].PixelBounds, content);
                 union = union.IsEmpty ? r : Rect.Union(union, r);
+                int match = -1;
+                for (int b = 0; b < mergedBands.Count; b++)
+                {
+                    var existing = mergedBands[b];
+                    double overlapY = Math.Min(existing.Bottom, r.Bottom) - Math.Max(existing.Top, r.Top);
+                    double minH = Math.Max(1, Math.Min(existing.Height, r.Height));
+                    if (overlapY >= minH * 0.5) { match = b; break; }
+                }
+                if (match >= 0) mergedBands[match] = Rect.Union(mergedBands[match], r);
+                else mergedBands.Add(r);
             }
-            foreach (int lineKey in orderedLines)
+            foreach (var rawBand in mergedBands)
             {
-                var band = bands[lineKey];
-                band.Inflate(1.5, 1);
-                dc.DrawRoundedRectangle(SelectFill, SelectPen, band, 3.5, 3.5);
+                var band = rawBand;
+                band.Inflate(1.5, 0.5);
+                dc.DrawRoundedRectangle(SelectFill, null, band, 3, 3);
             }
 
             if (!isSelecting && !union.IsEmpty)
             {
                 double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-                var ft = new FormattedText("复制文字", CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
+                var ft = new FormattedText("复制", CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
                     pillTypeface, 11, Brushes.White, dpi);
-                double pw = ft.Width + 16;
-                double ph = 24;
-                double px = Math.Clamp(union.X + (union.Width - pw) / 2, 4, Math.Max(4, ActualWidth - pw - 4));
-                double py = union.Bottom + 6 + ph <= ActualHeight ? union.Bottom + 6 : Math.Max(4, union.Top - ph - 6);
+                double pw = ft.Width + 18;
+                double ph = 22;
+                double px = Math.Clamp(union.X + (union.Width - pw) / 2, 6, Math.Max(6, ActualWidth - pw - 6));
+                double py = union.Bottom + 8 + ph <= ActualHeight - 4 ? union.Bottom + 8 : Math.Max(4, union.Top - ph - 8);
                 copyPillRect = new Rect(px, py, pw, ph);
-                dc.DrawRoundedRectangle(PillShadow, null, new Rect(px + 1, py + 2, pw, ph), 12, 12);
-                dc.DrawRoundedRectangle(hoveredCopyPill ? PillHotFill : PillFill, PillBorder, copyPillRect, 12, 12);
+                dc.DrawRoundedRectangle(PillShadow, null, new Rect(px, py + 1.5, pw, ph), ph / 2, ph / 2);
+                dc.DrawRoundedRectangle(hoveredCopyPill ? PillHotFill : PillFill, PillBorder, copyPillRect, ph / 2, ph / 2);
                 dc.DrawText(ft, new Point(px + (pw - ft.Width) / 2, py + (ph - ft.Height) / 2));
             }
             else

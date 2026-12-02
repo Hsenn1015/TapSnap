@@ -181,7 +181,7 @@ private final class PinTextOverlayView: NSView {
             path.fill()
         }
 
-        // 2. 选中区间按行合并为连续平滑高亮条，不出现字间竖缝
+        // 2. 选中区间按视觉行合并为连续无边框平滑高亮条，不出现字间重叠气泡
         guard let range = selectionRange else {
             copyPillRect = .zero
             return
@@ -189,48 +189,43 @@ private final class PinTextOverlayView: NSView {
         let lo = max(0, min(range.lowerBound, document.chars.count - 1))
         let hi = max(lo, min(range.upperBound, document.chars.count - 1))
 
-        var lineBands: [Int: CGRect] = [:]
-        var orderedLineKeys: [Int] = []
+        var mergedBands: [CGRect] = []
         var unionRect = CGRect.null
         for idx in lo...hi {
-            let ch = document.chars[idx]
-            let r = viewRect(for: ch.normalizedBounds)
-            if let existing = lineBands[ch.lineIndex] {
-                lineBands[ch.lineIndex] = existing.union(r)
-            } else {
-                lineBands[ch.lineIndex] = r
-                orderedLineKeys.append(ch.lineIndex)
-            }
+            let r = viewRect(for: document.chars[idx].normalizedBounds)
             unionRect = unionRect.isNull ? r : unionRect.union(r)
+            if let match = mergedBands.firstIndex(where: { existing in
+                let overlapY = min(existing.maxY, r.maxY) - max(existing.minY, r.minY)
+                return overlapY >= max(1, min(existing.height, r.height)) * 0.5
+            }) {
+                mergedBands[match] = mergedBands[match].union(r)
+            } else {
+                mergedBands.append(r)
+            }
         }
 
-        let fillColor = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.34)
-        let strokeColor = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.62)
-        for lineKey in orderedLineKeys {
-            guard let band = lineBands[lineKey] else { continue }
-            let padded = band.insetBy(dx: -1.5, dy: -1.0)
-            let path = NSBezierPath(roundedRect: padded, xRadius: 3.5, yRadius: 3.5)
+        let fillColor = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.28)
+        for band in mergedBands {
+            let padded = band.insetBy(dx: -1.5, dy: -0.5)
+            let path = NSBezierPath(roundedRect: padded, xRadius: 3.0, yRadius: 3.0)
             fillColor.setFill()
             path.fill()
-            strokeColor.setStroke()
-            path.lineWidth = 0.8
-            path.stroke()
         }
 
-        // 3. 松手后在选区旁弹出「复制」蓝色胶囊，一键直拷
+        // 3. 松手后在选区旁弹出轻量深色毛玻璃「复制」胶囊，与蓝色选区清晰区分
         if !isSelecting, !unionRect.isNull {
-            let label = "复制文字" as NSString
+            let label = "复制" as NSString
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
                 .foregroundColor: NSColor.white,
             ]
             let textSize = label.size(withAttributes: attrs)
             let pw = ceil(textSize.width) + 18
-            let ph: CGFloat = 24
-            let px = min(max(4, unionRect.midX - pw / 2), max(4, bounds.width - pw - 4))
+            let ph: CGFloat = 22
+            let px = min(max(6, unionRect.midX - pw / 2), max(6, bounds.width - pw - 6))
             // AppKit 非翻转坐标：minY 是视觉底部，优先放选区下方，不够放则放上方
-            let belowY = unionRect.minY - ph - 6
-            let aboveY = unionRect.maxY + 6
+            let belowY = unionRect.minY - ph - 8
+            let aboveY = unionRect.maxY + 8
             let py: CGFloat
             if belowY >= 4 {
                 py = belowY
@@ -244,21 +239,21 @@ private final class PinTextOverlayView: NSView {
 
             NSGraphicsContext.saveGraphicsState()
             let shadow = NSShadow()
-            shadow.shadowColor = NSColor.black.withAlphaComponent(0.32)
-            shadow.shadowBlurRadius = 8
-            shadow.shadowOffset = NSSize(width: 0, height: -2)
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.24)
+            shadow.shadowBlurRadius = 6
+            shadow.shadowOffset = NSSize(width: 0, height: -1.5)
             shadow.set()
 
             let pillPath = NSBezierPath(roundedRect: pillRect, xRadius: ph / 2, yRadius: ph / 2)
             let bg = hoveredCopyPill
-                ? NSColor(srgbRed: 0.18, green: 0.58, blue: 1.0, alpha: 0.98)
-                : NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.96)
+                ? NSColor(srgbRed: 0.15, green: 0.17, blue: 0.22, alpha: 0.96)
+                : NSColor(srgbRed: 0.09, green: 0.11, blue: 0.14, alpha: 0.92)
             bg.setFill()
             pillPath.fill()
             NSGraphicsContext.restoreGraphicsState()
 
-            NSColor.white.withAlphaComponent(0.28).setStroke()
-            pillPath.lineWidth = 0.75
+            NSColor.white.withAlphaComponent(0.18).setStroke()
+            pillPath.lineWidth = 0.85
             pillPath.stroke()
 
             let textOrigin = CGPoint(x: pillRect.minX + (pw - textSize.width) / 2,
