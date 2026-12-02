@@ -254,7 +254,12 @@ internal sealed class RecordingMarkupEditor : FrameworkElement
     private void Refresh()
     {
         drawings = Items.Select(m => m.Drawing(reference)).ToArray();
-        foreach (var pair in buttons) pair.Value.Background = pair.Key == tool ? palette.Hover : Brushes.Transparent;
+        foreach (var pair in buttons)
+        {
+            bool active = pair.Key == tool;
+            pair.Value.Background = active ? SnapTheme.Brush(0x0a84ffu, 44) : Brushes.Transparent;
+            pair.Value.Foreground = active ? SnapTheme.Brush(0x0a84ffu) : palette.Foreground;
+        }
         undoButton.IsEnabled = undo.Count > 0;
         redoButton.IsEnabled = redo.Count > 0;
         var current = Selection >= 0 ? Items[Selection] : null;

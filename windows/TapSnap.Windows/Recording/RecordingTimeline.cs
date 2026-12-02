@@ -11,7 +11,7 @@ namespace TapSnap.Windows;
 
 internal sealed class RecordingTimeline : FrameworkElement
 {
-    private const double Inset = 9, FilmHeight = 40, LaneHeight = 16;
+    private const double Inset = 9, FilmHeight = 44, LaneHeight = 16;
     private readonly double duration;
     private readonly double frameDuration;
     private readonly SnapPalette palette;
@@ -73,34 +73,46 @@ internal sealed class RecordingTimeline : FrameworkElement
     {
         dc.DrawRectangle(Brushes.Transparent, null, new Rect(RenderSize));
         var track = new Rect(Inset, 3, TrackWidth, FilmHeight);
-        dc.DrawRoundedRectangle(palette.Input, null, track, 4, 4);
+        var accent = SnapTheme.Brush(0x0a84ffu);
+        var clip = new RectangleGeometry(track, 7, 7);
+        dc.PushClip(clip);
+        dc.DrawRoundedRectangle(palette.Input, null, track, 7, 7);
         for (int i = 0; i < film.Length; i++)
         {
             double cell = TrackWidth / film.Length;
-            dc.DrawRectangle(film[i], null, new Rect(Inset + i * cell, 3, cell, FilmHeight));
+            dc.DrawRectangle(film[i], null, new Rect(Inset + i * cell, 3, cell + 0.5, FilmHeight));
         }
         double left = X(start), right = X(end);
-        dc.DrawRectangle(SnapTheme.Brush(0, 145), null, new Rect(Inset, 3, Math.Max(0, left - Inset), FilmHeight));
-        dc.DrawRectangle(SnapTheme.Brush(0, 145), null, new Rect(right, 3, Math.Max(0, X(duration) - right), FilmHeight));
-        dc.DrawRectangle(null, new Pen(palette.Ring, 2), new Rect(left, 4, Math.Max(0, right - left), FilmHeight - 2));
+        var dim = SnapTheme.Brush(0x0f172au, 128);
+        dc.DrawRectangle(dim, null, new Rect(Inset, 3, Math.Max(0, left - Inset), FilmHeight));
+        dc.DrawRectangle(dim, null, new Rect(right, 3, Math.Max(0, X(duration) - right), FilmHeight));
+        dc.Pop();
+
+        dc.DrawRoundedRectangle(null, new Pen(palette.Border, 1), track, 7, 7);
+        dc.DrawRoundedRectangle(null, new Pen(accent, 2.2), new Rect(left, 3.5, Math.Max(2, right - left), FilmHeight - 1), 6, 6);
         foreach (double x in new[] { left - Inset, right })
         {
-            dc.DrawRoundedRectangle(palette.Ring, null, new Rect(x, 3, Inset, FilmHeight), 3, 3);
-            dc.DrawLine(new Pen(palette.Background, 1.5), new Point(x + Inset / 2, 18), new Point(x + Inset / 2, 28));
+            dc.DrawRoundedRectangle(accent, null, new Rect(x, 3, Inset, FilmHeight), 4, 4);
+            double midY = 3 + FilmHeight / 2;
+            dc.DrawLine(new Pen(Brushes.White, 1.6) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round },
+                new Point(x + Inset / 2, midY - 6), new Point(x + Inset / 2, midY + 6));
         }
         for (int i = 0; i < marks.Length; i++)
         {
             var m = marks[i];
             double a = X(i == draggedMark ? markStart : m.Start), b = X(i == draggedMark ? markEnd : m.End);
             var lane = new Rect(a, FilmHeight + 7 + i * LaneHeight, Math.Max(3, b - a), 12);
-            dc.DrawRoundedRectangle(i == selected ? palette.Primary : palette.Muted, null, lane, 3, 3);
+            dc.DrawRoundedRectangle(i == selected ? accent : palette.Muted, null, lane, 4, 4);
             if (lane.Width > labels[i].Width + 16) dc.DrawText(labels[i], new Point(lane.X + 7, lane.Y - 1));
             if (i == selected && lane.Width > 12)
                 foreach (double x in new[] { lane.Left + 3, lane.Right - 3 })
-                    dc.DrawLine(new Pen(palette.PrimaryForeground, 1), new Point(x, lane.Top + 3), new Point(x, lane.Bottom - 3));
+                    dc.DrawLine(new Pen(Brushes.White, 1), new Point(x, lane.Top + 3), new Point(x, lane.Bottom - 3));
         }
-        dc.DrawLine(new Pen(Brushes.Black, 4), new Point(X(head), 1), new Point(X(head), FilmHeight + 5));
-        dc.DrawLine(new Pen(Brushes.White, 2), new Point(X(head), 1), new Point(X(head), FilmHeight + 5));
+        double hx = X(head);
+        dc.DrawLine(new Pen(SnapTheme.Brush(0x0f172au, 160), 4.2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round },
+            new Point(hx, 1.5), new Point(hx, FilmHeight + 4.5));
+        dc.DrawLine(new Pen(Brushes.White, 2.2) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round },
+            new Point(hx, 1.5), new Point(hx, FilmHeight + 4.5));
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)

@@ -1,11 +1,14 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -572,10 +575,13 @@ internal sealed class PinWindow : Window
     private readonly BitmapSource original;
     private readonly Border imageFrame;
     private readonly Image imageView;
+    private readonly PinTextSelectionOverlay textOverlay;
     private readonly Color ambientColor;
     private readonly Action<string>? selectShadowStyle;
     private readonly DispatcherTimer persistTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DispatcherTimer zoomSettleTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
+    private CancellationTokenSource? ocrCts;
+    private bool ocrStarted;
     private PinPreferences preferences;
     private bool zoomAnimating;
     private double curPhysW, curPhysH;
@@ -606,10 +612,28 @@ internal sealed class PinWindow : Window
         Opacity = info.Opacity;
         imageView = new Image { Source = image, Stretch = Stretch.Uniform };
         RenderOptions.SetBitmapScalingMode(imageView, BitmapScalingMode.HighQuality);
-        imageFrame = new Border { Child = imageView };
+        textOverlay = new PinTextSelectionOverlay(text =>
+        {
+            Clipboard.SetText(text);
+            toast.Show($"已复制 {text.Length} 个字符");
+        });
+        var stage = new Grid();
+        stage.Children.Add(imageView);
+        stage.Children.Add(textOverlay);
+        stage.PreviewMouseMove += (_, e) =>
+        {
+            if (string.IsNullOrEmpty(Info.SourceText)) EnsurePinOcr();
+            textOverlay.UpdateHover(e.GetPosition(textOverlay));
+        };
+        stage.MouseLeave += (_, _) => textOverlay.ClearHover();
+        imageFrame = new Border { Child = stage };
         Content = imageFrame;
         UpdateShadow();
         ApplyImageTransform();
+        Loaded += (_, _) =>
+        {
+            if (string.IsNullOrEmpty(Info.SourceText)) EnsurePinOcr();
+        };
         SourceInitialized += (_, _) =>
         {
             Desktop.DisableTransitions(this);
@@ -635,10 +659,15 @@ internal sealed class PinWindow : Window
             StopZoomAnimation(restoreQuality: false);
             persistTimer.Stop();
             zoomSettleTimer.Stop();
+            ocrCts?.Cancel();
+            ocrCts?.Dispose();
+            ocrCts = null;
         };
         Activated += (_, _) => Keyboard.Focus(this);
         MouseLeftButtonDown += (_, e) =>
         {
+            if (e.Handled) return;
+            textOverlay.ClearSelection();
             StopZoomAnimation(restoreQuality: true);
             Activate();
             Keyboard.Focus(this);
@@ -677,6 +706,7 @@ internal sealed class PinWindow : Window
             e.Handled = true;
         };
         ContextMenu = new ContextMenu();
+        MenuItem? copySelectedMenuItem = null;
         if (!string.IsNullOrEmpty(info.SourceText))
         {
             Add("复制文字", () => Clipboard.SetText(Info.SourceText!));
@@ -684,6 +714,17 @@ internal sealed class PinWindow : Window
         }
         else
         {
+            copySelectedMenuItem = new MenuItem { Header = "复制选中文字", Visibility = Visibility.Collapsed };
+            copySelectedMenuItem.Click += (_, _) =>
+            {
+                if (textOverlay.SelectedText is { Length: > 0 } selected)
+                {
+                    Clipboard.SetText(selected);
+                    toast.Show($"已复制 {selected.Length} 个字符");
+                    textOverlay.ClearSelection();
+                }
+            };
+            ContextMenu.Items.Add(copySelectedMenuItem);
             Add("复制", () => Images.Copy(Image));
             var recognize = new MenuItem { Header = "识别并复制文字" };
             recognize.Click += async (_, _) =>
@@ -699,6 +740,12 @@ internal sealed class PinWindow : Window
         }
         PreviewKeyDown += (_, e) =>
         {
+            if (e.Key == Key.Escape && textOverlay.HasSelection)
+            {
+                e.Handled = true;
+                textOverlay.ClearSelection();
+                return;
+            }
             if (e.Key is Key.Escape or Key.Delete or Key.Back)
             {
                 e.Handled = true;
@@ -708,6 +755,12 @@ internal sealed class PinWindow : Window
             if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
             {
                 e.Handled = true;
+                if (textOverlay.SelectedText is { Length: > 0 } selected)
+                {
+                    Clipboard.SetText(selected);
+                    toast.Show($"已复制 {selected.Length} 个字符");
+                    return;
+                }
                 if (!string.IsNullOrEmpty(Info.SourceText)) Clipboard.SetText(Info.SourceText);
                 else Images.Copy(Image);
             }
@@ -728,6 +781,8 @@ internal sealed class PinWindow : Window
         }
         ContextMenu.Opened += (_, _) =>
         {
+            if (copySelectedMenuItem is not null)
+                copySelectedMenuItem.Visibility = textOverlay.HasSelection ? Visibility.Visible : Visibility.Collapsed;
             string current = PinShadowCatalog.Resolve(this.preferences.ShadowStyle);
             foreach (var entry in shadowMenu.Items.OfType<MenuItem>())
                 entry.IsChecked = this.preferences.Shadow && Equals(entry.Header, current);
@@ -1036,6 +1091,38 @@ internal sealed class PinWindow : Window
             Image = transformed;
         }
         imageView.Source = Image;
+        ResetPinOcr();
+    }
+
+    private void ResetPinOcr()
+    {
+        ocrCts?.Cancel();
+        ocrCts?.Dispose();
+        ocrCts = null;
+        ocrStarted = false;
+        textOverlay.ClearAll();
+    }
+
+    private void EnsurePinOcr()
+    {
+        if (ocrStarted || !string.IsNullOrEmpty(Info.SourceText)) return;
+        ocrStarted = true;
+        var cts = new CancellationTokenSource();
+        ocrCts = cts;
+        var targetImage = Image;
+        _ = RunPinOcrAsync(targetImage, cts.Token);
+    }
+
+    private async Task RunPinOcrAsync(BitmapSource snapshot, CancellationToken token)
+    {
+        try
+        {
+            var lines = await RecognitionService.ReadTextAsync(snapshot, RecognitionService.Settings.OcrLanguages, token);
+            if (token.IsCancellationRequested || !ReferenceEquals(Image, snapshot)) return;
+            textOverlay.SetLines(lines, snapshot.PixelWidth, snapshot.PixelHeight);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { }
     }
 
     private void Add(string label, Action action)
@@ -1050,4 +1137,319 @@ internal sealed class PinWindow : Window
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr window, IntPtr relative, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] private static extern int GetWindowLongW(IntPtr window, int index);
     [DllImport("user32.dll")] private static extern int SetWindowLongW(IntPtr window, int index, int value);
+}
+
+/// <summary>贴图原位 OCR 划词选字层：悬停文字变 I-Beam 并支持拖选/双击选行/悬浮复制，空白处透传给贴图拖动。</summary>
+internal sealed class PinTextSelectionOverlay : FrameworkElement
+{
+    private readonly record struct WordBox(int LineIndex, int Index, string Text, Rect PixelBounds);
+
+    private readonly Action<string> onCopySelection;
+    private readonly Typeface pillTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+    private static readonly SolidColorBrush HoverFill = CreateFrozenBrush(Color.FromArgb(36, 10, 132, 255));
+    private static readonly Pen HoverPen = CreateFrozenPen(Color.FromArgb(120, 10, 132, 255), 1);
+    private static readonly SolidColorBrush SelectFill = CreateFrozenBrush(Color.FromArgb(88, 10, 132, 255));
+    private static readonly Pen SelectPen = CreateFrozenPen(Color.FromArgb(165, 10, 132, 255), 0.9);
+    private static readonly SolidColorBrush PillShadow = CreateFrozenBrush(Color.FromArgb(90, 0, 0, 0));
+    private static readonly SolidColorBrush PillFill = CreateFrozenBrush(Color.FromRgb(10, 132, 255));
+    private static readonly SolidColorBrush PillHotFill = CreateFrozenBrush(Color.FromRgb(45, 149, 255));
+    private static readonly Pen PillBorder = CreateFrozenPen(Color.FromArgb(72, 255, 255, 255), 0.8);
+    private List<WordBox> words = [];
+    private int imagePixelWidth;
+    private int imagePixelHeight;
+    private int hoveredIndex = -1;
+    private int anchorIndex = -1;
+    private int currentIndex = -1;
+    private bool isSelecting;
+    private bool hoveredCopyPill;
+    private Rect copyPillRect = Rect.Empty;
+
+    public PinTextSelectionOverlay(Action<string> onCopySelection)
+    {
+        this.onCopySelection = onCopySelection;
+        IsHitTestVisible = true;
+    }
+
+    public bool HasSelection => anchorIndex >= 0 && currentIndex >= 0 && words.Count > 0;
+
+    public string? SelectedText
+    {
+        get
+        {
+            if (!HasSelection) return null;
+            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, words.Count - 1);
+            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, words.Count - 1);
+            var sb = new StringBuilder();
+            for (int i = lo; i <= hi; i++)
+            {
+                if (i > lo)
+                {
+                    if (words[i].LineIndex != words[i - 1].LineIndex) sb.AppendLine();
+                    else if (NeedsSpace(words[i - 1].Text, words[i].Text)) sb.Append(' ');
+                }
+                sb.Append(words[i].Text);
+            }
+            string result = sb.ToString().Trim();
+            return result.Length > 0 ? result : null;
+        }
+    }
+
+    public void SetLines(IReadOnlyList<RecognizedLine> lines, int pixelW, int pixelH)
+    {
+        imagePixelWidth = Math.Max(1, pixelW);
+        imagePixelHeight = Math.Max(1, pixelH);
+        var list = new List<WordBox>();
+        int lineIdx = 0;
+        foreach (var line in lines)
+        {
+            if (line.Words.Count > 0)
+            {
+                foreach (var w in line.Words)
+                {
+                    if (string.IsNullOrWhiteSpace(w.Text) || w.Bounds.IsEmpty) continue;
+                    list.Add(new WordBox(lineIdx, list.Count, w.Text,
+                        new Rect(w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height)));
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(line.Text) && !line.Bounds.IsEmpty)
+            {
+                list.Add(new WordBox(lineIdx, list.Count, line.Text,
+                    new Rect(line.Bounds.X, line.Bounds.Y, line.Bounds.Width, line.Bounds.Height)));
+            }
+            lineIdx++;
+        }
+        words = list;
+        ClearSelection();
+    }
+
+    public void ClearAll()
+    {
+        words = [];
+        hoveredIndex = -1;
+        ClearSelection();
+    }
+
+    public void ClearHover()
+    {
+        if (hoveredIndex == -1 && !hoveredCopyPill) return;
+        hoveredIndex = -1;
+        hoveredCopyPill = false;
+        if (!isSelecting) Cursor = Cursors.Arrow;
+        InvalidateVisual();
+    }
+
+    public void ClearSelection()
+    {
+        anchorIndex = -1;
+        currentIndex = -1;
+        isSelecting = false;
+        copyPillRect = Rect.Empty;
+        hoveredCopyPill = false;
+        InvalidateVisual();
+    }
+
+    public void UpdateHover(Point pos)
+    {
+        if (isSelecting) return;
+        bool alt = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
+        bool pillHot = !alt && !copyPillRect.IsEmpty && copyPillRect.Contains(pos);
+        int hit = (alt || pillHot) ? -1 : HitWordIndex(pos);
+        Cursor = pillHot ? Cursors.Hand : (hit >= 0 ? Cursors.IBeam : Cursors.Arrow);
+        if (hit != hoveredIndex || pillHot != hoveredCopyPill)
+        {
+            hoveredIndex = hit;
+            hoveredCopyPill = pillHot;
+            InvalidateVisual();
+        }
+    }
+
+    protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
+    {
+        if (words.Count == 0 || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return null;
+        Point p = hitTestParameters.HitPoint;
+        if (isSelecting || (!copyPillRect.IsEmpty && copyPillRect.Contains(p)) || HitWordIndex(p) >= 0)
+            return new PointHitTestResult(this, p);
+        return null;
+    }
+
+    protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonDown(e);
+        Point p = e.GetPosition(this);
+        if (!copyPillRect.IsEmpty && copyPillRect.Contains(p))
+        {
+            e.Handled = true;
+            if (SelectedText is { Length: > 0 } text) onCopySelection(text);
+            ClearSelection();
+            return;
+        }
+        int hit = HitWordIndex(p);
+        if (hit < 0) return;
+        e.Handled = true;
+        if (Window.GetWindow(this) is { } owner)
+        {
+            owner.Activate();
+            Keyboard.Focus(owner);
+        }
+        if (e.ClickCount >= 2)
+        {
+            int line = words[hit].LineIndex;
+            int first = words.FindIndex(w => w.LineIndex == line);
+            int last = words.FindLastIndex(w => w.LineIndex == line);
+            anchorIndex = first;
+            currentIndex = last;
+            isSelecting = false;
+            InvalidateVisual();
+            return;
+        }
+        anchorIndex = hit;
+        currentIndex = hit;
+        isSelecting = true;
+        copyPillRect = Rect.Empty;
+        CaptureMouse();
+        InvalidateVisual();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!isSelecting || words.Count == 0) return;
+        Point p = e.GetPosition(this);
+        int nearest = NearestWordIndex(p);
+        if (nearest >= 0 && nearest != currentIndex)
+        {
+            currentIndex = nearest;
+            InvalidateVisual();
+        }
+    }
+
+    protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
+    {
+        base.OnMouseLeftButtonUp(e);
+        if (!isSelecting) return;
+        e.Handled = true;
+        isSelecting = false;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        InvalidateVisual();
+    }
+
+    private Rect ImageContentRect()
+    {
+        if (ActualWidth <= 0 || ActualHeight <= 0 || imagePixelWidth <= 0 || imagePixelHeight <= 0)
+            return Rect.Empty;
+        double scale = Math.Min(ActualWidth / imagePixelWidth, ActualHeight / imagePixelHeight);
+        double w = imagePixelWidth * scale;
+        double h = imagePixelHeight * scale;
+        return new Rect((ActualWidth - w) / 2, (ActualHeight - h) / 2, w, h);
+    }
+
+    private Rect ToViewRect(Rect pixelRect, Rect content)
+    {
+        double sx = content.Width / imagePixelWidth;
+        double sy = content.Height / imagePixelHeight;
+        return new Rect(content.X + pixelRect.X * sx, content.Y + pixelRect.Y * sy,
+            pixelRect.Width * sx, pixelRect.Height * sy);
+    }
+
+    private int HitWordIndex(Point p)
+    {
+        var content = ImageContentRect();
+        if (content.IsEmpty) return -1;
+        for (int i = 0; i < words.Count; i++)
+        {
+            var r = ToViewRect(words[i].PixelBounds, content);
+            r.Inflate(3, 2);
+            if (r.Contains(p)) return i;
+        }
+        return -1;
+    }
+
+    private int NearestWordIndex(Point p)
+    {
+        var content = ImageContentRect();
+        if (content.IsEmpty) return -1;
+        int best = -1;
+        double bestScore = double.MaxValue;
+        for (int i = 0; i < words.Count; i++)
+        {
+            var r = ToViewRect(words[i].PixelBounds, content);
+            double dx = p.X < r.Left ? r.Left - p.X : (p.X > r.Right ? p.X - r.Right : 0);
+            double dy = p.Y < r.Top ? r.Top - p.Y : (p.Y > r.Bottom ? p.Y - r.Bottom : 0);
+            double score = dy * dy * 4 + dx * dx;
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        return best;
+    }
+
+    protected override void OnRender(DrawingContext dc)
+    {
+        base.OnRender(dc);
+        var content = ImageContentRect();
+        if (content.IsEmpty || words.Count == 0) { copyPillRect = Rect.Empty; return; }
+
+        if (hoveredIndex >= 0 && hoveredIndex < words.Count && !HasSelection)
+        {
+            var r = ToViewRect(words[hoveredIndex].PixelBounds, content);
+            r.Inflate(2, 1);
+            dc.DrawRoundedRectangle(HoverFill, HoverPen, r, 3, 3);
+        }
+
+        if (HasSelection)
+        {
+            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, words.Count - 1);
+            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, words.Count - 1);
+            Rect union = Rect.Empty;
+            for (int i = lo; i <= hi; i++)
+            {
+                var r = ToViewRect(words[i].PixelBounds, content);
+                r.Inflate(1.5, 1);
+                dc.DrawRoundedRectangle(SelectFill, SelectPen, r, 3, 3);
+                union = union.IsEmpty ? r : Rect.Union(union, r);
+            }
+
+            if (!isSelecting && !union.IsEmpty)
+            {
+                double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+                var ft = new FormattedText("复制文字", CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
+                    pillTypeface, 11, Brushes.White, dpi);
+                double pw = ft.Width + 16;
+                double ph = 24;
+                double px = Math.Clamp(union.X + (union.Width - pw) / 2, 4, Math.Max(4, ActualWidth - pw - 4));
+                double py = union.Bottom + 6 + ph <= ActualHeight ? union.Bottom + 6 : Math.Max(4, union.Top - ph - 6);
+                copyPillRect = new Rect(px, py, pw, ph);
+                dc.DrawRoundedRectangle(PillShadow, null, new Rect(px + 1, py + 2, pw, ph), 12, 12);
+                dc.DrawRoundedRectangle(hoveredCopyPill ? PillHotFill : PillFill, PillBorder, copyPillRect, 12, 12);
+                dc.DrawText(ft, new Point(px + (pw - ft.Width) / 2, py + (ph - ft.Height) / 2));
+            }
+            else
+            {
+                copyPillRect = Rect.Empty;
+            }
+        }
+        else
+        {
+            copyPillRect = Rect.Empty;
+        }
+    }
+
+    private static SolidColorBrush CreateFrozenBrush(Color color)
+    {
+        var brush = new SolidColorBrush(color);
+        brush.Freeze();
+        return brush;
+    }
+
+    private static Pen CreateFrozenPen(Color color, double thickness)
+    {
+        var pen = new Pen(CreateFrozenBrush(color), thickness);
+        pen.Freeze();
+        return pen;
+    }
+
+    private static bool NeedsSpace(string left, string right)
+    {
+        if (left.Length == 0 || right.Length == 0) return false;
+        char a = left[^1], b = right[0];
+        return char.IsAscii(a) && char.IsAscii(b) && !char.IsWhiteSpace(a) && !char.IsWhiteSpace(b);
+    }
 }

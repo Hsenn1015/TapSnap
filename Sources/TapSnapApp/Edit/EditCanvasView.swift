@@ -527,6 +527,7 @@ final class EditItemLayerView: NSView {
            controller.selectedTool != .privacy || item.kind == .privacy {
             controller.select(item)
             mode = .moving(item: item, start: point, original: item.bounds)
+            NSCursor.closedHand.set()
             needsDisplay = true
             return
         }
@@ -560,6 +561,7 @@ final class EditItemLayerView: NSView {
             let dx = point.x - start.x
             let dy = point.y - start.y
             item.bounds = original.offsetBy(dx: dx, dy: dy)
+            NSCursor.closedHand.set()
             controller.noteDocumentChanged()
         case .resizing(let item, let handle, let original, _):
             item.bounds = Self.resized(original, handle: handle, to: point)
@@ -623,8 +625,43 @@ final class EditItemLayerView: NSView {
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
 
     override func mouseMoved(with event: NSEvent) {
-        hoverPoint = docPoint(event)
+        let point = docPoint(event)
+        hoverPoint = point
+        updateHoverCursor(at: point)
         if !polygonPoints.isEmpty { needsDisplay = true }
+    }
+
+    private func updateHoverCursor(at point: CGPoint) {
+        guard let controller else { NSCursor.arrow.set(); return }
+        if case .moving = mode { NSCursor.closedHand.set(); return }
+        if case .resizing(_, let handle, _, _) = mode { cursor(for: handle).set(); return }
+        if let selected = controller.document.selectedItem,
+           controller.document.canResizeSelectedItem,
+           let handle = handleHit(at: point, in: selected.bounds) {
+            cursor(for: handle).set()
+            return
+        }
+        if controller.selectedTool != .eraser,
+           let hit = controller.document.item(at: point, tolerance: hitTolerance),
+           controller.selectedTool != .privacy || hit.kind == .privacy {
+            NSCursor.openHand.set()
+            return
+        }
+        if controller.selectedTool == .text {
+            NSCursor.iBeam.set()
+        } else if controller.selectedTool != nil || controller.isCropping {
+            NSCursor.crosshair.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    private func cursor(for handle: Handle) -> NSCursor {
+        switch handle {
+        case .left, .right: return .resizeLeftRight
+        case .top, .bottom: return .resizeUpDown
+        case .topLeft, .topRight, .bottomLeft, .bottomRight: return .crosshair
+        }
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -911,8 +948,11 @@ final class EditItemLayerView: NSView {
     }
 
     private func handleHit(at point: CGPoint, in rect: CGRect) -> Handle? {
-        handleRects(for: rect)
-            .first { $0.1.insetBy(dx: -4 / displayScale, dy: -4 / displayScale).contains(point) }?
+        let basePad = 4 / displayScale
+        let minSide = min(rect.width, rect.height)
+        let pad = minSide > 0 ? max(1.5 / displayScale, min(basePad, minSide * 0.16)) : basePad
+        return handleRects(for: rect)
+            .first { $0.1.insetBy(dx: -pad, dy: -pad).contains(point) }?
             .0
     }
 

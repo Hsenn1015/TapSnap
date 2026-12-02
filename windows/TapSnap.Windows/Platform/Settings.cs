@@ -12,6 +12,36 @@ internal sealed record CapturePreset(string Name, int X, int Y, int Width, int H
     public System.Drawing.Rectangle ScreenRegion => new(X, Y, Width, Height);
 }
 
+internal sealed record SavedToolStyle(
+    uint ColorArgb = 0xFFFF3B30,
+    double LineWidth = 3,
+    double FontSize = 22,
+    double Opacity = 1,
+    double CornerRadius = 0,
+    string Pattern = "Solid",
+    string Fill = "Outline",
+    uint? FillColorArgb = null,
+    string Arrow = "Solid",
+    string FontFamily = "Microsoft YaHei UI",
+    bool Bold = false,
+    bool Italic = false,
+    bool Underline = false,
+    bool Strikethrough = false,
+    string Alignment = "Left",
+    uint? TextBackgroundArgb = null,
+    bool RoundedBackground = true,
+    double Zoom = 2,
+    int BlockSize = 12,
+    string? Mask = null,
+    bool MosaicBlur = false,
+    bool DetectFaces = false,
+    bool DetectText = false,
+    string Number = "Arabic",
+    bool NumberOutlined = false,
+    double Angle = -20,
+    bool Tiled = false,
+    string Watermark = "Text");
+
 internal sealed class Settings
 {
     public static string DirectoryPath { get; } = Path.Combine(
@@ -30,7 +60,7 @@ internal sealed class Settings
     public string? LastSettingsSection { get; set; }
     public bool PreferPriorityHotkeys { get; set; }
     public double DefaultLineWidth { get; set; } = 3;
-    public double DefaultFontSize { get; set; } = 14;
+    public double DefaultFontSize { get; set; } = 22;
     public int DefaultMosaicBlockSize { get; set; } = 12;
     public bool AutoMosaicFaces { get; set; }
     public string PrivacyMaskStyle { get; set; } = "Frosted";
@@ -83,6 +113,7 @@ internal sealed class Settings
     public double HistoryWindowHeight { get; set; } = 480;
     public string GalleryStyle { get; set; } = "扭绞天然麻绳";
     public string GalleryEdge { get; set; } = "right";
+    public Dictionary<string, SavedToolStyle>? ToolStyles { get; set; }
 
     public static Dictionary<string, Hotkey> Defaults() => new()
     {

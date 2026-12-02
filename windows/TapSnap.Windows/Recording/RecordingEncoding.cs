@@ -1,6 +1,9 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
@@ -19,31 +22,72 @@ internal sealed partial class RecordingPreview
     private static readonly Guid DefaultStride = new("644b4e48-1e02-4516-b0eb-c01ca9d49ac6");
 
     internal void SaveGif(string path, double from, double to, int fps, int longestEdge, CancellationToken cancellation,
-        RecordingOverlay[] overlays, double speed = 1.0)
+        RecordingOverlay[] overlays, double speed = 1.0, Action<double>? onProgress = null)
     {
         string temporary = path + ".tapsnap-" + Guid.NewGuid().ToString("N");
+        var samples = new List<(double Time, ushort Delay, int FrameIndex)>();
+        var uniqueFrames = new List<int>();
+        int lastFrame = -1;
+        foreach (var s in RecordingOverlay.GifSamples(from, to, fps, overlays, speed))
+        {
+            int fi = frames.IndexAt(s.Time);
+            samples.Add((s.Time, s.Delay, fi));
+            if (fi != lastFrame) { uniqueFrames.Add(fi); lastFrame = fi; }
+        }
+        if (samples.Count == 0) throw new InvalidDataException("没有可导出的 GIF 帧。");
+
+        using var decodeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var channel = Channel.CreateBounded<(int FrameIndex, byte[] Pixels, int Width, int Height, int Stride)>(
+            new BoundedChannelOptions(2) { SingleWriter = true, SingleReader = true });
+        var pool = new ConcurrentBag<byte[]>();
+
+        var decoderTask = Task.Run(() =>
+        {
+            try
+            {
+                using var input = frames.Open();
+                foreach (int fi in uniqueFrames)
+                {
+                    decodeCts.Token.ThrowIfCancellationRequested();
+                    var frame = frames.ReadFrame(input, fi, longestEdge);
+                    var bitmap = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
+                    int stride = checked(bitmap.PixelWidth * 4);
+                    int byteCount = checked(stride * bitmap.PixelHeight);
+                    if (!pool.TryTake(out var buf) || buf.Length != byteCount)
+                        buf = new byte[byteCount];
+                    bitmap.CopyPixels(buf, stride, 0);
+                    channel.Writer.WriteAsync((fi, buf, bitmap.PixelWidth, bitmap.PixelHeight, stride), decodeCts.Token)
+                        .AsTask().GetAwaiter().GetResult();
+                }
+                channel.Writer.TryComplete();
+            }
+            catch (Exception ex)
+            {
+                channel.Writer.TryComplete(ex);
+            }
+        });
+
         try
         {
-            using (var input = frames.Open())
             using (var output = File.Create(temporary))
             using (var writer = new BinaryWriter(output))
             {
                 RecordingGifWriter? animation = null;
                 byte[]? pixels = null, annotated = null;
-                int previousIndex = -1, stride = 0;
-                foreach (var sample in RecordingOverlay.GifSamples(from, to, fps, overlays, speed))
+                int previousIndex = -1, stride = 0, lastReported = -1;
+                for (int i = 0; i < samples.Count; i++)
                 {
                     cancellation.ThrowIfCancellationRequested();
-                    int frameIndex = frames.IndexAt(sample.Time);
-                    if (frameIndex != previousIndex)
+                    var sample = samples[i];
+                    if (sample.FrameIndex != previousIndex)
                     {
-                        var frame = frames.ReadFrame(input, frameIndex, longestEdge);
-                        var bitmap = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
-                        stride = checked(bitmap.PixelWidth * 4);
-                        pixels ??= new byte[checked(stride * bitmap.PixelHeight)];
-                        animation ??= new RecordingGifWriter(writer, bitmap.PixelWidth, bitmap.PixelHeight);
-                        bitmap.CopyPixels(pixels, stride, 0);
-                        previousIndex = frameIndex;
+                        if (pixels != null && pool.Count < 3) pool.Add(pixels);
+                        if (!channel.Reader.TryRead(out var next))
+                            next = channel.Reader.ReadAsync(decodeCts.Token).AsTask().GetAwaiter().GetResult();
+                        pixels = next.Pixels;
+                        stride = next.Stride;
+                        animation ??= new RecordingGifWriter(writer, next.Width, next.Height);
+                        previousIndex = sample.FrameIndex;
                     }
                     var outputPixels = pixels!;
                     foreach (var layer in overlays)
@@ -58,6 +102,11 @@ internal sealed partial class RecordingPreview
                         layer.Paint(outputPixels, stride);
                     }
                     animation!.Append(outputPixels, sample.Delay);
+                    if (onProgress != null)
+                    {
+                        int pct = (i + 1) * 100 / samples.Count;
+                        if (pct != lastReported) { lastReported = pct; onProgress((i + 1d) / samples.Count); }
+                    }
                 }
                 if (animation == null) throw new InvalidDataException("没有可导出的 GIF 帧。");
                 animation.Finish();
@@ -65,26 +114,79 @@ internal sealed partial class RecordingPreview
             cancellation.ThrowIfCancellationRequested();
             File.Move(temporary, path, true);
         }
-        finally { File.Delete(temporary); }
+        finally
+        {
+            decodeCts.Cancel();
+            try { decoderTask.GetAwaiter().GetResult(); }
+            catch (Exception) { }
+            File.Delete(temporary);
+        }
     }
 
-    internal async Task SaveMp4(string path, double from, double to, CancellationToken cancellation, RecordingOverlay[]? overlays = null)
+    internal async Task SaveMp4(string path, double from, double to, CancellationToken cancellation,
+        RecordingOverlay[]? overlays = null, double speed = 1.0, Action<double>? onProgress = null)
     {
         cancellation.ThrowIfCancellationRequested();
         int fps = videoRate;
         int w = frames.Width & ~1, h = frames.Height & ~1;
         if (w == 0 || h == 0) throw new InvalidOperationException("录屏区域太小。");
-        int count = (int)Math.Ceiling((to - from) * fps);
+        double clampedSpeed = Math.Clamp(speed, 0.25, 4.0);
+        bool unitySpeed = Math.Abs(clampedSpeed - 1.0) < 1e-6;
+        double outDuration = Math.Max(1d / fps, (to - from) / clampedSpeed);
+        int count = Math.Max(1, (int)Math.Ceiling(outDuration * fps));
         int stride = checked(w * 4);
+        int frameBytes = checked(stride * h);
+
+        double SourceTimeAt(int framePos)
+        {
+            double offset = framePos / (double)fps;
+            return unitySpeed ? from + offset : Math.Min(to, from + offset * clampedSpeed);
+        }
+
+        // 预先收集有序唯一帧索引，在后台线程提前解码 JPEG 与硬件 H.264 编码流水线并行。
+        var uniqueFrames = new List<int>();
+        int lastQueued = -1;
+        for (int i = 0; i < count; i++)
+        {
+            int fi = frames.IndexAt(SourceTimeAt(i));
+            if (fi != lastQueued) { uniqueFrames.Add(fi); lastQueued = fi; }
+        }
+
         var props = VideoEncodingProperties.CreateUncompressed(MediaEncodingSubtypes.Bgra8, (uint)w, (uint)h);
         props.Properties[DefaultStride] = (uint)stride;
         props.FrameRate.Numerator = (uint)fps;
         props.FrameRate.Denominator = 1;
         var source = new MediaStreamSource(new VideoStreamDescriptor(props))
         {
-            BufferTime = TimeSpan.Zero, Duration = TimeSpan.FromSeconds(to - from)
+            BufferTime = TimeSpan.Zero, Duration = TimeSpan.FromSeconds(outDuration)
         };
-        using var videoFile = frames.Open();
+
+        using var decodeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        var channel = Channel.CreateBounded<(int FrameIndex, byte[] Pixels)>(
+            new BoundedChannelOptions(3) { SingleWriter = true, SingleReader = true });
+        var pool = new ConcurrentBag<byte[]>();
+
+        var decoderTask = Task.Run(() =>
+        {
+            try
+            {
+                using var videoFile = frames.Open();
+                foreach (int fi in uniqueFrames)
+                {
+                    decodeCts.Token.ThrowIfCancellationRequested();
+                    if (!pool.TryTake(out var buf)) buf = new byte[frameBytes];
+                    var bitmap = new FormatConvertedBitmap(frames.ReadFrame(videoFile, fi), PixelFormats.Bgra32, null, 0);
+                    bitmap.CopyPixels(new Int32Rect(0, 0, w, h), buf, stride, 0);
+                    channel.Writer.WriteAsync((fi, buf), decodeCts.Token).AsTask().GetAwaiter().GetResult();
+                }
+                channel.Writer.TryComplete();
+            }
+            catch (Exception ex)
+            {
+                channel.Writer.TryComplete(ex);
+            }
+        });
+
         using var sound = audio == null ? null : File.OpenHandle(audio, FileMode.Open, FileAccess.Read, FileShare.Read, FileOptions.RandomAccess);
         AudioStreamDescriptor? audioStream = null;
         if (sound != null)
@@ -95,9 +197,10 @@ internal sealed partial class RecordingPreview
         source.Starting += (_, e) => e.Request.SetActualStartPosition(TimeSpan.Zero);
         int index = 0;
         int previousFrame = -1;
-        var pixels = new byte[checked(stride * h)];
+        byte[]? currentPixels = null;
         byte[]? annotated = null;
         long audioOffset = 0;
+        int lastReportedPct = -1;
         const int sampleRate = RecordingAudio.SampleRate, soundFrameBytes = RecordingAudio.FrameBytes;
         Exception? playbackError = null;
         source.SampleRequested += (_, e) =>
@@ -107,16 +210,39 @@ internal sealed partial class RecordingPreview
             {
                 if (e.Request.StreamDescriptor is AudioStreamDescriptor && sound != null)
                 {
-                    long maxFrames = (long)((to - from) * sampleRate);
+                    long maxFrames = (long)(outDuration * sampleRate);
                     if (audioOffset >= maxFrames) { e.Request.Sample = null; return; }
                     int length = (int)Math.Min(960L, maxFrames - audioOffset);
-                    long originalOffset = checked(((long)(from * sampleRate) + audioOffset) * soundFrameBytes);
                     byte[] buffer = new byte[length * soundFrameBytes];
-                    for (int offset = 0; offset < buffer.Length;)
+                    if (unitySpeed)
                     {
-                        int read = RandomAccess.Read(sound, buffer.AsSpan(offset), originalOffset + offset);
-                        if (read == 0) break;
-                        offset += read;
+                        long originalOffset = checked(((long)(from * sampleRate) + audioOffset) * soundFrameBytes);
+                        for (int offset = 0; offset < buffer.Length;)
+                        {
+                            int read = RandomAccess.Read(sound, buffer.AsSpan(offset), originalOffset + offset);
+                            if (read == 0) break;
+                            offset += read;
+                        }
+                    }
+                    else
+                    {
+                        long firstSrc = (long)(from * sampleRate + audioOffset * clampedSpeed);
+                        long lastSrc = (long)(from * sampleRate + (audioOffset + length - 1) * clampedSpeed);
+                        int srcSpanFrames = (int)Math.Max(1, lastSrc - firstSrc + 1);
+                        byte[] srcBuf = new byte[srcSpanFrames * soundFrameBytes];
+                        long byteStart = checked(firstSrc * soundFrameBytes);
+                        for (int offset = 0; offset < srcBuf.Length;)
+                        {
+                            int read = RandomAccess.Read(sound, srcBuf.AsSpan(offset), byteStart + offset);
+                            if (read == 0) break;
+                            offset += read;
+                        }
+                        for (int j = 0; j < length; j++)
+                        {
+                            long sIdx = (long)(from * sampleRate + (audioOffset + j) * clampedSpeed) - firstSrc;
+                            if (sIdx >= 0 && sIdx < srcSpanFrames)
+                                Buffer.BlockCopy(srcBuf, (int)(sIdx * soundFrameBytes), buffer, j * soundFrameBytes, soundFrameBytes);
+                        }
                     }
                     var audioSample = MediaStreamSample.CreateFromBuffer(CryptographicBuffer.CreateFromByteArray(buffer),
                         TimeSpan.FromSeconds(audioOffset / (double)sampleRate));
@@ -126,31 +252,39 @@ internal sealed partial class RecordingPreview
                     return;
                 }
                 if (index >= count) { e.Request.Sample = null; return; }
-                double offsetSeconds = index++ / (double)fps;
-                double sourceTime = from + offsetSeconds;
+                int currentIdx = index++;
+                double offsetSeconds = currentIdx / (double)fps;
+                double sourceTime = SourceTimeAt(currentIdx);
                 int frameIndex = frames.IndexAt(sourceTime);
                 if (frameIndex != previousFrame)
                 {
-                    var bitmap = new FormatConvertedBitmap(frames.ReadFrame(videoFile, frameIndex), PixelFormats.Bgra32, null, 0);
-                    bitmap.CopyPixels(new Int32Rect(0, 0, w, h), pixels, stride, 0);
+                    if (currentPixels != null && pool.Count < 4) pool.Add(currentPixels);
+                    if (!channel.Reader.TryRead(out var next))
+                        next = channel.Reader.ReadAsync(decodeCts.Token).AsTask().GetAwaiter().GetResult();
+                    currentPixels = next.Pixels;
                     previousFrame = frameIndex;
                 }
-                var outputPixels = pixels;
+                var outputPixels = currentPixels!;
                 if (overlays != null)
                     foreach (var layer in overlays)
                     {
                         if (!layer.Mark.Active(sourceTime)) continue;
-                        if (outputPixels == pixels)
+                        if (outputPixels == currentPixels)
                         {
-                            annotated ??= new byte[pixels.Length];
-                            pixels.CopyTo(annotated, 0);
+                            annotated ??= new byte[frameBytes];
+                            currentPixels!.CopyTo(annotated, 0);
                             outputPixels = annotated;
                         }
                         layer.Paint(outputPixels, stride);
                     }
                 var sample = MediaStreamSample.CreateFromBuffer(CryptographicBuffer.CreateFromByteArray(outputPixels), TimeSpan.FromSeconds(offsetSeconds));
-                sample.Duration = TimeSpan.FromSeconds(Math.Min(1d / fps, to - sourceTime));
+                sample.Duration = TimeSpan.FromSeconds(Math.Max(0.001, Math.Min(1d / fps, outDuration - offsetSeconds)));
                 e.Request.Sample = sample;
+                if (onProgress != null)
+                {
+                    int pct = (currentIdx + 1) * 100 / count;
+                    if (pct != lastReportedPct) { lastReportedPct = pct; onProgress((currentIdx + 1d) / count); }
+                }
             }
             catch (Exception error)
             {
@@ -190,6 +324,12 @@ internal sealed partial class RecordingPreview
             cancellation.ThrowIfCancellationRequested();
             File.Move(temporary, path, true);
         }
-        finally { File.Delete(temporary); }
+        finally
+        {
+            decodeCts.Cancel();
+            try { await decoderTask; }
+            catch (Exception) { }
+            File.Delete(temporary);
+        }
     }
 }

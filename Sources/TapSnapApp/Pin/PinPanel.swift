@@ -4,6 +4,8 @@ import TapSnapConfig
 import TapSnapCore
 import TapSnapSystem
 import TapSnapTheme
+import TapSnapToast
+import VisionKit
 
 /// 一个贴图面板。
 ///
@@ -26,7 +28,8 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
-        isMovableByWindowBackground = true
+        // 拖动交由 PinImageView.mouseDown 在非文字区域调用 performDrag，避免抢占贴图上的 Live Text 划词选区。
+        isMovableByWindowBackground = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         level = .floating
         animationBehavior = .none
@@ -113,15 +116,35 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         halo.close()
     }
 
+    override func sendEvent(_ event: NSEvent) {
+        super.sendEvent(event)
+        // 用户在贴图上刚拖选完 Live Text 文字时确保面板拿到键盘焦点，便于立刻按 ⌘C 复制。
+        if event.type == .leftMouseUp,
+           let pinView = contentView as? PinImageView,
+           pinView.hasActiveTextSelection {
+            if !NSApp.isActive {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            if !isKeyWindow {
+                makeKey()
+            }
+        }
+    }
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 }
 
-/// 贴图视图（显示图片 + 处理滚轮缩放/右键菜单/双击关闭）。
+/// 贴图视图（显示图片 + 原生 Live Text 划词复制 + 滚轮缩放/右键菜单/双击关闭）。
 final class PinImageView: NSView {
+    private static let liveTextAnalyzer = ImageAnalyzer()
+
     var item: PinItem {
         didSet {
-            if item.image !== oldValue.image { layer?.contents = item.image }
+            if item.image !== oldValue.image {
+                layer?.contents = item.image
+                syncBackingImageAndResetLiveText()
+            }
         }
     }
     var onClose: (() -> Void)?
@@ -143,6 +166,12 @@ final class PinImageView: NSView {
     var onSelectShadowStyle: ((PinShadowStyle?) -> Void)?
     var doubleClickToClose = true
 
+    private let backingImageView = NSImageView()
+    private let liveTextOverlay = ImageAnalysisOverlayView()
+    private var liveTextTask: Task<Void, Never>?
+    private var analyzedImageID: UUID?
+    private var hoverTrackingArea: NSTrackingArea?
+
     init(item: PinItem) {
         self.item = item
         super.init(frame: CGRect(origin: .zero, size: item.frame.size))
@@ -154,11 +183,98 @@ final class PinImageView: NSView {
         imageLayer.contents = item.image
         layer = imageLayer
         wantsLayer = true
+
+        if item.sourceText == nil, ImageAnalyzer.isSupported {
+            backingImageView.frame = bounds
+            backingImageView.autoresizingMask = [.width, .height]
+            backingImageView.imageScaling = .scaleAxesIndependently
+            backingImageView.imageFrameStyle = .none
+            backingImageView.alphaValue = 0.001
+            backingImageView.image = NSImage(cgImage: item.image, size: CGSize(width: item.image.width, height: item.image.height))
+            addSubview(backingImageView)
+
+            liveTextOverlay.frame = bounds
+            liveTextOverlay.autoresizingMask = [.width, .height]
+            liveTextOverlay.trackingImageView = backingImageView
+            liveTextOverlay.preferredInteractionTypes = .textSelection
+            liveTextOverlay.isSupplementaryInterfaceHidden = true
+            addSubview(liveTextOverlay)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if liveTextOverlay.analysis != nil,
+           !NSEvent.modifierFlags.contains(.option),
+           liveTextOverlay.hasInteractiveItem(at: liveTextOverlay.convert(local, from: self)) {
+            return liveTextOverlay.hitTest(local) ?? self
+        }
+        return self
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        liveTextTask?.cancel()
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { ensureLiveTextAnalysis() }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        ensureLiveTextAnalysis()
+    }
+
+    private func syncBackingImageAndResetLiveText() {
+        liveTextTask?.cancel()
+        liveTextTask = nil
+        analyzedImageID = nil
+        liveTextOverlay.resetSelection()
+        liveTextOverlay.analysis = nil
+        if item.sourceText == nil, ImageAnalyzer.isSupported {
+            backingImageView.image = NSImage(cgImage: item.image, size: CGSize(width: item.image.width, height: item.image.height))
+        }
+    }
+
+    private func ensureLiveTextAnalysis() {
+        guard item.sourceText == nil, ImageAnalyzer.isSupported else { return }
+        guard analyzedImageID != item.imageID, liveTextTask == nil else { return }
+        let targetID = item.imageID
+        let image = item.image
+        liveTextTask = Task { @MainActor [weak self] in
+            defer { self?.liveTextTask = nil }
+            let configuration = ImageAnalyzer.Configuration(.text)
+            if let analysis = try? await Self.liveTextAnalyzer.analyze(image, orientation: .up, configuration: configuration),
+               !Task.isCancelled, let self, self.item.imageID == targetID {
+                self.analyzedImageID = targetID
+                if analysis.hasResults(for: .text) {
+                    self.liveTextOverlay.analysis = analysis
+                }
+            }
+        }
+    }
+
+    var hasActiveTextSelection: Bool { activeSelectedText != nil }
+
+    private var activeSelectedText: String? {
+        guard liveTextOverlay.hasActiveTextSelection else { return nil }
+        let trimmed = liveTextOverlay.selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : liveTextOverlay.selectedText
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -179,6 +295,9 @@ final class PinImageView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
+        if liveTextOverlay.hasActiveTextSelection {
+            liveTextOverlay.resetSelection()
+        }
         if event.clickCount == 2, doubleClickToClose {
             onClose?()
             return
@@ -189,18 +308,44 @@ final class PinImageView: NSView {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    /// 点中贴图后按 Delete / 退格删掉它，Esc 也能关；⌘C 复制当前贴图（文字贴图复制原文）。
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.keyCode == 8,
+           let selected = activeSelectedText {
+            copySelectedText(selected)
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    /// 点中贴图后按 Delete / 退格删掉它，Esc 先清选字再关窗；⌘C 有选字时复制选中文字，否则复制贴图。
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.keyCode == 8 {
-            onCopy?()
+            if let selected = activeSelectedText {
+                copySelectedText(selected)
+            } else {
+                onCopy?()
+            }
             return
         }
         switch event.keyCode {
-        case 51, 117, 53:
+        case 53:
+            if liveTextOverlay.hasActiveTextSelection {
+                liveTextOverlay.resetSelection()
+            } else {
+                onClose?()
+            }
+        case 51, 117:
             onClose?()
         default:
             super.keyDown(with: event)
         }
+    }
+
+    private func copySelectedText(_ text: String) {
+        let board = NSPasteboard.general
+        board.clearContents()
+        board.setString(text, forType: .string)
+        ToastCenter.shared.success("已复制选中文字")
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -209,9 +354,13 @@ final class PinImageView: NSView {
 
     func pinMenu() -> NSMenu {
         let menu = NSMenu()
-        var primaryEntries: [(String, Selector)] = item.sourceText == nil
+        var primaryEntries: [(String, Selector)] = []
+        if activeSelectedText != nil {
+            primaryEntries.append(("复制选中文字", #selector(copySelectedTextAction)))
+        }
+        primaryEntries.append(contentsOf: item.sourceText == nil
             ? [("复制", #selector(copyAction)), ("识别并复制文字", #selector(recognizeTextAction))]
-            : [("复制文字", #selector(copyAction)), ("复制为图片", #selector(copyImageAction))]
+            : [("复制文字", #selector(copyAction)), ("复制为图片", #selector(copyImageAction))])
         primaryEntries.append(contentsOf: [
             ("另存为…", #selector(saveAction)),
             ("向左旋转", #selector(rotateLeftAction)),
@@ -280,6 +429,9 @@ final class PinImageView: NSView {
     @objc private func moveGroupAction(_ sender: NSMenuItem) {
         let name = sender.representedObject as? String
         onMoveToGroup?(name?.isEmpty == false ? name : nil)
+    }
+    @objc private func copySelectedTextAction() {
+        if let selected = activeSelectedText { copySelectedText(selected) }
     }
     @objc private func copyAction() { onCopy?() }
     @objc private func recognizeTextAction() {

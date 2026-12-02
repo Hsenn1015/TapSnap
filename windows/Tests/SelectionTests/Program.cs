@@ -228,6 +228,23 @@ Check(Settings.Defaults().ContainsKey("gallery") &&
       oldSettings.GalleryEdge == "right",
     "剪贴板历史窗口尺寸与侧边垂落画廊默认值正确");
 
+var styleSettings = new Settings
+{
+    ToolStyles = new Dictionary<string, SavedToolStyle>
+    {
+        ["Arrow"] = new SavedToolStyle(ColorArgb: 0xFF007AFF, LineWidth: 5, Opacity: 0.5, Pattern: "Dot", Arrow: "Open")
+    }
+};
+var styleRoundTrip = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(styleSettings))!;
+Check(styleRoundTrip.ToolStyles is not null &&
+      styleRoundTrip.ToolStyles.TryGetValue("Arrow", out var savedArrow) &&
+      savedArrow.ColorArgb == 0xFF007AFF &&
+      Math.Abs(savedArrow.LineWidth - 5) < 0.001 &&
+      Math.Abs(savedArrow.Opacity - 0.5) < 0.001 &&
+      savedArrow.Pattern == "Dot" &&
+      savedArrow.Arrow == "Open",
+    "Windows 标注工具上次使用样式可正确序列化持久化");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

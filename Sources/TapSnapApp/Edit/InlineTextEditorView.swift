@@ -31,9 +31,13 @@ final class InlineTextEditorView: NSTextView, NSTextViewDelegate {
         textContainer?.widthTracksTextView = false
         textContainer?.heightTracksTextView = false
         wantsLayer = true
-        layer?.borderColor = NSColor.controlAccentColor.cgColor
-        layer?.borderWidth = 1
-        layer?.cornerRadius = 2
+        layer?.borderColor = NSColor.controlAccentColor.withAlphaComponent(0.78).cgColor
+        layer?.borderWidth = 1.25
+        layer?.cornerRadius = 7
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = 0.16
+        layer?.shadowRadius = 8
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
         setAccessibilityLabel("文字标注输入框")
         toolTip = "直接输入文字；回车换行，⌘ 回车完成，Esc 取消"
     }
@@ -98,10 +102,22 @@ final class InlineTextEditorView: NSTextView, NSTextViewDelegate {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        if let item, !item.text.isEmpty, let context = NSGraphicsContext.current?.cgContext {
+        if let item, let context = NSGraphicsContext.current?.cgContext {
             context.saveGState()
-            context.scaleBy(x: displayScale, y: displayScale)
-            item.drawBackground(in: context, bounds: CGRect(origin: .zero, size: item.bounds.size))
+            if item.background == .none {
+                let c = item.style.color
+                let luma = c.red * 0.299 + c.green * 0.587 + c.blue * 0.114
+                let backdrop = luma > 0.72
+                    ? NSColor(red: 0.10, green: 0.11, blue: 0.15, alpha: 0.62)
+                    : NSColor.white.withAlphaComponent(0.68)
+                let path = CGPath(roundedRect: bounds, cornerWidth: 7, cornerHeight: 7, transform: nil)
+                context.addPath(path)
+                context.setFillColor(backdrop.cgColor)
+                context.fillPath()
+            } else if !item.text.isEmpty {
+                context.scaleBy(x: displayScale, y: displayScale)
+                item.drawBackground(in: context, bounds: CGRect(origin: .zero, size: item.bounds.size))
+            }
             context.restoreGState()
         }
         super.draw(dirtyRect)

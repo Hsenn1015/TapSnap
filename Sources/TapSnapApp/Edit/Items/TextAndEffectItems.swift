@@ -31,7 +31,7 @@ final class TextItem: EditItem {
     var background: BackgroundStyle
     /// Maximum total box width (including insets), retained while typing or changing font size.
     var textContainerWidth: CGFloat?
-    static let textInset = CGSize(width: 4, height: 2)
+    static let textInset = CGSize(width: 8, height: 4)
 
     init(text: String = "", bounds: CGRect, style: EditItemStyle = EditItemStyle(), background: BackgroundStyle = .none) {
         self.text = text
@@ -116,12 +116,24 @@ final class TextItem: EditItem {
         color.alpha *= style.opacity
         context.saveGState()
         context.setFillColor(color.cgColor)
+        let luma = color.red * 0.299 + color.green * 0.587 + color.blue * 0.114
+        let border = luma > 0.55
+            ? NSColor.black.withAlphaComponent(0.14 * style.opacity).cgColor
+            : NSColor.white.withAlphaComponent(0.20 * style.opacity).cgColor
         if background == .rounded {
-            let radius = min(6, bounds.width / 2, bounds.height / 2)
-            context.addPath(CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil))
+            let radius = min(max(7, style.fontSize * 0.34), bounds.width / 2, bounds.height / 2)
+            let path = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            context.addPath(path)
             context.fillPath()
+            context.setStrokeColor(border)
+            context.setLineWidth(1)
+            context.addPath(path)
+            context.strokePath()
         } else {
             context.fill(bounds)
+            context.setStrokeColor(border)
+            context.setLineWidth(1)
+            context.stroke(bounds)
         }
         context.restoreGState()
     }
@@ -143,11 +155,14 @@ final class TextItem: EditItem {
 
         let layout = makeTextLayout(width: bounds.width)
         let range = layout.manager.glyphRange(for: layout.container)
+        let usedHeight = max(layout.manager.defaultLineHeight(for: layout.font),
+                             layout.manager.usedRect(for: layout.container).height)
+        let offsetY = max(Self.textInset.height, ((bounds.height - usedHeight) / 2).rounded(.down))
         context.saveGState()
         context.clip(to: bounds)
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
-        let origin = CGPoint(x: bounds.minX + Self.textInset.width, y: bounds.minY + Self.textInset.height)
+        let origin = CGPoint(x: bounds.minX + Self.textInset.width, y: bounds.minY + offsetY)
         layout.manager.drawBackground(forGlyphRange: range, at: origin)
         layout.manager.drawGlyphs(forGlyphRange: range, at: origin)
         NSGraphicsContext.restoreGraphicsState()

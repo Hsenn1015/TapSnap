@@ -386,12 +386,12 @@ struct ClipboardHistoryView: View {
                 searchFocused = true
             }
         }
-        .onChange(of: model.focusToken) { _ in
+        .onChange(of: model.focusToken) { _, _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) {
                 searchFocused = true
             }
         }
-        .onChange(of: entries.map(\.id)) { ids in
+        .onChange(of: entries.map(\.id)) { _, ids in
             if let current = model.selectedID, ids.contains(current) { return }
             model.selectedID = ids.first
         }
@@ -579,7 +579,7 @@ struct ClipboardHistoryView: View {
                         }
                         .padding(8)
                     }
-                    .onChange(of: model.selectedID) { id in
+                    .onChange(of: model.selectedID) { _, id in
                         guard let id else { return }
                         withAnimation(.easeOut(duration: 0.12)) {
                             scroll.scrollTo(id, anchor: .center)

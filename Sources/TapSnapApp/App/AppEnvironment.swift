@@ -222,9 +222,44 @@ final class AppEnvironment {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    /// 按设置里的标注默认值生成样式。
+    /// 按设置里的标注默认值及上次使用样式生成样式。
     var defaultEditStyle: EditItemStyle {
         let annotate = config.settings.annotate
+        if let saved = annotate.lastEditorStyle {
+            var style = EditItemStyle(
+                color: saved.color,
+                lineWidth: max(1, min(20, saved.lineWidth)),
+                fontSize: max(8, min(96, saved.fontSize)),
+                opacity: max(0.1, min(1.0, saved.opacity))
+            )
+            style.strokeStyle = saved.strokeStyle == "handDrawn" ? .handDrawn : .standard
+            switch saved.strokePattern {
+            case "dashed": style.strokePattern = .dashed
+            case "dotted": style.strokePattern = .dotted
+            default: style.strokePattern = .solid
+            }
+            switch saved.shapeFill {
+            case "fill": style.shapeFill = .fill
+            case "fillAndOutline": style.shapeFill = .fillAndOutline
+            default: style.shapeFill = .outline
+            }
+            style.fillColor = saved.fillColor
+            style.cornerRadius = max(0, min(40, saved.cornerRadius))
+            var format = TextItem.Format()
+            format.fontFamily = saved.textFontFamily
+            format.isBold = saved.textBold
+            format.isItalic = saved.textItalic
+            format.isUnderlined = saved.textUnderlined
+            format.isStruckThrough = saved.textStruckThrough
+            switch saved.textAlignment {
+            case "center": format.alignment = .center
+            case "right": format.alignment = .right
+            default: format.alignment = .left
+            }
+            style.textFormat = format
+            style.textBackgroundColor = saved.textBackgroundColor
+            return style
+        }
         return EditItemStyle(
             color: RGBAColor(hex: annotate.defaultColorHex) ?? RGBAColor(rgb: 0xFF3B30),
             lineWidth: annotate.defaultLineWidth,

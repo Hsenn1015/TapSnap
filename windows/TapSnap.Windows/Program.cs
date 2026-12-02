@@ -589,6 +589,11 @@ internal sealed class TapSnapHost : IDisposable
                 settings.PrivacyMaskRgb = rgb;
                 settings.Save();
             });
+        editor.ConfigureToolStyles(settings.ToolStyles, saved =>
+        {
+            settings.ToolStyles = saved;
+            settings.Save();
+        });
         editor.Closed += (_, _) => StopPrivacyScan(editor);
         if (longImage) editor.UseLongShotLayout();
         if (onPresented is not null)
@@ -599,12 +604,21 @@ internal sealed class TapSnapHost : IDisposable
                 if (notified) return;
                 notified = true;
                 onPresented();
-                if (editor.IsVisible) editor.Activate();
+                if (editor.IsVisible)
+                {
+                    Desktop.BringToFront(editor);
+                    // 选区覆盖层关闭时 Windows 可能会把焦点退回给旧编辑器窗口，在下一拍再确保新窗口压在最上方。
+                    _ = editor.Dispatcher.BeginInvoke(() =>
+                    {
+                        if (editor.IsVisible) Desktop.BringToFront(editor);
+                    }, DispatcherPriority.Input);
+                }
             }
             editor.ContentRendered += (_, _) => Notify();
             editor.Closed += (_, _) => Notify();
         }
         editor.Show();
+        if (onPresented is null) Desktop.BringToFront(editor);
         if (initialTool is { } tool) editor.PickTool(tool);
         if (scan) Scan(editor, image);
     }

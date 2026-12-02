@@ -293,12 +293,22 @@ public sealed partial class EditorWindow
         AnnotationStyle previous = StyleFor(kind, entry);
         AnnotationStyle next = change(previous);
         if (previous == next) return;
-        if (kind != AnnotationTool.Privacy || entry < 0) styles[kind] = next;
+        if (kind != AnnotationTool.Privacy || entry < 0)
+        {
+            styles[kind] = next;
+            if (kind != AnnotationTool.Privacy) MarkToolStylesDirty(persistNow: record);
+        }
         if (kind == AnnotationTool.Privacy && entry < 0 && record) RememberPrivacyAppearance(next);
         if (entry >= 0 && entry < items.Count && items[entry].Tool == kind)
         {
             if (record) Remember();
             items[entry] = items[entry] with { Style = next };
+        }
+        if (inlineTag is not null && inlineTag.Tool == kind)
+        {
+            inlineTag = inlineTag with { Style = next };
+            UpdateInlineAutoBounds();
+            PositionTextBox();
         }
         RefreshSurface();
     }
@@ -366,12 +376,42 @@ public sealed partial class EditorWindow
             return;
         }
 
-        void Range(string title, double low, double high, double value, Func<AnnotationStyle, double, AnnotationStyle> change, double step = 1)
+        void Range(string title, double low, double high, double value, Func<AnnotationStyle, double, AnnotationStyle> change,
+            double step = 1, Func<double, string>? format = null)
         {
-            var text = new TextBlock { Text = title, Width = 69, VerticalAlignment = VerticalAlignment.Center, Foreground = palette.Foreground };
-            var number = new TextBlock { Text = value.ToString("0.##"), Width = 35, HorizontalAlignment = HorizontalAlignment.Right, TextAlignment = TextAlignment.Right, Foreground = palette.Muted };
-            var slider = new Slider { Minimum = low, Maximum = high, Value = value, TickFrequency = step, IsSnapToTickEnabled = true,
-                Margin = new Thickness(0, 2, 8, 2) };
+            string FormatValue(double v) => format is not null ? format(v) : v.ToString("0.##");
+            var text = new TextBlock
+            {
+                Text = title,
+                MinWidth = 69,
+                Margin = new Thickness(0, 0, 8, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Foreground = palette.Foreground
+            };
+            var number = new TextBlock
+            {
+                Text = FormatValue(value),
+                MinWidth = 36,
+                Margin = new Thickness(8, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Right,
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11.5,
+                Foreground = palette.Muted
+            };
+            var slider = new Slider
+            {
+                Minimum = low,
+                Maximum = high,
+                Value = value,
+                TickFrequency = step,
+                IsSnapToTickEnabled = true,
+                IsMoveToPointEnabled = true,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 2, 0, 2)
+            };
+            AutomationProperties.SetName(slider, title);
             bool dragging = false;
             DocumentState? before = null;
             slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) =>
@@ -384,19 +424,99 @@ public sealed partial class EditorWindow
                 if (before is not null && !before.Items.SequenceEqual(items)) Remember(before);
                 before = null;
                 dragging = false;
+                FlushToolStyles();
                 UpdateButtons();
             }));
             slider.ValueChanged += (_, args) =>
             {
                 SetStyle(kind, target, last => change(last, args.NewValue), !dragging);
-                number.Text = args.NewValue.ToString("0.##");
+                number.Text = FormatValue(args.NewValue);
             };
             var row = new DockPanel { Margin = new Thickness(0, 3, 0, 3) };
             DockPanel.SetDock(number, Dock.Right);
+            DockPanel.SetDock(text, Dock.Left);
             row.Children.Add(number);
             row.Children.Add(text);
             row.Children.Add(slider);
             stack.Children.Add(row);
+        }
+
+        void OpacityCard(string title, double value, Func<AnnotationStyle, double, AnnotationStyle> change)
+        {
+            static string PercentText(double v) => $"{(int)Math.Round(v * 100)}%";
+            var percent = new TextBlock
+            {
+                Text = PercentText(value),
+                FontFamily = new FontFamily("Consolas"),
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = palette.Foreground,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var badge = new Border
+            {
+                Background = palette.Hover,
+                CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(6, 1.5, 6, 1.5),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = percent
+            };
+            var topLine = new DockPanel { Margin = new Thickness(0, 0, 0, 4) };
+            DockPanel.SetDock(badge, Dock.Right);
+            topLine.Children.Add(badge);
+            topLine.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 11.5,
+                Foreground = palette.Muted,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+
+            var slider = new Slider
+            {
+                Minimum = 0.1,
+                Maximum = 1.0,
+                Value = value,
+                TickFrequency = 0.05,
+                IsSnapToTickEnabled = true,
+                IsMoveToPointEnabled = true,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            AutomationProperties.SetName(slider, title);
+            bool dragging = false;
+            DocumentState? before = null;
+            slider.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) =>
+            {
+                dragging = true;
+                if (target >= 0) before = Snapshot();
+            }));
+            slider.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) =>
+            {
+                if (before is not null && !before.Items.SequenceEqual(items)) Remember(before);
+                before = null;
+                dragging = false;
+                FlushToolStyles();
+                UpdateButtons();
+            }));
+            slider.ValueChanged += (_, args) =>
+            {
+                SetStyle(kind, target, last => change(last, args.NewValue), !dragging);
+                percent.Text = PercentText(args.NewValue);
+            };
+
+            var content = new StackPanel();
+            content.Children.Add(topLine);
+            content.Children.Add(slider);
+            stack.Children.Add(new Border
+            {
+                Background = palette.SettingsCard,
+                BorderBrush = palette.Border,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 7, 10, 6),
+                Margin = new Thickness(0, 8, 0, 0),
+                Child = content
+            });
         }
 
         var colorOptions = new StackPanel();
@@ -604,7 +724,8 @@ public sealed partial class EditorWindow
             stack.Children.Add(colorOptions);
         }
         if (kind is not (AnnotationTool.Privacy or AnnotationTool.Mosaic or AnnotationTool.Magnifier))
-            Range("整体不透明度", 0.1, 1, style.Opacity, (last, value) => last with { Opacity = value }, step: 0.05);
+            OpacityCard(kind == AnnotationTool.Highlight ? "高亮强度" : "整体不透明度", style.Opacity,
+                (last, value) => last with { Opacity = value });
 
         stylePopup.IsOpen = true;
 
@@ -705,8 +826,8 @@ public sealed partial class EditorWindow
             container.Children.Add(row);
         }
 
-        var panel = new StackPanel { Margin = new Thickness(9, 6, 9, 6) };
-        container.Children.Add(new Border { Background = palette.Panel, BorderBrush = palette.Border,
+        var panel = new StackPanel { Margin = new Thickness(10, 8, 10, 7) };
+        container.Children.Add(new Border { Background = palette.SettingsCard, BorderBrush = palette.Border,
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Child = panel });
         var valueLine = new StackPanel { Orientation = Orientation.Horizontal };
         var preview = new Border { Width = 30, Height = 26, CornerRadius = new CornerRadius(5),
@@ -729,13 +850,28 @@ public sealed partial class EditorWindow
         bool changing = false;
         DocumentState? gestureStart = null;
         var alpha = new Slider { Minimum = 0, Maximum = 1, TickFrequency = 0.01, Value = current.A / 255d,
-            Margin = new Thickness(8, 0, 0, 0), IsMoveToPointEnabled = true, ToolTip = "颜色不透明度" };
+            Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, IsMoveToPointEnabled = true, ToolTip = "颜色不透明度" };
         AutomationProperties.SetName(alpha, "颜色不透明度");
+        var alphaPercent = new TextBlock
+        {
+            Text = $"{(int)Math.Round(current.A / 255d * 100)}%",
+            FontFamily = new FontFamily("Consolas"),
+            FontSize = 11,
+            Foreground = palette.Muted,
+            MinWidth = 34,
+            Margin = new Thickness(6, 0, 0, 0),
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center
+        };
         if (supportsOpacity)
         {
-            var alphaRow = new DockPanel { Margin = new Thickness(0, 1, 0, 0) };
-            alphaRow.Children.Add(new TextBlock { Text = "颜色不透明度", Foreground = palette.Muted,
-                VerticalAlignment = VerticalAlignment.Center, FontSize = 11 });
+            var alphaRow = new DockPanel { Margin = new Thickness(0, 2, 0, 0) };
+            var alphaLabel = new TextBlock { Text = "颜色不透明度", Foreground = palette.Muted,
+                VerticalAlignment = VerticalAlignment.Center, FontSize = 11 };
+            DockPanel.SetDock(alphaLabel, Dock.Left);
+            DockPanel.SetDock(alphaPercent, Dock.Right);
+            alphaRow.Children.Add(alphaLabel);
+            alphaRow.Children.Add(alphaPercent);
             alphaRow.Children.Add(alpha);
             panel.Children.Add(alphaRow);
         }
@@ -749,6 +885,7 @@ public sealed partial class EditorWindow
             if (gestureStart is not null && !gestureStart.Items.SequenceEqual(items)) Remember(gestureStart);
             gestureStart = null;
             changing = false;
+            FlushToolStyles();
             UpdateButtons();
         }
         void ReadColor()
@@ -823,6 +960,7 @@ public sealed partial class EditorWindow
             hex.Text = Hex(current);
             preview.Background = AnnotationDrawing.Brush(current);
             alpha.Value = current.A / 255d;
+            alphaPercent.Text = $"{(int)Math.Round(current.A / 255d * 100)}%";
             foreach (var (button, color) in swatches)
                 button.Background = color.R == current.R && color.G == current.G && color.B == current.B
                     ? palette.Hover : Brushes.Transparent;

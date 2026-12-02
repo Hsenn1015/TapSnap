@@ -642,15 +642,80 @@ public struct Settings: Codable, Hashable, Sendable {
         public init() {}
     }
 
+    public struct SavedEditorStyle: Codable, Hashable, Sendable {
+        public var color: RGBAColor
+        public var lineWidth: Double
+        public var fontSize: Double
+        public var opacity: Double
+        public var strokeStyle: String
+        public var strokePattern: String
+        public var shapeFill: String
+        public var fillColor: RGBAColor?
+        public var cornerRadius: Double
+        public var arrowHead: String
+        public var textFontFamily: String
+        public var textBold: Bool
+        public var textItalic: Bool
+        public var textUnderlined: Bool
+        public var textStruckThrough: Bool
+        public var textAlignment: String
+        public var textBackground: String
+        public var textBackgroundColor: RGBAColor
+
+        public init(
+            color: RGBAColor, lineWidth: Double, fontSize: Double, opacity: Double,
+            strokeStyle: String, strokePattern: String, shapeFill: String, fillColor: RGBAColor?,
+            cornerRadius: Double, arrowHead: String, textFontFamily: String,
+            textBold: Bool, textItalic: Bool, textUnderlined: Bool, textStruckThrough: Bool,
+            textAlignment: String, textBackground: String, textBackgroundColor: RGBAColor
+        ) {
+            self.color = color
+            self.lineWidth = lineWidth
+            self.fontSize = fontSize
+            self.opacity = opacity
+            self.strokeStyle = strokeStyle
+            self.strokePattern = strokePattern
+            self.shapeFill = shapeFill
+            self.fillColor = fillColor
+            self.cornerRadius = cornerRadius
+            self.arrowHead = arrowHead
+            self.textFontFamily = textFontFamily
+            self.textBold = textBold
+            self.textItalic = textItalic
+            self.textUnderlined = textUnderlined
+            self.textStruckThrough = textStruckThrough
+            self.textAlignment = textAlignment
+            self.textBackground = textBackground
+            self.textBackgroundColor = textBackgroundColor
+        }
+    }
+
     public struct Annotate: Codable, Hashable, Sendable {
         public var defaultColorHex = "#FF3B30"
         public var defaultLineWidth = 3.0
-        public var defaultFontSize = 14.0
+        public var defaultFontSize = 22.0
         public var mosaicBlockSize = 12
         public var autoMosaicDetectsFaces = false
         public var magnifierZoom = 2.0
+        public var lastEditorStyle: SavedEditorStyle?
 
         public init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case defaultColorHex, defaultLineWidth, defaultFontSize, mosaicBlockSize
+            case autoMosaicDetectsFaces, magnifierZoom, lastEditorStyle
+        }
+
+        public init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            defaultColorHex = try values.decodeIfPresent(String.self, forKey: .defaultColorHex) ?? "#FF3B30"
+            defaultLineWidth = try values.decodeIfPresent(Double.self, forKey: .defaultLineWidth) ?? 3.0
+            defaultFontSize = try values.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? 22.0
+            mosaicBlockSize = try values.decodeIfPresent(Int.self, forKey: .mosaicBlockSize) ?? 12
+            autoMosaicDetectsFaces = try values.decodeIfPresent(Bool.self, forKey: .autoMosaicDetectsFaces) ?? false
+            magnifierZoom = try values.decodeIfPresent(Double.self, forKey: .magnifierZoom) ?? 2.0
+            lastEditorStyle = try values.decodeIfPresent(SavedEditorStyle.self, forKey: .lastEditorStyle)
+        }
     }
 
     public struct OCR: Codable, Hashable, Sendable {

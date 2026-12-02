@@ -9,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using ScreenRect = System.Drawing.Rectangle;
 
@@ -48,6 +49,8 @@ public sealed partial class EditorWindow : Window
     private readonly AnnotationStyle defaults;
     private AnnotationStyle privacyAppearance = new() { Mask = MaskStyle.Frosted, BlockSize = 8, Color = Color.FromRgb(70, 86, 108) };
     private Action<string, int, int>? savePrivacyAppearance;
+    private Action<Dictionary<string, SavedToolStyle>>? saveToolStyles;
+    private bool toolStylesDirty;
     private readonly Dictionary<AnnotationTool, AnnotationStyle> styles = new();
     private readonly List<Annotation> items = new();
     private readonly List<PendingRedaction> candidates = new();
@@ -61,6 +64,7 @@ public sealed partial class EditorWindow : Window
     private Popup? stylePopup;
     private TextBox? inline;
     private Annotation? inlineTag;
+    private bool inlineAutoSized;
     private int textIndex = -1;
     private Annotation? dragOriginal;
     private DocumentState? dragBefore;
@@ -231,6 +235,7 @@ public sealed partial class EditorWindow : Window
         {
             noticeTimer?.Stop();
             CloseStylePopup();
+            FlushToolStyles();
         };
         RefreshSurface();
     }
@@ -477,6 +482,116 @@ public sealed partial class EditorWindow : Window
             Math.Clamp(style.BlockSize, 3, 24), style.Color.R << 16 | style.Color.G << 8 | style.Color.B);
     }
 
+    public void ConfigureToolStyles(IReadOnlyDictionary<string, SavedToolStyle>? saved,
+        Action<Dictionary<string, SavedToolStyle>> saveStyles)
+    {
+        saveToolStyles = saveStyles;
+        if (saved is null) return;
+        foreach (var (key, value) in saved)
+        {
+            if (value is null) continue;
+            if (!Enum.TryParse<AnnotationTool>(key, ignoreCase: true, out var kind) || !Enum.IsDefined(kind)) continue;
+            if (kind == AnnotationTool.Privacy) continue;
+            styles[kind] = FromSavedStyle(value);
+        }
+    }
+
+    private void MarkToolStylesDirty(bool persistNow)
+    {
+        toolStylesDirty = true;
+        if (persistNow) FlushToolStyles();
+    }
+
+    private void FlushToolStyles()
+    {
+        if (!toolStylesDirty || saveToolStyles is null) return;
+        toolStylesDirty = false;
+        var snapshot = new Dictionary<string, SavedToolStyle>(styles.Count);
+        foreach (var (kind, style) in styles)
+        {
+            if (kind == AnnotationTool.Privacy) continue;
+            snapshot[kind.ToString()] = ToSavedStyle(style);
+        }
+        saveToolStyles(snapshot);
+    }
+
+    private static uint PackArgb(Color c) =>
+        ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
+
+    private static Color UnpackArgb(uint argb) =>
+        Color.FromArgb((byte)(argb >> 24), (byte)(argb >> 16), (byte)(argb >> 8), (byte)argb);
+
+    private static SavedToolStyle ToSavedStyle(AnnotationStyle s) => new(
+        ColorArgb: PackArgb(s.Color),
+        LineWidth: s.LineWidth,
+        FontSize: s.FontSize,
+        Opacity: s.Opacity,
+        CornerRadius: s.CornerRadius,
+        Pattern: s.Pattern.ToString(),
+        Fill: s.Fill.ToString(),
+        FillColorArgb: s.FillColor is { } fc ? PackArgb(fc) : null,
+        Arrow: s.Arrow.ToString(),
+        FontFamily: string.IsNullOrWhiteSpace(s.FontFamily) ? "Microsoft YaHei UI" : s.FontFamily,
+        Bold: s.Bold,
+        Italic: s.Italic,
+        Underline: s.Underline,
+        Strikethrough: s.Strikethrough,
+        Alignment: s.Alignment.ToString(),
+        TextBackgroundArgb: s.TextBackground is { } tb ? PackArgb(tb) : null,
+        RoundedBackground: s.RoundedBackground,
+        Zoom: s.Zoom,
+        BlockSize: s.BlockSize,
+        Mask: s.Mask?.ToString(),
+        MosaicBlur: s.MosaicBlur,
+        DetectFaces: s.DetectFaces,
+        DetectText: s.DetectText,
+        Number: s.Number.ToString(),
+        NumberOutlined: s.NumberOutlined,
+        Angle: s.Angle,
+        Tiled: s.Tiled,
+        Watermark: s.Watermark.ToString());
+
+    private static AnnotationStyle FromSavedStyle(SavedToolStyle s)
+    {
+        static TEnum ParseEnum<TEnum>(string? raw, TEnum fallback) where TEnum : struct, Enum =>
+            Enum.TryParse(raw, ignoreCase: true, out TEnum parsed) && Enum.IsDefined(parsed) ? parsed : fallback;
+
+        MaskStyle? mask = s.Mask is not null && Enum.TryParse<MaskStyle>(s.Mask, ignoreCase: true, out var parsedMask) && Enum.IsDefined(parsedMask)
+            ? parsedMask : null;
+
+        return new AnnotationStyle
+        {
+            Color = UnpackArgb(s.ColorArgb),
+            LineWidth = Math.Clamp(s.LineWidth, 1, 20),
+            FontSize = Math.Clamp(s.FontSize, 8, 96),
+            Opacity = Math.Clamp(s.Opacity, 0.1, 1.0),
+            CornerRadius = Math.Clamp(s.CornerRadius, 0, 40),
+            Pattern = ParseEnum(s.Pattern, StrokePattern.Solid),
+            Fill = ParseEnum(s.Fill, ShapeFill.Outline),
+            FillColor = s.FillColorArgb is { } fc ? UnpackArgb(fc) : null,
+            Arrow = ParseEnum(s.Arrow, ArrowHead.Solid),
+            FontFamily = string.IsNullOrWhiteSpace(s.FontFamily) ? "Microsoft YaHei UI" : s.FontFamily,
+            Bold = s.Bold,
+            Italic = s.Italic,
+            Underline = s.Underline,
+            Strikethrough = s.Strikethrough,
+            Alignment = ParseEnum(s.Alignment, TextAlignment.Left),
+            TextBackground = s.TextBackgroundArgb is { } tb ? UnpackArgb(tb) : null,
+            RoundedBackground = s.RoundedBackground,
+            Zoom = Math.Clamp(s.Zoom, 1.5, 6),
+            BlockSize = Math.Clamp(s.BlockSize, 3, 40),
+            Mask = mask,
+            MosaicBlur = s.MosaicBlur,
+            DetectFaces = s.DetectFaces,
+            DetectText = s.DetectText,
+            Number = ParseEnum(s.Number, NumberStyle.Arabic),
+            NumberOutlined = s.NumberOutlined,
+            Angle = Math.Clamp(s.Angle, -90, 90),
+            Tiled = s.Tiled,
+            Watermark = ParseEnum(s.Watermark, WatermarkContent.Text)
+        };
+    }
+
     public void RegisterMosaicDetection(Func<BitmapSource, bool, bool, Task<IReadOnlyList<Rect>>> detect) =>
         detectMosaic = detect;
 
@@ -640,7 +755,7 @@ public sealed partial class EditorWindow : Window
         {
             AnnotationTool.Privacy => privacyAppearance,
             AnnotationTool.Highlight => defaults with { Color = Color.FromRgb(255, 204, 0), LineWidth = 6 },
-            AnnotationTool.Text => defaults with { Bold = true },
+            AnnotationTool.Text => defaults with { FontSize = Math.Max(22, defaults.FontSize), Bold = true, Alignment = TextAlignment.Center },
             AnnotationTool.Watermark => defaults with { Color = Colors.White, FontSize = 24, Opacity = 0.6 },
             AnnotationTool.Number => defaults with { Bold = true },
             _ => defaults
@@ -781,6 +896,7 @@ public sealed partial class EditorWindow : Window
         }
         RefreshSurface();
         if (resizeHandle is AnnotationHandle dragging) canvas.Cursor = dragging.RotationFreeCursor;
+        else if (dragOriginal is not null) canvas.Cursor = Cursors.SizeAll;
         else if (tool == AnnotationTool.Crop)
         {
             if (originalCrop.HasValue) canvas.Cursor = Cursors.SizeAll;
@@ -794,6 +910,9 @@ public sealed partial class EditorWindow : Window
         else if (selected >= 0 && items[selected].Tool != AnnotationTool.Number &&
             canvas.HitHandle(items[selected], point) is AnnotationHandle hovered)
             canvas.Cursor = hovered.RotationFreeCursor;
+        else if (start is null && tool != AnnotationTool.Eraser &&
+            HitIndex(point) is int over && over >= 0 && (tool != AnnotationTool.Privacy || items[over].IsPrivacyMask))
+            canvas.Cursor = Cursors.SizeAll;
     }
 
     private void CanvasUp(object sender, MouseButtonEventArgs args)
@@ -830,12 +949,19 @@ public sealed partial class EditorWindow : Window
         {
             AnnotationTool kind = tool.Value;
             AnnotationStyle style = CurrentStyle(kind);
-            Rect bounds = dragged ? new Rect(down, point) : new Rect(down, new Size(220, Math.Max(40, style.FontSize * 2.2)));
+            var (padX, padY) = AnnotationDrawing.TextPadding(style.FontSize);
+            double initWidth = Math.Max(108, style.FontSize * 5.2 + padX * 2);
+            double initHeight = Math.Max(34, style.FontSize * 1.45 + padY * 2);
+            Rect bounds = dragged
+                ? new Rect(down, point)
+                : new Rect(new Point(Math.Max(canvas.ImageRect.Left, down.X - initWidth * 0.15),
+                                     Math.Max(canvas.ImageRect.Top, down.Y - initHeight / 2)),
+                           new Size(initWidth, initHeight));
             bounds = Rect.Intersect(bounds, canvas.ImageRect);
             if (IsArea(bounds))
             {
                 var mark = FromRect(kind, bounds, style) with { CapturedAt = CapturedAt };
-                if (kind == AnnotationTool.Text || style.Watermark == WatermarkContent.Text) BeginText(mark, -1);
+                if (kind == AnnotationTool.Text || style.Watermark == WatermarkContent.Text) BeginText(mark, -1, autoSized: !dragged);
                 else if (style.Watermark != WatermarkContent.Image || style.Logo != null) Add(mark);
                 else if (Images.OpenImage(pngOnly: true) is { } logo)
                 {
@@ -889,6 +1015,7 @@ public sealed partial class EditorWindow : Window
         dragBefore = Snapshot();
         resizeHandle = handle;
         draft = null;
+        canvas.Cursor = handle?.RotationFreeCursor ?? Cursors.SizeAll;
         canvas.CaptureMouse();
     }
 
@@ -1106,19 +1233,21 @@ public sealed partial class EditorWindow : Window
         return true;
     }
 
-    private void BeginText(Annotation item, int index)
+    private void BeginText(Annotation item, int index, bool autoSized = false)
     {
         inlineTag = item;
+        inlineAutoSized = autoSized;
         textIndex = index;
         var input = new TextBox
         {
             Text = item.Text,
             AcceptsReturn = true,
             TextWrapping = TextWrapping.Wrap,
-            BorderThickness = new Thickness(1),
-            Padding = new Thickness(3, 1, 3, 1),
-            BorderBrush = AnnotationDrawing.Brush(Color.FromRgb(60, 146, 255)),
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            BorderThickness = new Thickness(1.25),
+            VerticalContentAlignment = VerticalAlignment.Center,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            Template = InlineTextTemplate()
         };
         AutomationProperties.SetName(input, "文字标注");
         bool composing = false;
@@ -1128,6 +1257,7 @@ public sealed partial class EditorWindow : Window
             composing = args.TextComposition.CompositionText.Length > 0 || args.TextComposition.SystemCompositionText.Length > 0);
         TextCompositionManager.AddPreviewTextInputHandler(input, (_, _) => composing = false);
         input.LostKeyboardFocus += (_, _) => composing = false;
+        input.TextChanged += (_, _) => UpdateInlineAutoBounds();
         input.PreviewKeyDown += (_, args) =>
         {
             if (composing || args.Key == Key.ImeProcessed) return;
@@ -1144,6 +1274,48 @@ public sealed partial class EditorWindow : Window
         RefreshSurface();
     }
 
+    private static ControlTemplate InlineTextTemplate()
+    {
+        var border = new FrameworkElementFactory(typeof(Border)) { Name = "InlineShell" };
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+        border.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(Control.BackgroundProperty));
+        border.SetValue(Border.BorderBrushProperty, new TemplateBindingExtension(Control.BorderBrushProperty));
+        border.SetValue(Border.BorderThicknessProperty, new TemplateBindingExtension(Control.BorderThicknessProperty));
+        border.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+        border.SetValue(UIElement.EffectProperty, new DropShadowEffect
+        {
+            Color = Colors.Black,
+            BlurRadius = 12,
+            ShadowDepth = 2,
+            Direction = 270,
+            Opacity = 0.16
+        });
+        var host = new FrameworkElementFactory(typeof(ScrollViewer)) { Name = "PART_ContentHost" };
+        host.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        border.AppendChild(host);
+        return new ControlTemplate(typeof(TextBox)) { VisualTree = border };
+    }
+
+    private void UpdateInlineAutoBounds()
+    {
+        if (!inlineAutoSized || inline is not TextBox input || inlineTag is not Annotation item) return;
+        Rect bounds = item.Bounds;
+        var (padX, padY) = AnnotationDrawing.TextPadding(item.Style.FontSize);
+        double maxImageW = Math.Max(108, canvas.ImageRect.Right - bounds.X);
+        string sample = string.IsNullOrEmpty(input.Text) ? "输入文字" : input.Text;
+        var measured = AnnotationDrawing.MeasureText(item, sample, Brushes.Black, Math.Max(20, maxImageW - padX * 2));
+        double desiredW = Math.Clamp(measured.WidthIncludingTrailingWhitespace + padX * 2 + 12,
+            Math.Max(108, item.Style.FontSize * 4.5 + padX * 2), maxImageW);
+        double desiredH = Math.Clamp(measured.Height + padY * 2 + 4,
+            Math.Max(34, item.Style.FontSize * 1.45 + padY * 2), Math.Max(34, canvas.ImageRect.Bottom - bounds.Y));
+        Rect next = new(bounds.X, bounds.Y, desiredW, desiredH);
+        if (Math.Abs(next.Width - bounds.Width) > 1 || Math.Abs(next.Height - bounds.Height) > 1)
+        {
+            inlineTag = FromRect(item.Tool, next, item.Style) with { Text = item.Text, CapturedAt = item.CapturedAt };
+            PositionTextBox();
+        }
+    }
+
     private void PositionTextBox()
     {
         if (inline is not TextBox input || inlineTag is not Annotation item) return;
@@ -1151,10 +1323,13 @@ public sealed partial class EditorWindow : Window
         Point topLeft = canvas.ToWindow(bounds.TopLeft);
         Canvas.SetLeft(input, topLeft.X);
         Canvas.SetTop(input, topLeft.Y);
-        input.Width = Math.Max(36, bounds.Width * canvas.Scale);
-        input.MinHeight = bounds.Height * canvas.Scale;
+        var (padX, padY) = AnnotationDrawing.TextPadding(item.Style.FontSize);
+        input.Padding = new Thickness(Math.Max(5, padX * canvas.Scale), Math.Max(3, padY * canvas.Scale),
+            Math.Max(5, padX * canvas.Scale), Math.Max(3, padY * canvas.Scale));
+        input.Width = Math.Max(48, bounds.Width * canvas.Scale);
+        input.MinHeight = Math.Max(28, bounds.Height * canvas.Scale);
         input.MaxHeight = Math.Max(input.MinHeight, canvas.ActualHeight - topLeft.Y);
-        input.FontSize = Math.Max(8, item.Style.FontSize * canvas.Scale);
+        input.FontSize = Math.Max(10, item.Style.FontSize * canvas.Scale);
         input.FontFamily = new FontFamily(item.Style.FontFamily);
         input.FontWeight = item.Style.Bold ? FontWeights.Bold : FontWeights.Normal;
         input.FontStyle = item.Style.Italic ? FontStyles.Italic : FontStyles.Normal;
@@ -1163,24 +1338,46 @@ public sealed partial class EditorWindow : Window
         if (item.Style.Strikethrough) decorations.Add(TextDecorations.Strikethrough);
         input.TextDecorations = decorations;
         input.TextAlignment = item.Style.Alignment;
-        input.Foreground = AnnotationDrawing.Brush(item.Style.Color);
-        input.Background = item.Style.TextBackground is Color bg ? AnnotationDrawing.Brush(bg) : AnnotationDrawing.Brush(Colors.White, 0.8);
+        input.VerticalContentAlignment = VerticalAlignment.Center;
+        var ink = AnnotationDrawing.Brush(item.Style.Color);
+        input.Foreground = ink;
+        input.CaretBrush = ink;
+        byte inkLuma = (byte)((item.Style.Color.R * 299 + item.Style.Color.G * 587 + item.Style.Color.B * 114) / 1000);
+        input.Background = item.Style.TextBackground is Color bg
+            ? AnnotationDrawing.Brush(bg)
+            : AnnotationDrawing.Brush(inkLuma > 185 ? Color.FromRgb(24, 28, 36) : Colors.White, 0.72);
+        input.BorderBrush = AnnotationDrawing.Brush(Color.FromArgb(190, 59, 130, 246));
     }
 
     private void FinishText(bool save)
     {
         if (inline is not TextBox input || inlineTag is not Annotation item) return;
         int index = textIndex;
+        bool wasAutoSized = inlineAutoSized;
         inline = null;
         inlineTag = null;
+        inlineAutoSized = false;
         textIndex = -1;
         textLayer.Children.Remove(input);
         textLayer.IsHitTestVisible = false;
-        if (save && !string.IsNullOrWhiteSpace(input.Text) && (index < 0 || item.Text != input.Text))
+        if (save && !string.IsNullOrWhiteSpace(input.Text) && (index < 0 || item.Text != input.Text || item.Style != items[index].Style))
         {
-            double height = Math.Max(item.Bounds.Height, input.ExtentHeight / canvas.Scale + 6);
+            var (padX, padY) = AnnotationDrawing.TextPadding(item.Style.FontSize);
             Rect bounds = item.Bounds;
-            bounds.Height = Math.Min(height, canvas.ImageRect.Bottom - bounds.Y);
+            double maxW = Math.Max(20, canvas.ImageRect.Right - bounds.X);
+            var measured = AnnotationDrawing.MeasureText(item, input.Text, Brushes.Black,
+                Math.Max(20, (wasAutoSized ? maxW : bounds.Width) - padX * 2));
+            if (wasAutoSized)
+            {
+                bounds.Width = Math.Clamp(measured.WidthIncludingTrailingWhitespace + padX * 2 + 4, 24, maxW);
+                bounds.Height = Math.Clamp(measured.Height + padY * 2 + 2, item.Style.FontSize * 1.3 + padY * 2,
+                    Math.Max(24, canvas.ImageRect.Bottom - bounds.Y));
+            }
+            else
+            {
+                double height = Math.Max(bounds.Height, measured.Height + padY * 2 + 2);
+                bounds.Height = Math.Min(height, canvas.ImageRect.Bottom - bounds.Y);
+            }
             Annotation edited = FromRect(item.Tool, bounds, item.Style) with { Text = input.Text, CapturedAt = item.CapturedAt };
             if (index < 0) Add(edited);
             else { Remember(); items[index] = edited; }

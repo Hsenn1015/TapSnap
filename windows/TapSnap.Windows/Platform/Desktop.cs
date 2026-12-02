@@ -170,6 +170,26 @@ internal static class Desktop
             throw new Win32Exception(Marshal.GetLastWin32Error());
     }
 
+    /// <summary>将窗口提到普通窗口 Z-order 最顶层并激活，避免被已有编辑器窗口或刚关闭的选区覆盖层抢走层级。</summary>
+    public static void BringToFront(Window window)
+    {
+        if (!window.IsVisible) return;
+        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        IntPtr handle = new WindowInteropHelper(window).EnsureHandle();
+        const uint flags = 0x0001 | 0x0002; // SWP_NOSIZE | SWP_NOMOVE
+        if (window.Topmost)
+        {
+            SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0, flags);
+        }
+        else
+        {
+            SetWindowPos(handle, new IntPtr(-1), 0, 0, 0, 0, flags); // HWND_TOPMOST
+            SetWindowPos(handle, new IntPtr(-2), 0, 0, 0, 0, flags); // HWND_NOTOPMOST（稳居普通窗口最顶层）
+        }
+        SetForegroundWindow(handle);
+        window.Activate();
+    }
+
     public static double ScaleForMonitor(Rectangle bounds)
     {
         var monitor = MonitorFromPoint(new Point(bounds.X + 1, bounds.Y + 1), 2);
@@ -243,6 +263,8 @@ internal static class Desktop
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr window, IntPtr relative, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")]
     private static extern bool SetWindowDisplayAffinity(IntPtr window, uint affinity);
     [DllImport("user32.dll")]

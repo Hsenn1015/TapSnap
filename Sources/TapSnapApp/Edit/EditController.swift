@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import Foundation
 import TapSnapActionsBar
+import TapSnapConfig
 import TapSnapCore
 import TapSnapImageIO
 import TapSnapOCR
@@ -33,10 +34,16 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     private var textEditingOriginal: TextEditingState?
     private var textEditingIsNew = false
     @Published var style: EditItemStyle {
-        didSet { applyAppearance(previousStyle: oldValue, previousOptions: toolOptions) }
+        didSet {
+            applyAppearance(previousStyle: oldValue, previousOptions: toolOptions)
+            rememberEditorStyleIfNeeded()
+        }
     }
     @Published var toolOptions: EditToolOptions {
-        didSet { applyAppearance(previousStyle: style, previousOptions: oldValue) }
+        didSet {
+            applyAppearance(previousStyle: style, previousOptions: oldValue)
+            rememberEditorStyleIfNeeded()
+        }
     }
     /// 马赛克工具是否自动识别人脸。
     @Published var mosaicAutoDetect: Bool
@@ -60,6 +67,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     private var manuallyReviewedOutput = false
     let reviewedAction: ActionKind?
     private var syncingAppearance = false
+    private var stylePersistPending = false
     private var styleAdjustment: (item: any EditItem, original: AppearanceState)?
     private var mosaicTasks: [UUID: Task<Void, Never>] = [:]
     /// 用户手动指定的下一次落点序号；nil 时按画布已有最大序号 + 1 自动递增。
@@ -80,6 +88,16 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         options.mosaicBlockSize = environment.config.settings.annotate.mosaicBlockSize
         options.magnifierZoom = environment.config.settings.annotate.magnifierZoom
         options.privacyAppearance = environment.config.settings.privacy.appearance
+        if let saved = environment.config.settings.annotate.lastEditorStyle {
+            switch saved.arrowHead {
+            case "hollow": options.arrowHead = .hollow
+            case "simple": options.arrowHead = .simple
+            default: options.arrowHead = .filled
+            }
+            if let bg = TextItem.BackgroundStyle(rawValue: saved.textBackground) {
+                options.textBackground = bg
+            }
+        }
         self.toolOptions = options
         self.captureRect = captureRect
         self.captureScreen = captureScreen
@@ -279,6 +297,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     func close() {
         requestFinishTextEditing()
+        flushPendingEditorStyle()
         privacy.cancel()
         cancelMosaicDetection()
         removeKeyMonitor()
@@ -288,6 +307,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         requestFinishTextEditing()
+        flushPendingEditorStyle()
         privacy.cancel()
         cancelMosaicDetection()
         removeKeyMonitor()
@@ -686,6 +706,73 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
                   AppearanceState(adjustment.item, options: toolOptions) != adjustment.original else { return }
             registerAppearanceUndo(adjustment.item, state: adjustment.original)
             updateUndoState()
+            flushPendingEditorStyle()
+        }
+    }
+
+    private func rememberEditorStyleIfNeeded() {
+        guard !syncingAppearance else { return }
+        if styleAdjustment != nil {
+            stylePersistPending = true
+            return
+        }
+        persistCurrentEditorStyle()
+    }
+
+    private func flushPendingEditorStyle() {
+        guard stylePersistPending else { return }
+        stylePersistPending = false
+        persistCurrentEditorStyle()
+    }
+
+    private func persistCurrentEditorStyle() {
+        let strokeStyleStr = style.strokeStyle == .handDrawn ? "handDrawn" : "standard"
+        let strokePatternStr: String
+        switch style.strokePattern {
+        case .solid: strokePatternStr = "solid"
+        case .dashed: strokePatternStr = "dashed"
+        case .dotted: strokePatternStr = "dotted"
+        }
+        let shapeFillStr: String
+        switch style.shapeFill {
+        case .outline: shapeFillStr = "outline"
+        case .fill: shapeFillStr = "fill"
+        case .fillAndOutline: shapeFillStr = "fillAndOutline"
+        }
+        let arrowHeadStr: String
+        switch toolOptions.arrowHead {
+        case .filled: arrowHeadStr = "filled"
+        case .hollow: arrowHeadStr = "hollow"
+        case .simple: arrowHeadStr = "simple"
+        }
+        let alignStr: String
+        switch style.textFormat.alignment {
+        case .center: alignStr = "center"
+        case .right: alignStr = "right"
+        default: alignStr = "left"
+        }
+        let snapshot = TapSnapConfig.Settings.SavedEditorStyle(
+            color: style.color,
+            lineWidth: Double(style.lineWidth),
+            fontSize: Double(style.fontSize),
+            opacity: style.opacity,
+            strokeStyle: strokeStyleStr,
+            strokePattern: strokePatternStr,
+            shapeFill: shapeFillStr,
+            fillColor: style.fillColor,
+            cornerRadius: Double(style.cornerRadius),
+            arrowHead: arrowHeadStr,
+            textFontFamily: style.textFormat.fontFamily,
+            textBold: style.textFormat.isBold,
+            textItalic: style.textFormat.isItalic,
+            textUnderlined: style.textFormat.isUnderlined,
+            textStruckThrough: style.textFormat.isStruckThrough,
+            textAlignment: alignStr,
+            textBackground: toolOptions.textBackground.rawValue,
+            textBackgroundColor: style.textBackgroundColor
+        )
+        if environment.config.settings.annotate.lastEditorStyle != snapshot {
+            environment.config.update { $0.annotate.lastEditorStyle = snapshot }
         }
     }
 

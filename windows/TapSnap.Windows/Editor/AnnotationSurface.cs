@@ -151,7 +151,10 @@ internal sealed class AnnotationSurface : FrameworkElement
 
     internal AnnotationHandle? HitHandle(Rect bounds, Point point)
     {
-        double tolerance = 7 / Scale;
+        double baseTol = 6.5 / Scale;
+        double minSide = Math.Min(bounds.Width, bounds.Height);
+        // 避免矮小的文本框中间区域被上下缩放手柄吞掉，留出充足的拖动移动热区。
+        double tolerance = minSide > 0 ? Math.Max(3.5 / Scale, Math.Min(baseTol, minSide * 0.24)) : baseTol;
         return Handles.Select(handle => (Handle: handle, Distance: (handle.Position(bounds) - point).Length))
             .Where(item => item.Distance <= tolerance).OrderBy(item => item.Distance)
             .Select(item => (AnnotationHandle?)item.Handle).FirstOrDefault();

@@ -120,12 +120,15 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     var onClose: (() -> Void)?
 
     private static let gifSpeedOptions: [(speed: Double, label: String)] = [
+        (0.25, "0.25×（极慢）"),
         (0.5, "0.5×（慢放）"),
         (0.75, "0.75×"),
         (1.0, "1×（原速）"),
         (1.25, "1.25×"),
         (1.5, "1.5×"),
         (2.0, "2×（快放）"),
+        (3.0, "3×"),
+        (4.0, "4×（极快）"),
     ]
 
     init(videoURL: URL, theme: Theme, pasteboard: NSPasteboard = .general, edits: RecordingPreviewEdits = .init()) {

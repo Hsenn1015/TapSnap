@@ -280,20 +280,35 @@ internal static class AnnotationDrawing
         return formatted;
     }
 
+    internal static FormattedText MeasureText(Annotation item, string value, Brush ink, double maxWidth)
+    {
+        FormattedText formatted = Text(item, value, ink);
+        formatted.MaxTextWidth = Math.Max(1, maxWidth);
+        return formatted;
+    }
+
+    internal static (double PadX, double PadY) TextPadding(double fontSize) =>
+        (Math.Clamp(fontSize * 0.35, 6, 14), Math.Clamp(fontSize * 0.22, 3, 10));
+
     private static void DrawText(DrawingContext context, Annotation item, Brush ink)
     {
         Rect bounds = item.Bounds;
+        var (padX, padY) = TextPadding(item.Style.FontSize);
         Brush? background = item.Style.TextBackground is Color color ? Brush(color) : null;
         if (background is not null)
         {
-            if (item.Style.RoundedBackground) context.DrawRoundedRectangle(background, null, bounds, 6, 6);
-            else context.DrawRectangle(background, null, bounds);
+            double radius = item.Style.RoundedBackground ? Math.Clamp(item.Style.FontSize * 0.36, 7, 14) : 0;
+            byte luma = (byte)((color.R * 299 + color.G * 587 + color.B * 114) / 1000);
+            var border = new Pen(Brush(luma > 140 ? Color.FromArgb(38, 15, 23, 42) : Color.FromArgb(48, 255, 255, 255)), 1);
+            if (radius > 0) context.DrawRoundedRectangle(background, border, bounds, radius, radius);
+            else context.DrawRectangle(background, border, bounds);
         }
         FormattedText text = Text(item, item.Text, ink);
-        text.MaxTextWidth = Math.Max(1, bounds.Width - 8);
-        text.MaxTextHeight = Math.Max(item.Style.FontSize * 1.2, bounds.Height - 4);
+        text.MaxTextWidth = Math.Max(1, bounds.Width - padX * 2);
+        text.MaxTextHeight = Math.Max(item.Style.FontSize * 1.25, bounds.Height - padY * 2);
+        double textY = bounds.Y + Math.Max(padY, (bounds.Height - text.Height) / 2);
         context.PushClip(new RectangleGeometry(bounds));
-        context.DrawText(text, new Point(bounds.X + 4, bounds.Y + 2));
+        context.DrawText(text, new Point(bounds.X + padX, textY));
         context.Pop();
     }
 
