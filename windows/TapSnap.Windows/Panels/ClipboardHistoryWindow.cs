@@ -271,6 +271,10 @@ internal sealed class ClipboardHistoryWindow : Window
     private bool pinnedOnly;
     private bool autoHideOnDeactivate;
     private bool confirmClear;
+    private Guid? previewEntryId;
+    private double previewZoom = 1.0;
+    private double previewPanX;
+    private double previewPanY;
     private string searchQuery = "";
     private Guid? selectedId;
     private List<ClipboardEntry> currentVisible = [];
@@ -1225,22 +1229,14 @@ internal sealed class ClipboardHistoryWindow : Window
         // 中间预览区
         if (fullImage != null)
         {
-            container.Children.Add(new Border
+            if (previewEntryId != entry.Id)
             {
-                CornerRadius = new CornerRadius(10),
-                Background = checkerboardBrush,
-                BorderBrush = palette.Border,
-                BorderThickness = new Thickness(1),
-                Padding = new Thickness(10),
-                ClipToBounds = true,
-                Child = new Image
-                {
-                    Source = fullImage,
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = HorizontalAlignment.Center,
-                    VerticalAlignment = VerticalAlignment.Center
-                }
-            });
+                previewEntryId = entry.Id;
+                previewZoom = 1.0;
+                previewPanX = 0;
+                previewPanY = 0;
+            }
+            container.Children.Add(BuildZoomableImagePreview(fullImage));
         }
         else
         {
@@ -1269,6 +1265,253 @@ internal sealed class ClipboardHistoryWindow : Window
         }
 
         detailHost.Child = container;
+    }
+
+    private Border BuildZoomableImagePreview(BitmapSource fullImage)
+    {
+        const double minZoom = 0.5;
+        const double maxZoom = 10.0;
+
+        var scaleTransform = new ScaleTransform(previewZoom, previewZoom);
+        var translateTransform = new TranslateTransform(previewPanX, previewPanY);
+        var transforms = new TransformGroup();
+        transforms.Children.Add(scaleTransform);
+        transforms.Children.Add(translateTransform);
+
+        var image = new Image
+        {
+            Source = fullImage,
+            Stretch = Stretch.Uniform,
+            Margin = new Thickness(10),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            RenderTransformOrigin = new Point(0.5, 0.5),
+            RenderTransform = transforms
+        };
+        RenderOptions.SetBitmapScalingMode(image, previewZoom > 4.0 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+
+        var viewport = new Grid
+        {
+            Background = Brushes.Transparent,
+            ClipToBounds = true
+        };
+        viewport.Children.Add(image);
+
+        var percentText = new TextBlock
+        {
+            Text = $"{Math.Round(previewZoom * 100):0}%",
+            FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold,
+            FontFamily = new FontFamily("Consolas"),
+            Foreground = Math.Abs(previewZoom - 1.0) > 0.01 ? accentBrush : palette.Foreground,
+            VerticalAlignment = VerticalAlignment.Center,
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+
+        Button ZoomHudButton(string glyph, string tip, Action click)
+        {
+            var btn = new Button
+            {
+                Width = 22,
+                Height = 22,
+                MinWidth = 0,
+                MinHeight = 0,
+                Padding = new Thickness(0),
+                Cursor = Cursors.Hand,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = palette.Foreground,
+                Content = new TextBlock
+                {
+                    Text = glyph,
+                    FontSize = 13,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = palette.Foreground,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(0, -1, 0, 0)
+                },
+                ToolTip = tip,
+                Template = RoundedButton(HorizontalAlignment.Center, 5)
+            };
+            btn.Click += (_, e) => { e.Handled = true; click(); };
+            return btn;
+        }
+
+        void ClampPan()
+        {
+            double availW = Math.Max(1, viewport.ActualWidth - 20);
+            double availH = Math.Max(1, viewport.ActualHeight - 20);
+            double fit = Math.Min(availW / Math.Max(1, fullImage.PixelWidth), availH / Math.Max(1, fullImage.PixelHeight));
+            double scaledW = fullImage.PixelWidth * fit * previewZoom;
+            double scaledH = fullImage.PixelHeight * fit * previewZoom;
+            double maxX = Math.Max(0, (scaledW - viewport.ActualWidth + 20) / 2);
+            double maxY = Math.Max(0, (scaledH - viewport.ActualHeight + 20) / 2);
+            previewPanX = Math.Clamp(previewPanX, -maxX, maxX);
+            previewPanY = Math.Clamp(previewPanY, -maxY, maxY);
+        }
+
+        void SyncVisual()
+        {
+            ClampPan();
+            scaleTransform.ScaleX = previewZoom;
+            scaleTransform.ScaleY = previewZoom;
+            translateTransform.X = previewPanX;
+            translateTransform.Y = previewPanY;
+            RenderOptions.SetBitmapScalingMode(image, previewZoom > 4.0 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.HighQuality);
+            percentText.Text = $"{Math.Round(previewZoom * 100):0}%";
+            percentText.Foreground = Math.Abs(previewZoom - 1.0) > 0.01 ? accentBrush : palette.Foreground;
+            viewport.Cursor = previewZoom > 1.01 ? Cursors.Hand : Cursors.Arrow;
+        }
+
+        void ApplyZoom(double candidate, Point anchor)
+        {
+            double oldZoom = previewZoom;
+            double nextZoom = Math.Clamp(candidate, minZoom, maxZoom);
+            if (Math.Abs(nextZoom - oldZoom) <= 0.0005) return;
+            double ratio = nextZoom / oldZoom;
+            double cx = viewport.ActualWidth / 2;
+            double cy = viewport.ActualHeight / 2;
+            previewPanX = (anchor.X - cx) * (1 - ratio) + previewPanX * ratio;
+            previewPanY = (anchor.Y - cy) * (1 - ratio) + previewPanY * ratio;
+            previewZoom = nextZoom;
+            SyncVisual();
+        }
+
+        void StepZoom(double factor)
+        {
+            double next = Math.Clamp(previewZoom * factor, minZoom, maxZoom);
+            if (Math.Abs(next - 1.0) < 0.06)
+            {
+                previewZoom = 1.0;
+                previewPanX = 0;
+                previewPanY = 0;
+                SyncVisual();
+            }
+            else
+            {
+                ApplyZoom(next, new Point(viewport.ActualWidth / 2, viewport.ActualHeight / 2));
+            }
+        }
+
+        var resetBtn = new Button
+        {
+            MinWidth = 42,
+            Height = 22,
+            MinHeight = 0,
+            Padding = new Thickness(4, 0, 4, 0),
+            Cursor = Cursors.Hand,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Content = percentText,
+            ToolTip = "点击复位为适配大小 · 滚轮缩放 · 拖动平移 · 双击放大/复位",
+            Template = RoundedButton(HorizontalAlignment.Center, 5)
+        };
+        resetBtn.Click += (_, e) =>
+        {
+            e.Handled = true;
+            previewZoom = 1.0;
+            previewPanX = 0;
+            previewPanY = 0;
+            SyncVisual();
+        };
+
+        var hudStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        hudStack.Children.Add(ZoomHudButton("−", "缩小", () => StepZoom(1.0 / 1.25)));
+        hudStack.Children.Add(resetBtn);
+        hudStack.Children.Add(ZoomHudButton("+", "放大", () => StepZoom(1.25)));
+
+        var hudBg = palette.Panel is SolidColorBrush panelSolid
+            ? new SolidColorBrush(Color.FromArgb(232, panelSolid.Color.R, panelSolid.Color.G, panelSolid.Color.B))
+            : palette.Panel;
+        var hud = new Border
+        {
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 8, 8),
+            Padding = new Thickness(3, 2, 3, 2),
+            CornerRadius = new CornerRadius(8),
+            Background = hudBg,
+            BorderBrush = palette.Border,
+            BorderThickness = new Thickness(1),
+            Child = hudStack,
+            Effect = new DropShadowEffect { Color = Colors.Black, BlurRadius = 8, ShadowDepth = 2, Opacity = 0.24 }
+        };
+
+        bool isPanning = false;
+        Point dragStart = default;
+        double startPanX = 0;
+        double startPanY = 0;
+
+        viewport.PreviewMouseWheel += (_, e) =>
+        {
+            double steps = e.Delta / 120.0;
+            double factor = Math.Pow(1.18, steps);
+            ApplyZoom(previewZoom * factor, e.GetPosition(viewport));
+            e.Handled = true;
+        };
+
+        viewport.MouseLeftButtonDown += (_, e) =>
+        {
+            var p = e.GetPosition(viewport);
+            if (e.ClickCount >= 2)
+            {
+                if (previewZoom <= 1.05)
+                    ApplyZoom(2.0, p);
+                else
+                {
+                    previewZoom = 1.0;
+                    previewPanX = 0;
+                    previewPanY = 0;
+                    SyncVisual();
+                }
+                e.Handled = true;
+                return;
+            }
+            if (previewZoom > 1.01)
+            {
+                isPanning = true;
+                dragStart = p;
+                startPanX = previewPanX;
+                startPanY = previewPanY;
+                viewport.CaptureMouse();
+                viewport.Cursor = Cursors.SizeAll;
+                e.Handled = true;
+            }
+        };
+
+        viewport.MouseMove += (_, e) =>
+        {
+            if (!isPanning) return;
+            var p = e.GetPosition(viewport);
+            previewPanX = startPanX + (p.X - dragStart.X);
+            previewPanY = startPanY + (p.Y - dragStart.Y);
+            SyncVisual();
+        };
+
+        viewport.MouseLeftButtonUp += (_, _) =>
+        {
+            if (!isPanning) return;
+            isPanning = false;
+            if (viewport.IsMouseCaptured) viewport.ReleaseMouseCapture();
+            viewport.Cursor = previewZoom > 1.01 ? Cursors.Hand : Cursors.Arrow;
+        };
+
+        viewport.SizeChanged += (_, _) => SyncVisual();
+
+        var wrapper = new Grid();
+        wrapper.Children.Add(viewport);
+        wrapper.Children.Add(hud);
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            Background = checkerboardBrush,
+            BorderBrush = palette.Border,
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true,
+            Child = wrapper
+        };
     }
 
     private void AttachResizeThumbs(Grid root)

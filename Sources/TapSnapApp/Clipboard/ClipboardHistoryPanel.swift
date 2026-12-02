@@ -670,19 +670,12 @@ struct ClipboardHistoryView: View {
                 Group {
                     switch entry.content {
                     case .image(let img):
-                        ZStack {
-                            CheckerboardBackdrop(isDark: theme.isDark)
-                            Image(decorative: img, scale: 1)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .padding(10)
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(theme.token(.border), lineWidth: 1)
-                        }
+                        ZoomableImagePreview(
+                            entryID: entry.id,
+                            image: img,
+                            theme: theme,
+                            accent: accentColor
+                        )
                     case .text(let text):
                         ScrollView {
                             Text(text)
@@ -1014,6 +1007,315 @@ private struct HistoryListRow: View {
         }
         .buttonStyle(.plain)
         .help(help)
+    }
+}
+
+/// 剪贴板历史右侧支持滚轮/双指缩放、拖拽平移与双击复位的图片预览组件。
+private struct ZoomableImagePreview: View {
+    let entryID: UUID
+    let image: CGImage
+    let theme: Theme
+    let accent: Color
+
+    @State private var zoom: CGFloat = 1.0
+    @State private var pan: CGSize = .zero
+
+    private static let minZoom: CGFloat = 0.5
+    private static let maxZoom: CGFloat = 10.0
+
+    var body: some View {
+        ZStack(alignment: .bottomTrailing) {
+            CheckerboardBackdrop(isDark: theme.isDark)
+
+            ZoomableImageCanvas(image: image, zoom: $zoom, pan: $pan)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            zoomHUD
+                .padding(8)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(theme.token(.border), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .onChange(of: entryID) { _, _ in
+            zoom = 1.0
+            pan = .zero
+        }
+    }
+
+    private var zoomHUD: some View {
+        let isZoomed = abs(zoom - 1.0) > 0.01
+        let percent = Int((zoom * 100).rounded())
+        return HStack(spacing: 2) {
+            hudButton(icon: "minus", help: "缩小") {
+                stepZoom(by: 1.0 / 1.25)
+            }
+            .disabled(zoom <= Self.minZoom + 0.005)
+
+            Button {
+                zoom = 1.0
+                pan = .zero
+            } label: {
+                Text("\(percent)%")
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(isZoomed ? accent : theme.token(.foreground).opacity(0.9))
+                    .frame(minWidth: 40, minHeight: 22)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("点击复位为适配大小 · 滚轮/双指缩放 · 拖动平移 · 双击放大/复位")
+
+            hudButton(icon: "plus", help: "放大") {
+                stepZoom(by: 1.25)
+            }
+            .disabled(zoom >= Self.maxZoom - 0.005)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .background(
+            theme.token(.popover).opacity(theme.isDark ? 0.88 : 0.92),
+            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(theme.token(.border), lineWidth: 1)
+                .allowsHitTesting(false)
+        }
+        .shadow(color: .black.opacity(theme.isDark ? 0.35 : 0.12), radius: 6, y: 2)
+    }
+
+    private func hudButton(icon: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(theme.token(.foreground).opacity(0.86))
+                .frame(width: 22, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(help)
+    }
+
+    private func stepZoom(by factor: CGFloat) {
+        let next = min(Self.maxZoom, max(Self.minZoom, zoom * factor))
+        if abs(next - 1.0) < 0.06 {
+            zoom = 1.0
+            pan = .zero
+        } else {
+            let ratio = next / max(0.01, zoom)
+            zoom = next
+            pan = CGSize(width: pan.width * ratio, height: pan.height * ratio)
+        }
+    }
+}
+
+private struct ZoomableImageCanvas: NSViewRepresentable {
+    let image: CGImage
+    @Binding var zoom: CGFloat
+    @Binding var pan: CGSize
+
+    func makeNSView(context: Context) -> ZoomablePreviewNSView {
+        let view = ZoomablePreviewNSView(image: image)
+        view.onTransformChange = { nextZoom, nextPan in
+            if abs(zoom - nextZoom) > 0.0005 { zoom = nextZoom }
+            if abs(pan.width - nextPan.width) > 0.25 || abs(pan.height - nextPan.height) > 0.25 {
+                pan = nextPan
+            }
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: ZoomablePreviewNSView, context: Context) {
+        nsView.update(image: image, zoom: zoom, pan: pan)
+    }
+}
+
+private final class ZoomablePreviewNSView: NSView {
+    private static let minZoom: CGFloat = 0.5
+    private static let maxZoom: CGFloat = 10.0
+
+    var onTransformChange: ((CGFloat, CGSize) -> Void)?
+
+    private var image: CGImage
+    private var zoom: CGFloat = 1.0
+    private var pan: CGSize = .zero
+    private var isPanning = false
+    private var dragStartPoint: CGPoint = .zero
+    private var dragStartPan: CGSize = .zero
+    private var trackingArea: NSTrackingArea?
+
+    override var isFlipped: Bool { true }
+
+    init(image: CGImage) {
+        self.image = image
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(image: CGImage, zoom: CGFloat, pan: CGSize) {
+        let imageChanged = self.image !== image
+        self.image = image
+        self.zoom = min(Self.maxZoom, max(Self.minZoom, zoom))
+        self.pan = pan
+        clampPan()
+        if imageChanged {
+            needsDisplay = true
+        } else {
+            needsDisplay = true
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea { removeTrackingArea(trackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.activeAlways, .mouseMoved, .mouseEnteredAndExited, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        clampPan()
+    }
+
+    private func baseFittedSize() -> CGSize {
+        let pad: CGFloat = 20
+        let availW = max(1, bounds.width - pad)
+        let availH = max(1, bounds.height - pad)
+        let imgW = CGFloat(max(1, image.width))
+        let imgH = CGFloat(max(1, image.height))
+        let fit = min(availW / imgW, availH / imgH)
+        return CGSize(width: imgW * fit, height: imgH * fit)
+    }
+
+    private func clampPan() {
+        let base = baseFittedSize()
+        let scaledW = base.width * zoom
+        let scaledH = base.height * zoom
+        let maxX = max(0, (scaledW - bounds.width + 20) / 2)
+        let maxY = max(0, (scaledH - bounds.height + 20) / 2)
+        pan.width = min(maxX, max(-maxX, pan.width))
+        pan.height = min(maxY, max(-maxY, pan.height))
+    }
+
+    private func applyZoom(to candidate: CGFloat, anchoredAt point: CGPoint) {
+        let oldZoom = zoom
+        let nextZoom = min(Self.maxZoom, max(Self.minZoom, candidate))
+        guard abs(nextZoom - oldZoom) > 0.0005 else { return }
+        let ratio = nextZoom / oldZoom
+        pan.width = (point.x - bounds.midX) * (1 - ratio) + pan.width * ratio
+        pan.height = (point.y - bounds.midY) * (1 - ratio) + pan.height * ratio
+        zoom = nextZoom
+        clampPan()
+        needsDisplay = true
+        onTransformChange?(zoom, pan)
+        updateCursor()
+    }
+
+    private func updateCursor() {
+        if isPanning {
+            NSCursor.closedHand.set()
+        } else if zoom > 1.01 {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let deltaY = event.scrollingDeltaY
+        guard deltaY != 0 else { return }
+        let step = event.hasPreciseScrollingDeltas ? deltaY * 0.012 : deltaY * 0.09
+        let factor = exp(min(0.45, max(-0.45, step)))
+        let p = convert(event.locationInWindow, from: nil)
+        applyZoom(to: zoom * factor, anchoredAt: p)
+    }
+
+    override func magnify(with event: NSEvent) {
+        let factor = max(0.5, 1.0 + event.magnification)
+        let p = convert(event.locationInWindow, from: nil)
+        applyZoom(to: zoom * factor, anchoredAt: p)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateCursor()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if !isPanning {
+            NSCursor.arrow.set()
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
+        if event.clickCount >= 2 {
+            if zoom <= 1.05 {
+                applyZoom(to: 2.0, anchoredAt: p)
+            } else {
+                zoom = 1.0
+                pan = .zero
+                needsDisplay = true
+                onTransformChange?(zoom, pan)
+                updateCursor()
+            }
+            return
+        }
+        if zoom > 1.01 {
+            isPanning = true
+            dragStartPoint = p
+            dragStartPan = pan
+            updateCursor()
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isPanning else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        pan = CGSize(
+            width: dragStartPan.width + (p.x - dragStartPoint.x),
+            height: dragStartPan.height + (p.y - dragStartPoint.y)
+        )
+        clampPan()
+        needsDisplay = true
+        onTransformChange?(zoom, pan)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isPanning else { return }
+        isPanning = false
+        updateCursor()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, bounds.width > 2, bounds.height > 2 else { return }
+        let base = baseFittedSize()
+        let drawW = base.width * zoom
+        let drawH = base.height * zoom
+        let drawRect = CGRect(
+            x: bounds.midX + pan.width - drawW / 2,
+            y: bounds.midY + pan.height - drawH / 2,
+            width: drawW,
+            height: drawH
+        )
+        ctx.saveGState()
+        ctx.clip(to: bounds)
+        ctx.translateBy(x: 0, y: drawRect.minY + drawRect.maxY)
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.interpolationQuality = zoom > 4.0 ? .none : .high
+        ctx.draw(image, in: drawRect)
+        ctx.restoreGState()
     }
 }
 
