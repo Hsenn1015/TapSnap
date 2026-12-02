@@ -1139,28 +1139,32 @@ internal sealed class PinWindow : Window
     [DllImport("user32.dll")] private static extern int SetWindowLongW(IntPtr window, int index, int value);
 }
 
-/// <summary>贴图原位 OCR 划词选字层：悬停文字变 I-Beam 并支持拖选/双击选行/悬浮复制，空白处透传给贴图拖动。</summary>
+/// <summary>贴图原位 OCR 划词选字层：免按修饰键直接悬停变 I-Beam、整行宽容命中、字符级拖选、双击选行与悬浮复制，空白处或按住 Alt 拖动贴图。</summary>
 internal sealed class PinTextSelectionOverlay : FrameworkElement
 {
-    private readonly record struct WordBox(int LineIndex, int Index, string Text, Rect PixelBounds);
+    private readonly record struct CharBox(int LineIndex, string Text, Rect PixelBounds);
+    private readonly record struct LineBox(int LineIndex, Rect PixelBounds, int CharStart, int CharEnd);
 
     private readonly Action<string> onCopySelection;
     private readonly Typeface pillTypeface = new(new FontFamily("Segoe UI, Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
-    private static readonly SolidColorBrush HoverFill = CreateFrozenBrush(Color.FromArgb(36, 10, 132, 255));
-    private static readonly Pen HoverPen = CreateFrozenPen(Color.FromArgb(120, 10, 132, 255), 1);
+    private static readonly SolidColorBrush HoverFill = CreateFrozenBrush(Color.FromArgb(26, 10, 132, 255));
     private static readonly SolidColorBrush SelectFill = CreateFrozenBrush(Color.FromArgb(88, 10, 132, 255));
     private static readonly Pen SelectPen = CreateFrozenPen(Color.FromArgb(165, 10, 132, 255), 0.9);
     private static readonly SolidColorBrush PillShadow = CreateFrozenBrush(Color.FromArgb(90, 0, 0, 0));
     private static readonly SolidColorBrush PillFill = CreateFrozenBrush(Color.FromRgb(10, 132, 255));
     private static readonly SolidColorBrush PillHotFill = CreateFrozenBrush(Color.FromRgb(45, 149, 255));
     private static readonly Pen PillBorder = CreateFrozenPen(Color.FromArgb(72, 255, 255, 255), 0.8);
-    private List<WordBox> words = [];
+    private List<CharBox> chars = [];
+    private List<LineBox> lineBoxes = [];
     private int imagePixelWidth;
     private int imagePixelHeight;
-    private int hoveredIndex = -1;
+    private int hoveredLineIndex = -1;
     private int anchorIndex = -1;
     private int currentIndex = -1;
+    private int pendingAnchorIndex = -1;
+    private Point dragOrigin;
     private bool isSelecting;
+    private bool draggedPastThreshold;
     private bool hoveredCopyPill;
     private Rect copyPillRect = Rect.Empty;
 
@@ -1170,24 +1174,21 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         IsHitTestVisible = true;
     }
 
-    public bool HasSelection => anchorIndex >= 0 && currentIndex >= 0 && words.Count > 0;
+    public bool HasSelection => anchorIndex >= 0 && currentIndex >= 0 && chars.Count > 0;
 
     public string? SelectedText
     {
         get
         {
             if (!HasSelection) return null;
-            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, words.Count - 1);
-            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, words.Count - 1);
+            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, chars.Count - 1);
+            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, chars.Count - 1);
             var sb = new StringBuilder();
             for (int i = lo; i <= hi; i++)
             {
-                if (i > lo)
-                {
-                    if (words[i].LineIndex != words[i - 1].LineIndex) sb.AppendLine();
-                    else if (NeedsSpace(words[i - 1].Text, words[i].Text)) sb.Append(' ');
-                }
-                sb.Append(words[i].Text);
+                if (i > lo && chars[i].LineIndex != chars[i - 1].LineIndex)
+                    sb.AppendLine();
+                sb.Append(chars[i].Text);
             }
             string result = sb.ToString().Trim();
             return result.Length > 0 ? result : null;
@@ -1198,41 +1199,81 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
     {
         imagePixelWidth = Math.Max(1, pixelW);
         imagePixelHeight = Math.Max(1, pixelH);
-        var list = new List<WordBox>();
+        var charList = new List<CharBox>();
+        var lineList = new List<LineBox>();
         int lineIdx = 0;
         foreach (var line in lines)
         {
+            int charStart = charList.Count;
+            Rect union = Rect.Empty;
+
+            void AppendToken(string text, Rect bounds)
+            {
+                if (string.IsNullOrEmpty(text) || bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) return;
+                union = union.IsEmpty ? bounds : Rect.Union(union, bounds);
+                int len = text.Length;
+                if (len == 1)
+                {
+                    charList.Add(new CharBox(lineIdx, text, bounds));
+                    return;
+                }
+                double step = bounds.Width / len;
+                for (int k = 0; k < len; k++)
+                {
+                    var slice = new Rect(bounds.X + step * k, bounds.Y, Math.Max(1, step), bounds.Height);
+                    charList.Add(new CharBox(lineIdx, text[k].ToString(), slice));
+                }
+            }
+
             if (line.Words.Count > 0)
             {
+                string? prevWord = null;
+                Rect prevRect = Rect.Empty;
                 foreach (var w in line.Words)
                 {
                     if (string.IsNullOrWhiteSpace(w.Text) || w.Bounds.IsEmpty) continue;
-                    list.Add(new WordBox(lineIdx, list.Count, w.Text,
-                        new Rect(w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height)));
+                    var rect = new Rect(w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height);
+                    if (prevWord is not null && NeedsSpace(prevWord, w.Text))
+                    {
+                        double gapLeft = Math.Min(prevRect.Right, rect.Left);
+                        double gapWidth = Math.Max(1, Math.Abs(rect.Left - prevRect.Right));
+                        var gapRect = new Rect(gapLeft, Math.Min(prevRect.Top, rect.Top), gapWidth, Math.Max(prevRect.Height, rect.Height));
+                        charList.Add(new CharBox(lineIdx, " ", gapRect));
+                    }
+                    AppendToken(w.Text, rect);
+                    prevWord = w.Text;
+                    prevRect = rect;
                 }
             }
             else if (!string.IsNullOrWhiteSpace(line.Text) && !line.Bounds.IsEmpty)
             {
-                list.Add(new WordBox(lineIdx, list.Count, line.Text,
-                    new Rect(line.Bounds.X, line.Bounds.Y, line.Bounds.Width, line.Bounds.Height)));
+                AppendToken(line.Text, new Rect(line.Bounds.X, line.Bounds.Y, line.Bounds.Width, line.Bounds.Height));
             }
-            lineIdx++;
+
+            if (charList.Count > charStart && !union.IsEmpty)
+            {
+                lineList.Add(new LineBox(lineIdx, union, charStart, charList.Count - 1));
+                lineIdx++;
+            }
         }
-        words = list;
+        chars = charList;
+        lineBoxes = lineList;
+        hoveredLineIndex = -1;
         ClearSelection();
     }
 
     public void ClearAll()
     {
-        words = [];
-        hoveredIndex = -1;
+        chars = [];
+        lineBoxes = [];
+        hoveredLineIndex = -1;
         ClearSelection();
     }
 
     public void ClearHover()
     {
-        if (hoveredIndex == -1 && !hoveredCopyPill) return;
-        hoveredIndex = -1;
+        if (hoveredLineIndex == -1 && !hoveredCopyPill) return;
+        hoveredLineIndex = -1;
         hoveredCopyPill = false;
         if (!isSelecting) Cursor = Cursors.Arrow;
         InvalidateVisual();
@@ -1242,7 +1283,9 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
     {
         anchorIndex = -1;
         currentIndex = -1;
+        pendingAnchorIndex = -1;
         isSelecting = false;
+        draggedPastThreshold = false;
         copyPillRect = Rect.Empty;
         hoveredCopyPill = false;
         InvalidateVisual();
@@ -1253,11 +1296,11 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         if (isSelecting) return;
         bool alt = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
         bool pillHot = !alt && !copyPillRect.IsEmpty && copyPillRect.Contains(pos);
-        int hit = (alt || pillHot) ? -1 : HitWordIndex(pos);
-        Cursor = pillHot ? Cursors.Hand : (hit >= 0 ? Cursors.IBeam : Cursors.Arrow);
-        if (hit != hoveredIndex || pillHot != hoveredCopyPill)
+        int lineHit = (alt || pillHot) ? -1 : HitLineIndex(pos);
+        Cursor = alt ? Cursors.SizeAll : (pillHot ? Cursors.Hand : (lineHit >= 0 ? Cursors.IBeam : Cursors.Arrow));
+        if (lineHit != hoveredLineIndex || pillHot != hoveredCopyPill)
         {
-            hoveredIndex = hit;
+            hoveredLineIndex = lineHit;
             hoveredCopyPill = pillHot;
             InvalidateVisual();
         }
@@ -1265,9 +1308,9 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
 
     protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
     {
-        if (words.Count == 0 || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return null;
+        if (lineBoxes.Count == 0 || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt)) return null;
         Point p = hitTestParameters.HitPoint;
-        if (isSelecting || (!copyPillRect.IsEmpty && copyPillRect.Contains(p)) || HitWordIndex(p) >= 0)
+        if (isSelecting || (!copyPillRect.IsEmpty && copyPillRect.Contains(p)) || HitLineIndex(p) >= 0)
             return new PointHitTestResult(this, p);
         return null;
     }
@@ -1283,7 +1326,7 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
             ClearSelection();
             return;
         }
-        int hit = HitWordIndex(p);
+        int hit = HitCharIndex(p);
         if (hit < 0) return;
         e.Handled = true;
         if (Window.GetWindow(this) is { } owner)
@@ -1293,18 +1336,22 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         }
         if (e.ClickCount >= 2)
         {
-            int line = words[hit].LineIndex;
-            int first = words.FindIndex(w => w.LineIndex == line);
-            int last = words.FindLastIndex(w => w.LineIndex == line);
-            anchorIndex = first;
-            currentIndex = last;
+            int lineIdx = chars[hit].LineIndex;
+            var line = lineBoxes[lineIdx];
+            anchorIndex = line.CharStart;
+            currentIndex = line.CharEnd;
+            pendingAnchorIndex = -1;
             isSelecting = false;
+            draggedPastThreshold = true;
             InvalidateVisual();
             return;
         }
-        anchorIndex = hit;
-        currentIndex = hit;
+        pendingAnchorIndex = hit;
+        dragOrigin = p;
+        anchorIndex = -1;
+        currentIndex = -1;
         isSelecting = true;
+        draggedPastThreshold = false;
         copyPillRect = Rect.Empty;
         CaptureMouse();
         InvalidateVisual();
@@ -1313,9 +1360,16 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        if (!isSelecting || words.Count == 0) return;
+        if (!isSelecting || chars.Count == 0 || pendingAnchorIndex < 0) return;
         Point p = e.GetPosition(this);
-        int nearest = NearestWordIndex(p);
+        if (!draggedPastThreshold)
+        {
+            double dx = p.X - dragOrigin.X, dy = p.Y - dragOrigin.Y;
+            if (dx * dx + dy * dy < 9) return;
+            draggedPastThreshold = true;
+            anchorIndex = pendingAnchorIndex;
+        }
+        int nearest = NearestCharIndex(p);
         if (nearest >= 0 && nearest != currentIndex)
         {
             currentIndex = nearest;
@@ -1329,7 +1383,13 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         if (!isSelecting) return;
         e.Handled = true;
         isSelecting = false;
+        pendingAnchorIndex = -1;
         if (IsMouseCaptured) ReleaseMouseCapture();
+        if (!draggedPastThreshold)
+        {
+            ClearSelection();
+            return;
+        }
         InvalidateVisual();
     }
 
@@ -1351,32 +1411,64 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
             pixelRect.Width * sx, pixelRect.Height * sy);
     }
 
-    private int HitWordIndex(Point p)
+    private int HitLineIndex(Point p)
     {
         var content = ImageContentRect();
         if (content.IsEmpty) return -1;
-        for (int i = 0; i < words.Count; i++)
+        int bestLine = -1;
+        double bestDy = double.MaxValue;
+        for (int i = 0; i < lineBoxes.Count; i++)
         {
-            var r = ToViewRect(words[i].PixelBounds, content);
-            r.Inflate(3, 2);
-            if (r.Contains(p)) return i;
+            var r = ToViewRect(lineBoxes[i].PixelBounds, content);
+            var inflated = r;
+            inflated.Inflate(8, 4);
+            if (!inflated.Contains(p)) continue;
+            double dy = Math.Abs(p.Y - (r.Top + r.Height / 2));
+            if (dy < bestDy) { bestDy = dy; bestLine = i; }
         }
-        return -1;
+        return bestLine;
     }
 
-    private int NearestWordIndex(Point p)
+    private int HitCharIndex(Point p)
+    {
+        int lineIdx = HitLineIndex(p);
+        if (lineIdx < 0) return -1;
+        var content = ImageContentRect();
+        var line = lineBoxes[lineIdx];
+        int best = line.CharStart;
+        double bestScore = double.MaxValue;
+        for (int i = line.CharStart; i <= line.CharEnd; i++)
+        {
+            var r = ToViewRect(chars[i].PixelBounds, content);
+            double dx = p.X < r.Left ? r.Left - p.X : (p.X > r.Right ? p.X - r.Right : 0);
+            double score = dx == 0 ? Math.Abs(p.X - (r.Left + r.Width / 2)) * 0.1 : dx + 1;
+            if (score < bestScore) { bestScore = score; best = i; }
+        }
+        return best;
+    }
+
+    private int NearestCharIndex(Point p)
     {
         var content = ImageContentRect();
-        if (content.IsEmpty) return -1;
-        int best = -1;
-        double bestScore = double.MaxValue;
-        for (int i = 0; i < words.Count; i++)
+        if (content.IsEmpty || lineBoxes.Count == 0) return -1;
+        int bestLine = 0;
+        double bestLineScore = double.MaxValue;
+        for (int i = 0; i < lineBoxes.Count; i++)
         {
-            var r = ToViewRect(words[i].PixelBounds, content);
+            var r = ToViewRect(lineBoxes[i].PixelBounds, content);
             double dx = p.X < r.Left ? r.Left - p.X : (p.X > r.Right ? p.X - r.Right : 0);
             double dy = p.Y < r.Top ? r.Top - p.Y : (p.Y > r.Bottom ? p.Y - r.Bottom : 0);
-            double score = dy * dy * 4 + dx * dx;
-            if (score < bestScore) { bestScore = score; best = i; }
+            double score = dy * dy * 16 + dx * dx * 0.25;
+            if (score < bestLineScore) { bestLineScore = score; bestLine = i; }
+        }
+        var line = lineBoxes[bestLine];
+        int best = line.CharStart;
+        double bestDx = double.MaxValue;
+        for (int i = line.CharStart; i <= line.CharEnd; i++)
+        {
+            var r = ToViewRect(chars[i].PixelBounds, content);
+            double dx = Math.Abs(p.X - (r.Left + r.Width / 2));
+            if (dx < bestDx) { bestDx = dx; best = i; }
         }
         return best;
     }
@@ -1385,26 +1477,40 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
     {
         base.OnRender(dc);
         var content = ImageContentRect();
-        if (content.IsEmpty || words.Count == 0) { copyPillRect = Rect.Empty; return; }
+        if (content.IsEmpty || chars.Count == 0) { copyPillRect = Rect.Empty; return; }
 
-        if (hoveredIndex >= 0 && hoveredIndex < words.Count && !HasSelection)
+        if (hoveredLineIndex >= 0 && hoveredLineIndex < lineBoxes.Count && !HasSelection)
         {
-            var r = ToViewRect(words[hoveredIndex].PixelBounds, content);
-            r.Inflate(2, 1);
-            dc.DrawRoundedRectangle(HoverFill, HoverPen, r, 3, 3);
+            var r = ToViewRect(lineBoxes[hoveredLineIndex].PixelBounds, content);
+            r.Inflate(3, 1.5);
+            dc.DrawRoundedRectangle(HoverFill, null, r, 3.5, 3.5);
         }
 
         if (HasSelection)
         {
-            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, words.Count - 1);
-            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, words.Count - 1);
+            int lo = Math.Clamp(Math.Min(anchorIndex, currentIndex), 0, chars.Count - 1);
+            int hi = Math.Clamp(Math.Max(anchorIndex, currentIndex), 0, chars.Count - 1);
+            var bands = new Dictionary<int, Rect>();
+            var orderedLines = new List<int>();
             Rect union = Rect.Empty;
             for (int i = lo; i <= hi; i++)
             {
-                var r = ToViewRect(words[i].PixelBounds, content);
-                r.Inflate(1.5, 1);
-                dc.DrawRoundedRectangle(SelectFill, SelectPen, r, 3, 3);
+                var ch = chars[i];
+                var r = ToViewRect(ch.PixelBounds, content);
+                if (bands.TryGetValue(ch.LineIndex, out var existing))
+                    bands[ch.LineIndex] = Rect.Union(existing, r);
+                else
+                {
+                    bands[ch.LineIndex] = r;
+                    orderedLines.Add(ch.LineIndex);
+                }
                 union = union.IsEmpty ? r : Rect.Union(union, r);
+            }
+            foreach (int lineKey in orderedLines)
+            {
+                var band = bands[lineKey];
+                band.Inflate(1.5, 1);
+                dc.DrawRoundedRectangle(SelectFill, SelectPen, band, 3.5, 3.5);
             }
 
             if (!isSelecting && !union.IsEmpty)

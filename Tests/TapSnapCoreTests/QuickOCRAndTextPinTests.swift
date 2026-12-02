@@ -325,4 +325,62 @@ final class QuickOCRAndTextPinTests: XCTestCase {
         let filesAfterSaveOnly = try FileManager.default.contentsOfDirectory(atPath: saveDir.path).filter { $0.hasSuffix(".png") }
         XCTAssertEqual(filesAfterSaveOnly.count, 3)
     }
+
+    func testPinImageViewDirectTextSelectionWithoutModifiers() throws {
+        let space = try XCTUnwrap(CGColorSpace(name: CGColorSpace.sRGB))
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil, width: 200, height: 100, bitsPerComponent: 8, bytesPerRow: 800, space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        ))
+        let img = try XCTUnwrap(ctx.makeImage())
+        let item = PinItem(image: img, frame: CGRect(x: 0, y: 0, width: 200, height: 100), scale: 1)
+        let view = PinImageView(item: item)
+
+        let text = "Hello World"
+        let chars = text.enumerated().map { idx, ch in
+            PinTextCharacter(
+                lineIndex: 0,
+                character: String(ch),
+                normalizedBounds: CGRect(x: 0.1 + CGFloat(idx) * 0.06, y: 0.4, width: 0.06, height: 0.2)
+            )
+        }
+        let line = PinTextLine(
+            lineIndex: 0,
+            text: text,
+            normalizedBounds: CGRect(x: 0.1, y: 0.4, width: 0.66, height: 0.2),
+            charStart: 0,
+            charEnd: chars.count - 1
+        )
+        view.installTextDocumentForTesting(PinTextDocument(lines: [line], chars: chars))
+
+        // 空白处不命中文字（留给贴图拖动）
+        XCTAssertNil(view.hitLineIndex(at: CGPoint(x: 5, y: 5)))
+        // 文字行边缘 4pt 外扩区也能直接命中（无需精准点在笔画上、无需按 Shift）
+        XCTAssertEqual(view.hitLineIndex(at: CGPoint(x: 16, y: 50)), 0)
+        // 直接左键拖选 "Hello"（无任何修饰键）
+        let down = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 22, y: 50), modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let drag = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: CGPoint(x: 74, y: 50), modifierFlags: [],
+            timestamp: 0.02, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let up = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: CGPoint(x: 74, y: 50), modifierFlags: [],
+            timestamp: 0.04, windowNumber: 0, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        view.mouseDown(with: down)
+        view.mouseDragged(with: drag)
+        view.mouseUp(with: up)
+        XCTAssertEqual(view.activeSelectedText, "Hello")
+
+        // 双击文字行选中整行
+        let dbl = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: CGPoint(x: 50, y: 50), modifierFlags: [],
+            timestamp: 0.1, windowNumber: 0, context: nil, eventNumber: 2, clickCount: 2, pressure: 1
+        ))
+        view.mouseDown(with: dbl)
+        XCTAssertEqual(view.activeSelectedText, "Hello World")
+    }
 }
