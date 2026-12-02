@@ -100,4 +100,34 @@ final class CaptureModeHandoffTests: XCTestCase {
             XCTAssertEqual(pixel.redComponent, 0, accuracy: 0.01)
         }
     }
+
+    @MainActor
+    func testSelectionOverlayDisablesWindowDismissAnimationToPreventBlurryLongShotFirstFrame() {
+        let overlay = SelectionOverlayWindow(screen: screen(origin: .zero, scale: 2))
+        XCTAssertEqual(overlay.animationBehavior, .none,
+                       "选区覆盖层退场必须禁用系统动画，避免长截图首帧拍到退场模糊残影")
+    }
+
+    func testLongShotCleanFrameAlwaysExcludesCurrentApplication() {
+        let normal = CaptureCoordinator.longShotCleanFrameOptions(hideDesktopIcons: false)
+        XCTAssertTrue(normal.excludingCurrentApplication)
+        XCTAssertFalse(normal.hideDesktopIcons)
+
+        let hiddenIcons = CaptureCoordinator.longShotCleanFrameOptions(hideDesktopIcons: true)
+        XCTAssertTrue(hiddenIcons.excludingCurrentApplication)
+        XCTAssertTrue(hiddenIcons.hideDesktopIcons)
+    }
+
+    func testApplicationExclusionFilterActivatesWhenOnlyOwnApplicationIsExcluded() {
+        let longShotOptions = CaptureCoordinator.longShotCleanFrameOptions(hideDesktopIcons: false)
+        XCTAssertTrue(ScreenCaptureService.usesApplicationExclusionFilter(
+            options: longShotOptions, hasOwnApplication: true, hasOtherExcludedWindows: false))
+        XCTAssertFalse(ScreenCaptureService.usesApplicationExclusionFilter(
+            options: longShotOptions, hasOwnApplication: false, hasOtherExcludedWindows: false))
+        XCTAssertFalse(ScreenCaptureService.usesApplicationExclusionFilter(
+            options: longShotOptions, hasOwnApplication: true, hasOtherExcludedWindows: true))
+        XCTAssertFalse(ScreenCaptureService.usesApplicationExclusionFilter(
+            options: .init(excludingCurrentApplication: false),
+            hasOwnApplication: true, hasOtherExcludedWindows: false))
+    }
 }

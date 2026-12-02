@@ -149,18 +149,46 @@ public final class ScreenCaptureService {
             || (options.hideDesktopIcons && layer == Int(CGWindowLevelForKey(.desktopIconWindow)))
     }
 
+    /// 仅排除本应用自身窗口且没有外部窗口需要排除时，优先使用应用级过滤，避免刚 orderOut 的本应用窗口因不在 onScreenWindowsOnly 列表而漏入首帧。
+    public static func usesApplicationExclusionFilter(
+        options: Options,
+        hasOwnApplication: Bool,
+        hasOtherExcludedWindows: Bool
+    ) -> Bool {
+        options.excludingCurrentApplication && hasOwnApplication && !hasOtherExcludedWindows
+    }
+
     private func shot(
         display: SCDisplay,
         screen: ScreenDescriptor,
         options: Options,
         content: SCShareableContent
     ) async throws -> CGImage {
-        let excludedWindows = content.windows.filter {
-            Self.shouldExcludeWindow(id: $0.windowID, processID: $0.owningApplication?.processID,
-                                     layer: $0.windowLayer, options: options,
-                                     currentProcessID: ProcessInfo.processInfo.processIdentifier)
+        let currentPID = ProcessInfo.processInfo.processIdentifier
+        let excludedApps = options.excludingCurrentApplication
+            ? content.applications.filter { $0.processID == currentPID }
+            : []
+        let hasOtherExcludedWindows = content.windows.contains { window in
+            window.owningApplication?.processID != currentPID &&
+                Self.shouldExcludeWindow(id: window.windowID, processID: window.owningApplication?.processID,
+                                         layer: window.windowLayer, options: options,
+                                         currentProcessID: currentPID)
         }
-        let filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+        let filter: SCContentFilter
+        if Self.usesApplicationExclusionFilter(options: options,
+                                               hasOwnApplication: !excludedApps.isEmpty,
+                                               hasOtherExcludedWindows: hasOtherExcludedWindows) {
+            let allowedIDs = Set(options.allowedCurrentApplicationWindows)
+            let excepting = allowedIDs.isEmpty ? [] : content.windows.filter { allowedIDs.contains($0.windowID) }
+            filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: excepting)
+        } else {
+            let excludedWindows = content.windows.filter {
+                Self.shouldExcludeWindow(id: $0.windowID, processID: $0.owningApplication?.processID,
+                                         layer: $0.windowLayer, options: options,
+                                         currentProcessID: currentPID)
+            }
+            filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+        }
         let configuration = SCStreamConfiguration()
         configuration.width = Int(screen.pixelSize.width)
         configuration.height = Int(screen.pixelSize.height)

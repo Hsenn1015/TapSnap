@@ -26,6 +26,8 @@ final class SelectionOverlayWindow: NSPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = false
+        // 关闭覆盖层时禁止系统退场模糊/缩放动画，避免长截图或贴图首帧拍到半透明残影。
+        animationBehavior = .none
         level = .screenSaver
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         ignoresMouseEvents = false

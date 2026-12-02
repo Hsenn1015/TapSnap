@@ -280,13 +280,19 @@ final class CaptureCoordinator {
     }
 
     private func dismissOverlays(afterPin: Bool = false) {
+        _ = afterPin
         overlayViews.forEach { $0.stopBorderAnimation() }
         for window in overlayWindows {
-            if afterPin { window.animationBehavior = .none }
+            window.animationBehavior = .none
             window.orderOut(nil)
         }
         overlayWindows.removeAll()
         overlayViews.removeAll()
+    }
+
+    /// 从普通截图切换到长截图时，首帧必须与后续 SCStream 帧保持一致，始终排除本应用自身窗口（包括演示模式下刚退场的框选层）。
+    static func longShotCleanFrameOptions(hideDesktopIcons: Bool) -> ScreenCaptureService.Options {
+        .init(excludingCurrentApplication: true, hideDesktopIcons: hideDesktopIcons)
     }
 
     private func finish(action: ActionKind, rect: CGRect, screen: ScreenDescriptor, sessionID: UUID) {
@@ -342,10 +348,14 @@ final class CaptureCoordinator {
                 dismissOverlays()
                 do {
                     let captureSettings = environment.config.settings.capture
+                    if captureSettings.hideDesktopIcons {
+                        // 隐藏桌面图标时无法使用应用级排除过滤器，留出一帧让 WindowServer 提交覆盖层移除。
+                        try? await Task.sleep(for: .milliseconds(25))
+                        guard self.session?.id == id else { return }
+                    }
                     let frame = try await environment.capture.capture(
                         screen: screen,
-                        options: .init(excludingCurrentApplication: !captureSettings.allowSelfCapture,
-                                       hideDesktopIcons: captureSettings.hideDesktopIcons))
+                        options: Self.longShotCleanFrameOptions(hideDesktopIcons: captureSettings.hideDesktopIcons))
                     guard self.session?.id == id else { return }
                     session.frames = [frame]
                 } catch {
