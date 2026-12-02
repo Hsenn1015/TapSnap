@@ -268,7 +268,7 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
                                    styleMask: style, backing: .buffered, defer: false)
         window.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
         window.hasShadow = true
-        window.level = .floating
+        window.level = live ? .floating : .normal
         window.hidesOnDeactivate = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false

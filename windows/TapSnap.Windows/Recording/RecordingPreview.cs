@@ -88,7 +88,7 @@ internal sealed partial class RecordingPreview : IDisposable
         var panel = new Window
         {
             Title = "录屏预览", Width = 840, Height = 660, WindowStartupLocation = WindowStartupLocation.CenterScreen,
-            MinWidth = 600, MinHeight = 540, Topmost = true
+            MinWidth = 600, MinHeight = 540
         };
         SnapTheme.StyleWindow(panel);
         panel.Background = new LinearGradientBrush(
@@ -933,6 +933,7 @@ internal sealed partial class RecordingPreview : IDisposable
             if (window == panel) window = null;
         };
         panel.Show();
+        Desktop.BringToFront(panel);
     }
 
     private static string TimeText(double value) => value.ToString("0.###", CultureInfo.CurrentCulture);

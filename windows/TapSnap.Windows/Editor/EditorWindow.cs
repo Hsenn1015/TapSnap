@@ -301,7 +301,6 @@ public sealed partial class EditorWindow : Window
         Height = 720;
         MinWidth = 382;
         MinHeight = 320;
-        Topmost = true;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
         zoomControls.Visibility = Visibility.Collapsed;
         canvasViewport.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
