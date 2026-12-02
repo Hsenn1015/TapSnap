@@ -65,7 +65,9 @@ final class TranslationReadingSessionTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(600))
         XCTAssertEqual(reading.focus?.text, "Pinned sentence.")
         reading.isPinned = false
-        try await Task.sleep(for: .milliseconds(600))
+        for _ in 0..<40 where reading.focus != nil {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         XCTAssertNil(reading.focus)
     }
 
