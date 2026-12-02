@@ -140,6 +140,16 @@ final class ClipboardHistoryPanel: NSObject, NSWindowDelegate {
         window = nil
     }
 
+    /// 开启演示模式时重建已打开的剪贴板历史窗口，绕过 macOS 对 `.none` 的单向锁定。
+    @MainActor
+    func refreshCaptureProtection() {
+        guard let old = window, ScreenCaptureProtection.needsRebuildForCapture(old) else { return }
+        let frame = old.frame
+        close()
+        show()
+        window?.setFrame(frame, display: true)
+    }
+
     func windowDidEndLiveResize(_ notification: Notification) {
         if let panel = window {
             saveWindowSize(panel.frame.size)

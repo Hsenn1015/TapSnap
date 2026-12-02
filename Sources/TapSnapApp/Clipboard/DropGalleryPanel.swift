@@ -49,6 +49,14 @@ final class DropGalleryPanel: NSObject {
 
     var isVisible: Bool { window != nil }
 
+    /// 开启演示模式时重建已打开的垂落画廊窗口，绕过 macOS 对 `.none` 的单向锁定。
+    @MainActor
+    func refreshCaptureProtection() {
+        guard let old = window, ScreenCaptureProtection.needsRebuildForCapture(old) else { return }
+        tearDownWindow()
+        show()
+    }
+
     func toggle() {
         if let canvasView, window != nil {
             if canvasView.isRetracting {

@@ -74,6 +74,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         frameRate: Int = 30,
         capturesAudio: Bool = false,
         excludingCurrentApplication: Bool = false,
+        excludedWindowIDs: [CGWindowID] = [],
         includesCursor: Bool = false,
         hideDesktopIcons: Bool = false
     ) {
@@ -87,6 +88,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         Task { [weak self] in
             await self?.startStream(screen: screen, frameRate: frameRate, capturesAudio: capturesAudio,
                                     excludingCurrentApplication: excludingCurrentApplication,
+                                    excludedWindowIDs: excludedWindowIDs,
                                     includesCursor: includesCursor, hideDesktopIcons: hideDesktopIcons, token: token)
         }
     }
@@ -96,6 +98,7 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         frameRate: Int,
         capturesAudio: Bool,
         excludingCurrentApplication: Bool,
+        excludedWindowIDs: [CGWindowID],
         includesCursor: Bool,
         hideDesktopIcons: Bool,
         token: UUID
@@ -108,14 +111,22 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 throw CaptureError.noDisplays
             }
 
-            let excludedApps = excludingCurrentApplication
-                ? content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-                : []
-            let desktopIcons = hideDesktopIcons ? content.windows.filter { window in
-                window.windowLayer == Int(CGWindowLevelForKey(.desktopIconWindow)) &&
-                    !excludedApps.contains(where: { app in app.processID == window.owningApplication?.processID })
-            } : []
-            let filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: desktopIcons)
+            let filter: SCContentFilter
+            if excludingCurrentApplication {
+                let excludedApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+                let desktopIcons = hideDesktopIcons ? content.windows.filter { window in
+                    window.windowLayer == Int(CGWindowLevelForKey(.desktopIconWindow)) &&
+                        !excludedApps.contains(where: { app in app.processID == window.owningApplication?.processID })
+                } : []
+                filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: desktopIcons)
+            } else {
+                let excludedIDSet = Set(excludedWindowIDs)
+                let desktopLayer = Int(CGWindowLevelForKey(.desktopIconWindow))
+                let excludedWindows = content.windows.filter { window in
+                    excludedIDSet.contains(window.windowID) || (hideDesktopIcons && window.windowLayer == desktopLayer)
+                }
+                filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
+            }
             let configuration = Self.configuration(for: screen, frameRate: frameRate,
                                                    capturesAudio: capturesAudio, includesCursor: includesCursor)
             let stream = SCStream(filter: filter, configuration: configuration, delegate: self)

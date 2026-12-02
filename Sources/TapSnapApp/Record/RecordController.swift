@@ -81,9 +81,15 @@ final class RecordController {
                 try? FileManager.default.removeItem(at: previous.configuration.outputURL)
             }
             let settings = environment.config.settings.record
+            let allowSelfCapture = environment.config.settings.capture.allowSelfCapture
             do {
                 let directory = try AppPaths.ensureDirectory(AppPaths.caches.appendingPathComponent("recordings", isDirectory: true))
                 let output = directory.appendingPathComponent("recording-\(UUID().uuidString).mp4")
+                let model = barModel ?? makeRecordingControls(for: rect, screen: screen)
+                let hudWindowIDs: [CGWindowID] = [regionOverlay, barWindow].compactMap { window in
+                    guard let window, window.windowNumber > 0 else { return nil }
+                    return CGWindowID(window.windowNumber)
+                }
                 var configuration = previous?.configuration ?? .init(
                     screen: screen, rect: rect, frameRate: settings.frameRate,
                     includesCursor: settings.includesCursor, includesMicrophone: settings.includesMicrophone,
@@ -95,11 +101,14 @@ final class RecordController {
                     mouseScrollStyle: settings.mouseScrollStyle,
                     mouseEffectPalette: settings.mouseEffectPalette,
                     mouseEffectScale: settings.mouseEffectScale,
+                    excludesCurrentApplication: !allowSelfCapture,
+                    excludedWindowIDs: allowSelfCapture ? hudWindowIDs : [],
                     outputURL: output)
                 configuration.outputURL = output
+                configuration.excludesCurrentApplication = !allowSelfCapture
+                configuration.excludedWindowIDs = allowSelfCapture ? hudWindowIDs : []
                 let recording = makeSession(configuration)
                 session = recording
-                let model = barModel ?? makeRecordingControls(for: rect, screen: screen)
                 recording.onStateChange = { [weak self] state in
                     guard let self, token == current else { return }
                     switch state {

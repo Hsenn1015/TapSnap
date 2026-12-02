@@ -38,7 +38,17 @@ protocol RecordStream: AnyObject {
     var onError: ((Error) -> Void)? { get set }
     func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
                excludingCurrentApplication: Bool, includesCursor: Bool)
+    func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
+               excludingCurrentApplication: Bool, excludedWindowIDs: [CGWindowID], includesCursor: Bool)
     func stop()
+}
+
+extension RecordStream {
+    func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
+               excludingCurrentApplication: Bool, excludedWindowIDs: [CGWindowID], includesCursor: Bool) {
+        start(screen: screen, frameRate: frameRate, capturesAudio: capturesAudio,
+              excludingCurrentApplication: excludingCurrentApplication, includesCursor: includesCursor)
+    }
 }
 
 protocol RecordEncoding: AnyObject {
@@ -61,8 +71,15 @@ extension ScreenStreamer: RecordStream {
     func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
                excludingCurrentApplication: Bool, includesCursor: Bool) {
         start(screen: screen, frameRate: frameRate, capturesAudio: capturesAudio,
-              excludingCurrentApplication: excludingCurrentApplication, includesCursor: includesCursor,
-              hideDesktopIcons: false)
+              excludingCurrentApplication: excludingCurrentApplication, excludedWindowIDs: [],
+              includesCursor: includesCursor, hideDesktopIcons: false)
+    }
+
+    func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
+               excludingCurrentApplication: Bool, excludedWindowIDs: [CGWindowID], includesCursor: Bool) {
+        start(screen: screen, frameRate: frameRate, capturesAudio: capturesAudio,
+              excludingCurrentApplication: excludingCurrentApplication, excludedWindowIDs: excludedWindowIDs,
+              includesCursor: includesCursor, hideDesktopIcons: false)
     }
 }
 extension VideoEncoder: RecordEncoding {}
@@ -103,6 +120,8 @@ public final class RecordSession {
         public var mouseScrollStyle: RecordingMouseScrollStyle
         public var mouseEffectPalette: RecordingMouseEffectPalette
         public var mouseEffectScale: Double
+        public var excludesCurrentApplication: Bool
+        public var excludedWindowIDs: [CGWindowID]
         public var outputURL: URL
 
         public init(
@@ -120,6 +139,8 @@ public final class RecordSession {
             mouseScrollStyle: RecordingMouseScrollStyle = .glassPill,
             mouseEffectPalette: RecordingMouseEffectPalette = .glassBlue,
             mouseEffectScale: Double = 1.0,
+            excludesCurrentApplication: Bool = true,
+            excludedWindowIDs: [CGWindowID] = [],
             outputURL: URL
         ) {
             self.screen = screen
@@ -136,6 +157,8 @@ public final class RecordSession {
             self.mouseScrollStyle = mouseScrollStyle
             self.mouseEffectPalette = mouseEffectPalette
             self.mouseEffectScale = mouseEffectScale
+            self.excludesCurrentApplication = excludesCurrentApplication
+            self.excludedWindowIDs = excludedWindowIDs
             self.outputURL = outputURL
         }
     }
@@ -301,7 +324,9 @@ public final class RecordSession {
                 }
                 streamer.start(screen: configuration.screen, frameRate: configuration.frameRate,
                                capturesAudio: configuration.includesSystemAudio,
-                               excludingCurrentApplication: true, includesCursor: configuration.includesCursor)
+                               excludingCurrentApplication: configuration.excludesCurrentApplication,
+                               excludedWindowIDs: configuration.excludedWindowIDs,
+                               includesCursor: configuration.includesCursor)
             }
         } onCancel: { [weak self] in
             Task { @MainActor in

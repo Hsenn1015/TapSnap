@@ -217,9 +217,13 @@ internal static class Desktop
     {
         foreach (Window window in app.Windows)
         {
-            if (window.IsLoaded && window.WindowStyle == WindowStyle.None)
-                _ = Exclude(window);
+            if (!window.IsLoaded) continue;
+            // 正在录屏的控制条和选区虚线框始终保持不可录，避免录进自己的演示视频里；其余 TapSnap 窗口按演示模式实时刷新。
+            if (window is RecordingWindow or LongShotWindow || Equals(window.Tag, "RecordingHud"))
+                continue;
+            _ = Exclude(window);
         }
+        Flush();
     }
 
     public static void RemoveFromCapture(Window window)

@@ -114,7 +114,7 @@ internal sealed class RecordingWindow : Window
         SourceInitialized += (_, _) =>
         {
             Desktop.Place(this, System.Windows.Forms.Screen.FromRectangle(captureRegion).WorkingArea, keepSize: true);
-            controlsExcluded = Desktop.Exclude(this);
+            controlsExcluded = Desktop.ExcludeFromCapture(this);
         };
         DpiChanged += (_, _) => Dispatcher.InvokeAsync(() =>
         {
@@ -235,6 +235,7 @@ internal sealed class RecordingWindow : Window
         {
             WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
             AllowsTransparency = true, Background = Brushes.Transparent, ShowActivated = false, Topmost = true,
+            Tag = "RecordingHud",
             Content = border
         };
         double scale = Desktop.ScaleForMonitor(monitor.IsEmpty ? Desktop.CursorMonitor : monitor);
@@ -258,7 +259,7 @@ internal sealed class RecordingWindow : Window
             Desktop.Place(window, frame);
             var hwnd = new System.Windows.Interop.WindowInteropHelper(window).Handle;
             SetWindowLongW(hwnd, -20, GetWindowLongW(hwnd, -20) | 0x20 | 0x08000000);
-            Desktop.Exclude(window);
+            Desktop.ExcludeFromCapture(window);
         };
         outline.Show();
     }

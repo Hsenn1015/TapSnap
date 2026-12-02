@@ -48,7 +48,14 @@ final class AppEnvironment {
     lazy var shortcutCenter = ShortcutCenter(environment: self)
 
     let clipboardHistory = ClipboardHistory()
-    lazy var clipboardPanel: ClipboardHistoryPanel = ClipboardHistoryPanel(
+    private var hasClipboardPanel = false
+    private var hasDropGalleryPanel = false
+    private var clipboardPanelLoaded: Bool { hasClipboardPanel }
+    private var dropGalleryPanelLoaded: Bool { hasDropGalleryPanel }
+
+    lazy var clipboardPanel: ClipboardHistoryPanel = {
+        hasClipboardPanel = true
+        return ClipboardHistoryPanel(
         history: clipboardHistory,
         config: config,
         theme: { [unowned self] in self.theme },
@@ -78,7 +85,10 @@ final class AppEnvironment {
             self.toast.success(message)
         }
     )
-    lazy var dropGalleryPanel: DropGalleryPanel = DropGalleryPanel(
+    }()
+    lazy var dropGalleryPanel: DropGalleryPanel = {
+        hasDropGalleryPanel = true
+        return DropGalleryPanel(
         history: clipboardHistory,
         config: config,
         theme: { [unowned self] in self.theme },
@@ -107,6 +117,7 @@ final class AppEnvironment {
             self.toast.success(message)
         }
     )
+    }()
     lazy var pinGroupsPanel = PinGroupsPanel(
         groups: pinGroups,
         theme: { [unowned self] in self.theme }
@@ -165,6 +176,8 @@ final class AppEnvironment {
             pinGroups.rebuildPanelsForCaptureProtection()
             desktopBar.refreshCaptureProtection()
             ToolBallController.shared.refreshCaptureProtection()
+            if clipboardPanelLoaded { clipboardPanel.refreshCaptureProtection() }
+            if dropGalleryPanelLoaded { dropGalleryPanel.refreshCaptureProtection() }
         }
     }
 

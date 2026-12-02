@@ -14,6 +14,7 @@ private final class TestRecordStream: RecordStream {
     var onAudio: ((CMSampleBuffer) -> Void)?
     var onError: ((Error) -> Void)?
     var excludedApplication = false
+    var excludedWindowIDs: [CGWindowID] = []
     var includesCursor = false
     var stopCount = 0
     var onStart: (() -> Void)?
@@ -21,6 +22,14 @@ private final class TestRecordStream: RecordStream {
     func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
                excludingCurrentApplication: Bool, includesCursor: Bool) {
         excludedApplication = excludingCurrentApplication
+        excludedWindowIDs = []
+        self.includesCursor = includesCursor
+        onStart?()
+    }
+    func start(screen: ScreenDescriptor, frameRate: Int, capturesAudio: Bool,
+               excludingCurrentApplication: Bool, excludedWindowIDs: [CGWindowID], includesCursor: Bool) {
+        excludedApplication = excludingCurrentApplication
+        self.excludedWindowIDs = excludedWindowIDs
         self.includesCursor = includesCursor
         onStart?()
     }
@@ -358,5 +367,26 @@ final class RecordSessionTests: XCTestCase {
         XCTAssertTrue(ScreenStreamer.configuration(for: screen, frameRate: 30, capturesAudio: false,
                                                     includesCursor: true).showsCursor)
         XCTAssertFalse(ScreenStreamer.configuration(for: screen, frameRate: 30, capturesAudio: false).showsCursor)
+    }
+
+    func testDemoModeAllowsCurrentApplicationAndExcludesOnlyRecordingHUDWindows() async throws {
+        let stream = TestRecordStream(), encoder = TestRecordEncoder()
+        let frame = CGRect(x: 0, y: 0, width: 100, height: 50)
+        let screen = ScreenDescriptor(id: 1, frame: frame, visibleFrame: frame,
+                                      scale: 2, isMain: true, localizedName: "Test")
+        let session = RecordSession(
+            configuration: .init(
+                screen: screen,
+                includesCursor: true,
+                excludesCurrentApplication: false,
+                excludedWindowIDs: [42, 99],
+                outputURL: URL(fileURLWithPath: "/tmp/record-session-demo-test.mp4")
+            ),
+            makeStream: { stream }, makeEncoder: { _ in encoder }, now: { 100 }, startupTimeout: 15
+        )
+        try await begin(session, stream: stream)
+        XCTAssertFalse(stream.excludedApplication)
+        XCTAssertEqual(stream.excludedWindowIDs, [42, 99])
+        session.cancel()
     }
 }

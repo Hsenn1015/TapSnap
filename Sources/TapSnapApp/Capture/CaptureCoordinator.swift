@@ -341,9 +341,11 @@ final class CaptureCoordinator {
             if needsCleanFrame {
                 dismissOverlays()
                 do {
-                    let frame = try await environment.capture.capture(screen: screen,
-                                                                     options: .init(excludingCurrentApplication: true,
-                                                                                    hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons))
+                    let captureSettings = environment.config.settings.capture
+                    let frame = try await environment.capture.capture(
+                        screen: screen,
+                        options: .init(excludingCurrentApplication: !captureSettings.allowSelfCapture,
+                                       hideDesktopIcons: captureSettings.hideDesktopIcons))
                     guard self.session?.id == id else { return }
                     session.frames = [frame]
                 } catch {
