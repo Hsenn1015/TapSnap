@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 import TapSnapConfig
 import TapSnapCore
 import TapSnapSystem
@@ -51,7 +52,10 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         onFrameChanged?(frame)
     }
     func windowWillClose(_ notification: Notification) {
-        (contentView as? PinImageView)?.recognitionTask?.cancel()
+        if let pinView = contentView as? PinImageView {
+            pinView.recognitionTask?.cancel()
+            pinView.cancelTextRecognition()
+        }
         removeHalo()
     }
     func windowDidResize(_ notification: Notification) {
@@ -358,7 +362,11 @@ final class PinImageView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { ensureTextRecognition() }
+        if window != nil {
+            ensureTextRecognition()
+        } else {
+            cancelTextRecognition()
+        }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -391,9 +399,15 @@ final class PinImageView: NSView {
         }
     }
 
-    private func resetTextRecognition() {
+    private static let ocrQueue = DispatchQueue(label: "com.tapsnap.pin.ocr", qos: .utility)
+
+    func cancelTextRecognition() {
         textOcrTask?.cancel()
         textOcrTask = nil
+    }
+
+    private func resetTextRecognition() {
+        cancelTextRecognition()
         analyzedImageID = nil
         textDoc = PinTextDocument(lines: [], chars: [])
         textOverlay.document = textDoc
@@ -402,15 +416,29 @@ final class PinImageView: NSView {
 
     private func ensureTextRecognition() {
         guard item.sourceText == nil else { return }
+        guard item.image.width >= 24, item.image.height >= 24 else { return }
         guard analyzedImageID != item.imageID, textOcrTask == nil else { return }
         let targetID = item.imageID
         let image = item.image
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
         textOcrTask = Task { @MainActor [weak self] in
             defer { self?.textOcrTask = nil }
-            let doc = await Task.detached(priority: .userInitiated) {
-                Self.recognizeCharacterDocument(in: image)
-            }.value
-            guard !Task.isCancelled, let self, self.item.imageID == targetID else { return }
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled, let self, self.window != nil, self.item.imageID == targetID else { return }
+            let doc: PinTextDocument = await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    Self.ocrQueue.async {
+                        if cancelled.withLock({ $0 }) {
+                            continuation.resume(returning: PinTextDocument(lines: [], chars: []))
+                            return
+                        }
+                        continuation.resume(returning: Self.recognizeCharacterDocument(in: image))
+                    }
+                }
+            } onCancel: {
+                cancelled.withLock { $0 = true }
+            }
+            guard !Task.isCancelled, self.window != nil, self.item.imageID == targetID else { return }
             self.analyzedImageID = targetID
             self.textDoc = doc
             self.textOverlay.document = doc
