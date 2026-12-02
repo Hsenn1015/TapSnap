@@ -393,6 +393,9 @@ internal sealed class ClipboardHistoryWindow : Window
         {
             Width = 28,
             Height = 28,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
             Margin = new Thickness(6, 0, 0, 0),
             Cursor = Cursors.Hand,
             Background = palette.Panel,
@@ -459,6 +462,9 @@ internal sealed class ClipboardHistoryWindow : Window
         {
             Width = 20,
             Height = 20,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
             Visibility = Visibility.Collapsed,
             Cursor = Cursors.Hand,
             Background = Brushes.Transparent,
@@ -484,8 +490,14 @@ internal sealed class ClipboardHistoryWindow : Window
         searchBox.CaretBrush = palette.Foreground;
         searchBox.Background = Brushes.Transparent;
         searchBox.BorderThickness = new Thickness(0);
+        searchBox.Padding = new Thickness(0);
+        searchBox.MinHeight = 0;
+        searchBox.VerticalAlignment = VerticalAlignment.Center;
         searchBox.VerticalContentAlignment = VerticalAlignment.Center;
+        searchBox.Template = BareTextBoxTemplate(VerticalAlignment.Center);
         AutomationProperties.SetName(searchBox, "搜索剪贴板历史");
+        searchBox.GotKeyboardFocus += (_, _) => searchBorder.BorderBrush = accentBrush;
+        searchBox.LostKeyboardFocus += (_, _) => searchBorder.BorderBrush = palette.Border;
         searchBox.TextChanged += (_, _) =>
         {
             searchQuery = searchBox.Text ?? "";
@@ -1205,7 +1217,8 @@ internal sealed class ClipboardHistoryWindow : Window
                 TextWrapping = TextWrapping.Wrap,
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 Padding = new Thickness(10),
-                AcceptsReturn = true
+                AcceptsReturn = true,
+                Template = BareTextBoxTemplate(VerticalAlignment.Stretch)
             };
             container.Children.Add(new Border
             {
@@ -1271,6 +1284,9 @@ internal sealed class ClipboardHistoryWindow : Window
         {
             Width = 26,
             Height = 26,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
             Margin = new Thickness(0, 0, 6, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = palette.Muted,
@@ -1293,6 +1309,9 @@ internal sealed class ClipboardHistoryWindow : Window
         {
             Width = 24,
             Height = 24,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
             Margin = new Thickness(3, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
             Foreground = foreground,
@@ -1307,6 +1326,17 @@ internal sealed class ClipboardHistoryWindow : Window
         AutomationProperties.SetName(button, label);
         button.Click += (_, e) => { e.Handled = true; invoke(); };
         return button;
+    }
+
+    private static ControlTemplate BareTextBoxTemplate(VerticalAlignment hostAlignment)
+    {
+        var host = new FrameworkElementFactory(typeof(ScrollViewer)) { Name = "PART_ContentHost" };
+        host.SetValue(FrameworkElement.VerticalAlignmentProperty, hostAlignment);
+        host.SetValue(Control.BackgroundProperty, Brushes.Transparent);
+        host.SetValue(Control.BorderThicknessProperty, new Thickness(0));
+        host.SetValue(Control.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+        host.SetValue(UIElement.FocusableProperty, false);
+        return new ControlTemplate(typeof(TextBox)) { VisualTree = host };
     }
 
     private Button PrimaryActionButton(string label, Action invoke)
