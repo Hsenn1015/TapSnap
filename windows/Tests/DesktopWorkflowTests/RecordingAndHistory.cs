@@ -70,7 +70,7 @@ internal static partial class Program
         window.Close();
 
         // 验证收藏置顶与侧边垂落画廊样式目录及呼出/收起生命周期
-        Require(DropGalleryCatalog.Styles.SequenceEqual(["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片"]),
+        Require(DropGalleryCatalog.Styles.SequenceEqual(["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片", "日光白胶片"]),
             "Unexpected drop gallery styles.");
         var textEntry = history.Entries.First(e => e.Text == example);
         history.TogglePin(textEntry.Id);

@@ -246,6 +246,7 @@ public enum DropGalleryStyle: String, CaseIterable, Codable, Hashable, Sendable 
     case twinCord
     case wovenStrap
     case cinemaFilm
+    case daylightFilm
 
     public var displayName: String {
         switch self {
@@ -254,6 +255,7 @@ public enum DropGalleryStyle: String, CaseIterable, Codable, Hashable, Sendable 
         case .twinCord: return "双轨垂绳画廊"
         case .wovenStrap: return "相机编织宽挂带"
         case .cinemaFilm: return "暗房电影胶片"
+        case .daylightFilm: return "日光白胶片"
         }
     }
 }

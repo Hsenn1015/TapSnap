@@ -162,18 +162,18 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
         let defaults = Settings.withDefaultShortcuts()
         XCTAssertNotNil(defaults.shortcuts[ShortcutAction.showGallery.rawValue])
         XCTAssertEqual(DropGalleryStyle.allCases.map(\.displayName),
-                       ["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片"])
+                       ["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片", "日光白胶片"])
 
         var settings = Settings()
         settings.clipboard.windowWidth = 820
         settings.clipboard.windowHeight = 560
-        settings.clipboard.galleryStyle = .cinemaFilm
+        settings.clipboard.galleryStyle = .daylightFilm
         settings.clipboard.galleryEdge = .left
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(Settings.self, from: encoded)
         XCTAssertEqual(decoded.clipboard.windowWidth, 820)
         XCTAssertEqual(decoded.clipboard.windowHeight, 560)
-        XCTAssertEqual(decoded.clipboard.galleryStyle, .cinemaFilm)
+        XCTAssertEqual(decoded.clipboard.galleryStyle, .daylightFilm)
         XCTAssertEqual(decoded.clipboard.galleryEdge, .left)
     }
 }

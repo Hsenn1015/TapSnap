@@ -679,7 +679,8 @@ private final class DropGalleryCanvasView: NSView {
         recalculateCapacity()
         let visibleSlice = Array(entries.dropFirst(scrollOffset).prefix(visibleCapacity))
         let count = max(1, visibleSlice.count)
-        let spacing: CGFloat = style == .cinemaFilm ? 114 : 112
+        let isFilm = style == .cinemaFilm || style == .daylightFilm
+        let spacing: CGFloat = isFilm ? 114 : 112
         let topPad: CGFloat = 28
         let fullLength = min(bounds.height - 64, topPad + CGFloat(count) * spacing + 22)
         let currentLength = fullLength * dropProgress
@@ -691,7 +692,9 @@ private final class DropGalleryCanvasView: NSView {
         // 2. 背景绳索 / 宽挂带 / 胶片本体
         switch style {
         case .cinemaFilm:
-            drawCinemaFilmStrip(in: ctx, cx: cx, length: currentLength)
+            drawCinemaFilmStrip(in: ctx, cx: cx, length: currentLength, isLight: false)
+        case .daylightFilm:
+            drawCinemaFilmStrip(in: ctx, cx: cx, length: currentLength, isLight: true)
         case .twistedHemp:
             drawTwistedHempRope(in: ctx, cx: cx, length: currentLength)
         case .leicaParacord:
@@ -717,7 +720,7 @@ private final class DropGalleryCanvasView: NSView {
                 let baseTilt: CGFloat
                 let baseOffsetX: CGFloat
                 switch style {
-                case .cinemaFilm:
+                case .cinemaFilm, .daylightFilm:
                     baseTilt = 0
                     baseOffsetX = 0
                 case .twinCord:
@@ -728,14 +731,14 @@ private final class DropGalleryCanvasView: NSView {
                     baseOffsetX = Self.organicOffsetsX[idx % Self.organicOffsetsX.count]
                 }
 
-                let wobble = cardWobbleAngles[idx] * (style == .cinemaFilm ? 0.22 : 1.0)
+                let wobble = cardWobbleAngles[idx] * (isFilm ? 0.22 : 1.0)
                 let rotation = (baseTilt + wobble) * (1 - hover)
                 let peekDir: CGFloat = edge == .right ? -1 : 1
                 let centerX = cx + baseOffsetX * (1 - hover) + peekDir * (16 * hover)
                 let scale: CGFloat = 1.0 + 0.09 * hover
 
-                let cardW: CGFloat = style == .cinemaFilm ? 132 : 148
-                let cardH: CGFloat = style == .cinemaFilm ? 86 : 92
+                let cardW: CGFloat = isFilm ? 132 : 148
+                let cardH: CGFloat = isFilm ? 86 : 92
                 let cardRect = CGRect(
                     x: centerX - (cardW * scale) / 2,
                     y: cardY - (cardH * scale) / 2,
@@ -974,23 +977,33 @@ private final class DropGalleryCanvasView: NSView {
         ctx.restoreGState()
     }
 
-    // MARK: 样式 5 — 暗房电影胶片（半透磨砂胶片 + 两侧齿孔）
+    // MARK: 样式 5 & 6 — 暗房电影胶片 / 日光白胶片（半透磨砂胶片 + 两侧齿孔）
 
-    private func drawCinemaFilmStrip(in ctx: CGContext, cx: CGFloat, length: CGFloat) {
+    private func drawCinemaFilmStrip(in ctx: CGContext, cx: CGFloat, length: CGFloat, isLight: Bool) {
         guard length > 4 else { return }
         ctx.saveGState()
         let filmW: CGFloat = 166
         let rect = CGRect(x: cx - filmW / 2, y: 0, width: filmW, height: length)
         let path = CGPath(roundedRect: rect, cornerWidth: 10, cornerHeight: 10, transform: nil)
 
-        ctx.setShadow(offset: CGSize(width: 0, height: 6), blur: 16, color: NSColor.black.withAlphaComponent(0.45).cgColor)
+        ctx.setShadow(
+            offset: CGSize(width: 0, height: 6),
+            blur: 16,
+            color: NSColor.black.withAlphaComponent(isLight ? 0.22 : 0.45).cgColor
+        )
         ctx.addPath(path)
-        ctx.setFillColor(NSColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 0.88).cgColor)
+        let stripFill = isLight
+            ? NSColor(red: 0.98, green: 0.985, blue: 0.992, alpha: 0.92)
+            : NSColor(red: 0.08, green: 0.09, blue: 0.11, alpha: 0.88)
+        ctx.setFillColor(stripFill.cgColor)
         ctx.fillPath()
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
         ctx.addPath(path)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.14).cgColor)
+        let borderColor = isLight
+            ? NSColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.14)
+            : NSColor.white.withAlphaComponent(0.14)
+        ctx.setStrokeColor(borderColor.cgColor)
         ctx.setLineWidth(1)
         ctx.strokePath()
 
@@ -1000,12 +1013,15 @@ private final class DropGalleryCanvasView: NSView {
         ctx.clip()
         let holeW: CGFloat = 7
         let holeH: CGFloat = 10
+        let holeColor = isLight
+            ? NSColor(red: 0.09, green: 0.10, blue: 0.13, alpha: 0.20)
+            : NSColor.white.withAlphaComponent(0.16)
         var y: CGFloat = 10
         while y < length - 8 {
             for hx in [rect.minX + 5.5, rect.maxX - 5.5 - holeW] {
                 let hole = CGPath(roundedRect: CGRect(x: hx, y: y, width: holeW, height: holeH), cornerWidth: 2, cornerHeight: 2, transform: nil)
                 ctx.addPath(hole)
-                ctx.setFillColor(NSColor.white.withAlphaComponent(0.16).cgColor)
+                ctx.setFillColor(holeColor.cgColor)
                 ctx.fillPath()
             }
             y += 18
@@ -1028,7 +1044,8 @@ private final class DropGalleryCanvasView: NSView {
         ctx.translateBy(x: geom.center.x, y: geom.center.y)
         ctx.rotate(by: geom.rotationDeg * .pi / 180)
 
-        let corner: CGFloat = style == .cinemaFilm ? 4 : 9
+        let isFilm = style == .cinemaFilm || style == .daylightFilm
+        let corner: CGFloat = isFilm ? 4 : 9
         let framePath = CGPath(roundedRect: localRect, cornerWidth: corner, cornerHeight: corner, transform: nil)
 
         // 投影
@@ -1036,7 +1053,7 @@ private final class DropGalleryCanvasView: NSView {
         ctx.setShadow(
             offset: CGSize(width: 0, height: 6 + hover * 4),
             blur: 14 + hover * 8,
-            color: NSColor.black.withAlphaComponent(0.36 + hover * 0.14).cgColor
+            color: NSColor.black.withAlphaComponent((style == .daylightFilm ? 0.16 : 0.36) + hover * 0.14).cgColor
         )
         let frameFill: NSColor
         switch style {
@@ -1048,6 +1065,8 @@ private final class DropGalleryCanvasView: NSView {
             frameFill = NSColor(white: isDark ? 0.14 : 0.97, alpha: 0.96)
         case .cinemaFilm:
             frameFill = NSColor(white: 0.06, alpha: 0.95)
+        case .daylightFilm:
+            frameFill = NSColor(white: 1.0, alpha: 0.98)
         }
         ctx.addPath(framePath)
         ctx.setFillColor(frameFill.cgColor)
@@ -1055,7 +1074,7 @@ private final class DropGalleryCanvasView: NSView {
         ctx.restoreGState()
 
         // 内部图片区域
-        let pad: CGFloat = style == .twistedHemp ? 4.0 : (style == .cinemaFilm ? 2.0 : 2.5)
+        let pad: CGFloat = style == .twistedHemp ? 4.0 : (isFilm ? 2.0 : 2.5)
         let imgRect = localRect.insetBy(dx: pad, dy: pad)
         let imgPath = CGPath(roundedRect: imgRect, cornerWidth: max(2, corner - 2), cornerHeight: max(2, corner - 2), transform: nil)
 
@@ -1087,24 +1106,35 @@ private final class DropGalleryCanvasView: NSView {
         ctx.draw(image, in: drawRect)
         ctx.restoreGState()
 
-        // 暗房电影胶片的琥珀色底片编号水印
-        if style == .cinemaFilm {
+        // 电影胶片的底片编号水印（暗房琥珀 / 日光浅灰）
+        if style == .cinemaFilm || style == .daylightFilm {
+            let isLight = style == .daylightFilm
             let code = String(format: "%02dA · SNAP", slotNumber)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 8.5, weight: .semibold),
-                .foregroundColor: NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.88)
+                .foregroundColor: isLight
+                    ? NSColor(red: 0.25, green: 0.28, blue: 0.34, alpha: 0.92)
+                    : NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.88)
             ]
             let badgeRect = CGRect(x: imgRect.minX + 5, y: imgRect.minY + 3, width: 80, height: 12)
-            ctx.setFillColor(NSColor.black.withAlphaComponent(0.45).cgColor)
+            let barBg = isLight
+                ? NSColor.white.withAlphaComponent(0.78)
+                : NSColor.black.withAlphaComponent(0.45)
+            ctx.setFillColor(barBg.cgColor)
             ctx.fill(CGRect(x: imgRect.minX, y: imgRect.minY, width: imgRect.width, height: 16))
             (code as NSString).draw(in: badgeRect, withAttributes: attrs)
         }
         ctx.restoreGState()
 
         // 外框高光边
-        let strokeColor: NSColor = hover > 0.3
-            ? NSColor(red: 0.56, green: 0.64, blue: 1.0, alpha: 0.85)
-            : NSColor.white.withAlphaComponent(style == .twistedHemp ? 0.55 : 0.22)
+        let strokeColor: NSColor
+        if hover > 0.3 {
+            strokeColor = NSColor(red: 0.56, green: 0.64, blue: 1.0, alpha: 0.85)
+        } else if style == .daylightFilm {
+            strokeColor = NSColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.14)
+        } else {
+            strokeColor = NSColor.white.withAlphaComponent(style == .twistedHemp ? 0.55 : 0.22)
+        }
         ctx.addPath(framePath)
         ctx.setStrokeColor(strokeColor.cgColor)
         ctx.setLineWidth(hover > 0.3 ? 1.4 : 0.9)
@@ -1167,7 +1197,7 @@ private final class DropGalleryCanvasView: NSView {
             ctx.setLineWidth(0.7)
             ctx.addPath(path)
             ctx.strokePath()
-        case .cinemaFilm:
+        case .cinemaFilm, .daylightFilm:
             break
         }
     }
@@ -1350,21 +1380,28 @@ private final class DropGalleryCanvasView: NSView {
             ctx.setLineWidth(2.4)
             ctx.strokeEllipse(in: disc.insetBy(dx: 2.5, dy: 2.5))
 
-        case .cinemaFilm:
-            // 35MM 胶片拉片
+        case .cinemaFilm, .daylightFilm:
+            // 35MM 胶片拉片（暗房黑金 / 日光霜白）
+            let isLight = style == .daylightFilm
             let pill = CGRect(x: cx - 32, y: bottomY - 4, width: 64, height: 20)
             handleRect = pill.insetBy(dx: -4, dy: -4)
             let path = CGPath(roundedRect: pill, cornerWidth: 10, cornerHeight: 10, transform: nil)
             ctx.addPath(path)
-            ctx.setFillColor(NSColor(white: 0.12, alpha: 0.94).cgColor)
+            ctx.setFillColor((isLight
+                ? NSColor(red: 0.99, green: 0.99, blue: 1.0, alpha: 0.96)
+                : NSColor(white: 0.12, alpha: 0.94)).cgColor)
             ctx.fillPath()
-            ctx.setStrokeColor(NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.65).cgColor)
+            ctx.setStrokeColor((isLight
+                ? NSColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.16)
+                : NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.65)).cgColor)
             ctx.setLineWidth(1)
             ctx.addPath(path)
             ctx.strokePath()
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .bold),
-                .foregroundColor: NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.95)
+                .foregroundColor: isLight
+                    ? NSColor(red: 0.24, green: 0.27, blue: 0.34, alpha: 0.95)
+                    : NSColor(red: 0.98, green: 0.72, blue: 0.28, alpha: 0.95)
             ]
             let txt = "35MM" as NSString
             let sz = txt.size(withAttributes: attrs)

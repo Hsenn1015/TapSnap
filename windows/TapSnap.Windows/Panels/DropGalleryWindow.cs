@@ -21,7 +21,8 @@ internal static class DropGalleryCatalog
         "徕卡编织伞绳",
         "双轨垂绳画廊",
         "相机编织宽挂带",
-        "暗房电影胶片"
+        "暗房电影胶片",
+        "日光白胶片"
     ];
 
     public static readonly string[] Edges = ["屏幕右侧", "屏幕左侧"];
@@ -650,7 +651,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
         var visibleSlice = entries.Skip(scrollOffset).Take(visibleCapacity).ToList();
         int count = Math.Max(1, visibleSlice.Count);
-        double spacing = style == "暗房电影胶片" ? 114 : 112;
+        bool isFilm = style is "暗房电影胶片" or "日光白胶片";
+        double spacing = isFilm ? 114 : 112;
         const double topPad = 28;
         double fullLength = Math.Min(ActualHeight - 64, topPad + count * spacing + 22);
         double currentLength = fullLength * dropProgress;
@@ -665,7 +667,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         // 2. 挂绳 / 宽挂带 / 胶片底材
         switch (style)
         {
-            case "暗房电影胶片": DrawCinemaFilmStrip(dc, cx, currentLength); break;
+            case "暗房电影胶片": DrawCinemaFilmStrip(dc, cx, currentLength, isLight: false); break;
+            case "日光白胶片": DrawCinemaFilmStrip(dc, cx, currentLength, isLight: true); break;
             case "扭绞天然麻绳": DrawTwistedHempRope(dc, cx, currentLength); break;
             case "徕卡编织伞绳": DrawLeicaParacord(dc, cx, currentLength); break;
             case "双轨垂绳画廊": DrawTwinCords(dc, cx, currentLength); break;
@@ -692,20 +695,20 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
                 double baseTilt = style switch
                 {
-                    "暗房电影胶片" => 0,
+                    "暗房电影胶片" or "日光白胶片" => 0,
                     "双轨垂绳画廊" => OrganicTilts[idx % OrganicTilts.Length] * 0.45,
                     _ => OrganicTilts[idx % OrganicTilts.Length]
                 };
-                double baseOffsetX = style is "暗房电影胶片" or "双轨垂绳画廊" ? 0 : OrganicOffsetsX[idx % OrganicOffsetsX.Length];
+                double baseOffsetX = isFilm || style == "双轨垂绳画廊" ? 0 : OrganicOffsetsX[idx % OrganicOffsetsX.Length];
 
-                double wobble = cardWobbleAngles[idx] * (style == "暗房电影胶片" ? 0.22 : 1.0);
+                double wobble = cardWobbleAngles[idx] * (isFilm ? 0.22 : 1.0);
                 double rotation = (baseTilt + wobble) * (1.0 - hover);
                 double peekDir = edge == "right" ? -1.0 : 1.0;
                 double centerX = cx + baseOffsetX * (1.0 - hover) + peekDir * (16.0 * hover);
                 double scale = 1.0 + 0.09 * hover;
 
-                double cardW = (style == "暗房电影胶片" ? 132 : 148) * scale;
-                double cardH = (style == "暗房电影胶片" ? 86 : 92) * scale;
+                double cardW = (isFilm ? 132 : 148) * scale;
+                double cardH = (isFilm ? 86 : 92) * scale;
                 var cardRect = new Rect(centerX - cardW / 2, cardY - cardH / 2, cardW, cardH);
 
                 var actionHits = hover > 0.25 ? ComputeActionHits(entry, cardRect) : [];
@@ -844,20 +847,21 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         dc.Pop();
     }
 
-    private void DrawCinemaFilmStrip(DrawingContext dc, double cx, double length)
+    private void DrawCinemaFilmStrip(DrawingContext dc, double cx, double length, bool isLight)
     {
         if (length <= 4) return;
         const double filmW = 166;
         var rect = new Rect(cx - filmW / 2, 0, filmW, length);
 
-        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(95, 0, 0, 0)), null, new Rect(rect.X + 2, 4, filmW, length), 10, 10);
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(isLight ? (byte)52 : (byte)95, 0, 0, 0)), null,
+            new Rect(rect.X + 2, 4, filmW, length), 10, 10);
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(Color.FromArgb(228, 20, 23, 28)),
-            new Pen(new SolidColorBrush(Color.FromArgb(36, 255, 255, 255)), 1.0),
+            new SolidColorBrush(isLight ? Color.FromArgb(236, 250, 251, 253) : Color.FromArgb(228, 20, 23, 28)),
+            new Pen(new SolidColorBrush(isLight ? Color.FromArgb(36, 15, 23, 42) : Color.FromArgb(36, 255, 255, 255)), 1.0),
             rect, 10, 10);
 
         dc.PushClip(new RectangleGeometry(rect, 10, 10));
-        var holeBrush = new SolidColorBrush(Color.FromArgb(42, 255, 255, 255));
+        var holeBrush = new SolidColorBrush(isLight ? Color.FromArgb(52, 24, 24, 27) : Color.FromArgb(42, 255, 255, 255));
         for (double y = 10; y < length - 8; y += 18)
         {
             dc.DrawRoundedRectangle(holeBrush, null, new Rect(rect.Left + 5.5, y, 7, 10), 2, 2);
@@ -880,11 +884,12 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         double w = geom.CardRect.Width;
         double h = geom.CardRect.Height;
         var localRect = new Rect(-w / 2, -h / 2, w, h);
-        double corner = style == "暗房电影胶片" ? 4 : 9;
+        bool isFilm = style is "暗房电影胶片" or "日光白胶片";
+        double corner = isFilm ? 4 : 9;
 
         // 卡片软投影
         dc.DrawRoundedRectangle(
-            new SolidColorBrush(Color.FromArgb((byte)(86 + hover * 34), 0, 0, 0)),
+            new SolidColorBrush(Color.FromArgb((byte)((style == "日光白胶片" ? 42 : 86) + hover * 34), 0, 0, 0)),
             null,
             new Rect(localRect.X + 2, localRect.Y + 5 + hover * 3, w, h),
             corner, corner);
@@ -894,16 +899,19 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             "扭绞天然麻绳" => new SolidColorBrush(Color.FromRgb(245, 240, 230)),
             "徕卡编织伞绳" => new SolidColorBrush(Color.FromArgb(245, 36, 38, 46)),
             "暗房电影胶片" => new SolidColorBrush(Color.FromArgb(242, 16, 17, 20)),
+            "日光白胶片" => new SolidColorBrush(Color.FromArgb(250, 255, 255, 255)),
             _ => new SolidColorBrush(isDark ? Color.FromArgb(245, 36, 38, 44) : Color.FromArgb(245, 248, 249, 252))
         };
         var borderPen = new Pen(
             hover > 0.3
                 ? new SolidColorBrush(Color.FromArgb(220, 142, 163, 255))
-                : new SolidColorBrush(Color.FromArgb((byte)(style == "扭绞天然麻绳" ? 140 : 56), 255, 255, 255)),
+                : style == "日光白胶片"
+                    ? new SolidColorBrush(Color.FromArgb(36, 15, 23, 42))
+                    : new SolidColorBrush(Color.FromArgb((byte)(style == "扭绞天然麻绳" ? 140 : 56), 255, 255, 255)),
             hover > 0.3 ? 1.4 : 0.9);
         dc.DrawRoundedRectangle(frameFill, borderPen, localRect, corner, corner);
 
-        double pad = style == "扭绞天然麻绳" ? 4.0 : (style == "暗房电影胶片" ? 2.0 : 2.5);
+        double pad = style == "扭绞天然麻绳" ? 4.0 : (isFilm ? 2.0 : 2.5);
         var imgRect = new Rect(localRect.X + pad, localRect.Y + pad, Math.Max(1, w - pad * 2), Math.Max(1, h - pad * 2));
         double imgCorner = Math.Max(2, corner - 2);
 
@@ -916,10 +924,14 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         var drawRect = new Rect(imgRect.X + (imgRect.Width - drawW) / 2, imgRect.Y + (imgRect.Height - drawH) / 2, drawW, drawH);
         dc.DrawImage(thumb, drawRect);
 
-        if (style == "暗房电影胶片")
+        if (isFilm)
         {
-            dc.DrawRectangle(new SolidColorBrush(Color.FromArgb(120, 0, 0, 0)), null, new Rect(imgRect.X, imgRect.Y, imgRect.Width, 16));
-            var ft = MakeText($"{slotNumber:00}A · SNAP", monoTypeface, 8.5, new SolidColorBrush(Color.FromArgb(228, 250, 184, 71)), dpi);
+            bool isLight = style == "日光白胶片";
+            dc.DrawRectangle(
+                new SolidColorBrush(isLight ? Color.FromArgb(200, 255, 255, 255) : Color.FromArgb(120, 0, 0, 0)),
+                null, new Rect(imgRect.X, imgRect.Y, imgRect.Width, 16));
+            var ft = MakeText($"{slotNumber:00}A · SNAP", monoTypeface, 8.5,
+                new SolidColorBrush(isLight ? Color.FromArgb(235, 63, 69, 86) : Color.FromArgb(228, 250, 184, 71)), dpi);
             dc.DrawText(ft, new Point(imgRect.X + 5, imgRect.Y + 2.5));
         }
         dc.Pop();
@@ -1087,12 +1099,17 @@ internal sealed class DropGalleryCanvas : FrameworkElement
                 break;
             }
             case "暗房电影胶片":
+            case "日光白胶片":
             {
+                bool isLight = style == "日光白胶片";
                 var pill = new Rect(cx - 32, bottomY - 4, 64, 20);
                 handleRect = new Rect(pill.X - 4, pill.Y - 4, pill.Width + 8, pill.Height + 8);
-                dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(240, 28, 30, 36)),
-                    new Pen(new SolidColorBrush(Color.FromArgb(170, 250, 184, 71)), 1.0), pill, 10, 10);
-                var ft = MakeText("35MM", monoTypeface, 9.5, new SolidColorBrush(Color.FromRgb(250, 184, 71)), dpi);
+                dc.DrawRoundedRectangle(
+                    new SolidColorBrush(isLight ? Color.FromArgb(245, 253, 253, 255) : Color.FromArgb(240, 28, 30, 36)),
+                    new Pen(new SolidColorBrush(isLight ? Color.FromArgb(42, 15, 23, 42) : Color.FromArgb(170, 250, 184, 71)), 1.0),
+                    pill, 10, 10);
+                var ft = MakeText("35MM", monoTypeface, 9.5,
+                    new SolidColorBrush(isLight ? Color.FromRgb(60, 68, 86) : Color.FromRgb(250, 184, 71)), dpi);
                 dc.DrawText(ft, new Point(pill.X + (pill.Width - ft.Width) / 2, pill.Y + (pill.Height - ft.Height) / 2));
                 break;
             }
