@@ -486,6 +486,22 @@ private struct GeneralSettings: View {
                     .frame(width: 156)
                 }
                 SnapRowDivider(theme: theme)
+                SnapSettingRow("展示数量", subtitle: "拖动底部拉手或右键画廊也可随时调节长度", theme: theme) {
+                    let current = config.settings.clipboard.galleryMaxItems
+                    let options = Array(Set([4, 6, 8, 10, 12, current])).sorted()
+                    Picker("展示数量", selection: Binding(
+                        get: { config.settings.clipboard.galleryMaxItems },
+                        set: { value in config.update { $0.clipboard.galleryMaxItems = value } }
+                    )) {
+                        ForEach(options, id: \.self) { count in
+                            Text("\(count) 张").tag(count)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 156)
+                }
+                SnapRowDivider(theme: theme)
                 SnapSettingRow("即时体验", subtitle: "呼出侧边画廊查看最近截图并可拖出直接贴图", theme: theme) {
                     Button("呼出预览") {
                         environment.dropGalleryPanel.toggle()

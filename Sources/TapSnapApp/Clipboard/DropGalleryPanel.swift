@@ -81,10 +81,11 @@ final class DropGalleryPanel: NSObject {
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         let edge = config.settings.clipboard.galleryEdge
         let style = config.settings.clipboard.galleryStyle
+        let maxItems = config.settings.clipboard.galleryMaxItems
         let currentTheme = theme()
 
         let panelWidth: CGFloat = 296
-        let panelHeight = min(visible.height - 8, 660)
+        let panelHeight = Self.panelHeight(forMaxItems: maxItems, style: style, visibleHeight: visible.height)
         let originX: CGFloat = edge == .right ? (visible.maxX - panelWidth) : visible.minX
         let originY: CGFloat = visible.maxY - panelHeight
         let frame = CGRect(x: originX, y: originY, width: panelWidth, height: panelHeight)
@@ -109,6 +110,7 @@ final class DropGalleryPanel: NSObject {
             frame: CGRect(origin: .zero, size: frame.size),
             style: style,
             edge: edge,
+            maxItems: maxItems,
             isDark: currentTheme.isDark,
             entries: history.recentImageEntries
         )
@@ -121,6 +123,24 @@ final class DropGalleryPanel: NSObject {
             self?.pinImageAt(image, screenPoint)
             self?.notify("已贴到桌面")
             self?.retractAndClose()
+        }
+        view.onToggleEntryPin = { [weak self] entry in
+            guard let self else { return }
+            let willPin = !entry.isPinned
+            self.history.togglePin(entry.id)
+            self.notify(willPin ? "已钉住此图（清空时保留）" : "已取消钉住")
+        }
+        view.onClearUnpinned = { [weak self] in
+            guard let self else { return }
+            let removed = self.history.clearUnpinnedImages()
+            let kept = self.history.recentImageEntries.filter(\.isPinned).count
+            if removed == 0 && kept > 0 {
+                self.notify("全部 \(kept) 张图片均已钉住，未清空")
+            } else if kept > 0 {
+                self.notify("已清空 \(removed) 张未钉住图片，保留 \(kept) 张已钉住图片")
+            } else if removed > 0 {
+                self.notify("已清空 \(removed) 张图片")
+            }
         }
         view.onEdit = { [weak self] image in
             self?.retractAndClose()
@@ -138,6 +158,16 @@ final class DropGalleryPanel: NSObject {
         }
         view.onSelectStyle = { [weak self] nextStyle in
             self?.config.update { $0.clipboard.galleryStyle = nextStyle }
+        }
+        view.onPreviewMaxItems = { [weak self] count in
+            self?.resizeWindow(forMaxItems: count)
+        }
+        view.onCommitMaxItems = { [weak self] count in
+            guard let self else { return }
+            let clamped = min(12, max(3, count))
+            self.config.update { $0.clipboard.galleryMaxItems = clamped }
+            self.resizeWindow(forMaxItems: clamped)
+            self.notify("画廊已设为最多展示 \(clamped) 张")
         }
         view.onToggleEdge = { [weak self] in
             guard let self else { return }
@@ -175,8 +205,8 @@ final class DropGalleryPanel: NSObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] clipboard in
                 guard let self else { return }
-                self.canvasView?.updateStyle(clipboard.galleryStyle, edge: clipboard.galleryEdge)
-                self.repositionWindow(for: clipboard.galleryEdge)
+                self.canvasView?.updateStyle(clipboard.galleryStyle, edge: clipboard.galleryEdge, maxItems: clipboard.galleryMaxItems)
+                self.resizeWindow(forMaxItems: clipboard.galleryMaxItems, edge: clipboard.galleryEdge, style: clipboard.galleryStyle)
             }
 
         installMonitors(for: panel)
@@ -186,14 +216,32 @@ final class DropGalleryPanel: NSObject {
         canvasView?.retract()
     }
 
-    private func repositionWindow(for edge: DropGalleryEdge) {
+    static func panelHeight(forMaxItems maxItems: Int, style: DropGalleryStyle, visibleHeight: CGFloat) -> CGFloat {
+        let clamped = min(12, max(3, maxItems))
+        let isFilm = style == .cinemaFilm || style == .daylightFilm
+        let idealSpacing: CGFloat = isFilm ? 114 : 112
+        let desired = 28 + CGFloat(clamped) * idealSpacing + 18 + 90
+        return min(max(300, visibleHeight - 12), max(300, desired))
+    }
+
+    private func resizeWindow(forMaxItems maxItems: Int, edge: DropGalleryEdge? = nil, style: DropGalleryStyle? = nil) {
         guard let panel = window else { return }
         let screen = panel.screen ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetEdge = edge ?? config.settings.clipboard.galleryEdge
+        let targetStyle = style ?? config.settings.clipboard.galleryStyle
+        let newHeight = Self.panelHeight(forMaxItems: maxItems, style: targetStyle, visibleHeight: visible.height)
         var frame = panel.frame
-        frame.origin.x = edge == .right ? (visible.maxX - frame.width) : visible.minX
-        frame.origin.y = visible.maxY - frame.height
+        frame.size.height = newHeight
+        frame.origin.x = targetEdge == .right ? (visible.maxX - frame.width) : visible.minX
+        frame.origin.y = visible.maxY - newHeight
         panel.setFrame(frame, display: true)
+        canvasView?.frame = CGRect(origin: .zero, size: frame.size)
+        canvasView?.needsDisplay = true
+    }
+
+    private func repositionWindow(for edge: DropGalleryEdge) {
+        resizeWindow(forMaxItems: config.settings.clipboard.galleryMaxItems, edge: edge)
     }
 
     private func installMonitors(for panel: NSWindow) {
@@ -246,7 +294,7 @@ private final class GalleryHostPanel: NSPanel {
 
 private final class DropGalleryCanvasView: NSView {
     struct ActionHit {
-        enum Kind { case copy, pin, edit, ocr }
+        enum Kind { case togglePin, copy, pin, edit, ocr }
         let kind: Kind
         let entry: ClipboardHistory.Entry
         let rect: CGRect
@@ -256,6 +304,7 @@ private final class DropGalleryCanvasView: NSView {
         let index: Int
         let entry: ClipboardHistory.Entry
         let cardRect: CGRect
+        let nailRect: CGRect
         let center: CGPoint
         let rotationDeg: CGFloat
         let scale: CGFloat
@@ -264,21 +313,27 @@ private final class DropGalleryCanvasView: NSView {
 
     var onCopy: ((ClipboardHistory.Entry) -> Void)?
     var onPin: ((CGImage, CGPoint?) -> Void)?
+    var onToggleEntryPin: ((ClipboardHistory.Entry) -> Void)?
+    var onClearUnpinned: (() -> Void)?
     var onEdit: ((CGImage) -> Void)?
     var onRecognize: ((CGImage) -> Void)?
     var onRetractRequest: (() -> Void)?
     var onRetractCompleted: (() -> Void)?
     var onSelectStyle: ((DropGalleryStyle) -> Void)?
+    var onPreviewMaxItems: ((Int) -> Void)?
+    var onCommitMaxItems: ((Int) -> Void)?
     var onToggleEdge: (() -> Void)?
     var onOpenHistory: (() -> Void)?
     var onStartCapture: (() -> Void)?
 
     private var style: DropGalleryStyle
     private var edge: DropGalleryEdge
+    private var maxItems: Int
     private let isDark: Bool
     private var entries: [ClipboardHistory.Entry]
     private var scrollOffset: Int = 0
-    private var visibleCapacity: Int = 4
+    private var visibleCapacity: Int = 6
+    private var lastCardSpacing: CGFloat = 112
 
     // 垂直下落临界阻尼弹簧 + 卡片轻柔微晃动效（绝不剧烈抖动）
     private var dropProgress: CGFloat = 0
@@ -286,21 +341,35 @@ private final class DropGalleryCanvasView: NSView {
     private var targetDrop: CGFloat = 0
     private(set) var isRetracting = false
 
-    private var cardWobbleAngles: [CGFloat] = Array(repeating: 0, count: 6)
-    private var cardWobbleVels: [CGFloat] = Array(repeating: 0, count: 6)
-    private var hoverProgress: [CGFloat] = Array(repeating: 0, count: 6)
+    private var cardWobbleAngles: [CGFloat] = Array(repeating: 0, count: 16)
+    private var cardWobbleVels: [CGFloat] = Array(repeating: 0, count: 16)
+    private var hoverProgress: [CGFloat] = Array(repeating: 0, count: 16)
     private var hoveredSlotIndex: Int?
     private var hoveredAction: ActionHit.Kind?
+    private var hoveredNailSlotIndex: Int?
     private var hoveredHandle = false
     private var hoveredStylePill = false
+    private var hoveredCountPill = false
     private var hoveredEdgePill = false
+    private var hoveredClearPill = false
     private var hoveredEmptyButton = false
+
+    private var confirmClearUnpinned = false
+    private var confirmClearTimer: Timer?
 
     private var slots: [SlotGeometry] = []
     private var handleRect: CGRect = .zero
     private var stylePillRect: CGRect = .zero
+    private var countPillRect: CGRect = .zero
     private var edgePillRect: CGRect = .zero
+    private var clearPillRect: CGRect = .zero
     private var emptyButtonRect: CGRect = .zero
+
+    // 底部拉手拖拽调节展示数量状态
+    private var isHandlePressed = false
+    private var isDraggingHandle = false
+    private var handleDragStartScreenY: CGFloat = 0
+    private var handleDragStartItems: Int = 6
 
     // 拖出贴图状态
     private var dragEntry: ClipboardHistory.Entry?
@@ -315,12 +384,14 @@ private final class DropGalleryCanvasView: NSView {
     // 略带自然歪斜的悬挂基准角（度）与轻微水平错落（pt）
     private static let organicTilts: [CGFloat] = [-2.5, 2.0, -1.7, 2.3, -1.6, 1.9]
     private static let organicOffsetsX: [CGFloat] = [-3.0, 3.5, -2.5, 2.8, -2.0, 2.4]
+    private static let countPresets: [Int] = [4, 6, 8, 10, 12]
 
     override var isFlipped: Bool { true }
 
-    init(frame: CGRect, style: DropGalleryStyle, edge: DropGalleryEdge, isDark: Bool, entries: [ClipboardHistory.Entry]) {
+    init(frame: CGRect, style: DropGalleryStyle, edge: DropGalleryEdge, maxItems: Int, isDark: Bool, entries: [ClipboardHistory.Entry]) {
         self.style = style
         self.edge = edge
+        self.maxItems = min(12, max(3, maxItems))
         self.isDark = isDark
         self.entries = entries
         super.init(frame: frame)
@@ -336,18 +407,32 @@ private final class DropGalleryCanvasView: NSView {
         entries = newEntries
         let maxOffset = max(0, entries.count - visibleCapacity)
         scrollOffset = min(scrollOffset, maxOffset)
+        if entries.isEmpty {
+            resetClearConfirm()
+        }
         triggerGentleSettle(impulse: 5.5)
         needsDisplay = true
     }
 
-    func updateStyle(_ newStyle: DropGalleryStyle, edge newEdge: DropGalleryEdge) {
-        let changed = style != newStyle || edge != newEdge
+    func updateStyle(_ newStyle: DropGalleryStyle, edge newEdge: DropGalleryEdge, maxItems newMaxItems: Int) {
+        let clamped = min(12, max(3, newMaxItems))
+        let changed = style != newStyle || edge != newEdge || maxItems != clamped
         style = newStyle
         edge = newEdge
+        maxItems = clamped
+        recalculateCapacity()
+        let maxOffset = max(0, entries.count - visibleCapacity)
+        scrollOffset = min(scrollOffset, maxOffset)
         if changed {
             triggerGentleSettle(impulse: 7.5)
             needsDisplay = true
         }
+    }
+
+    private func resetClearConfirm() {
+        confirmClearTimer?.invalidate()
+        confirmClearTimer = nil
+        confirmClearUnpinned = false
     }
 
     func expand() {
@@ -359,15 +444,18 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     func retract() {
+        resetClearConfirm()
         isRetracting = true
         targetDrop = 0.0
         dropVelocity = min(dropVelocity, -2.2)
         hoveredSlotIndex = nil
         hoveredAction = nil
+        hoveredNailSlotIndex = nil
         startAnimationLoop()
     }
 
     func stopAnimationLoop() {
+        resetClearConfirm()
         timer?.invalidate()
         timer = nil
     }
@@ -375,14 +463,13 @@ private final class DropGalleryCanvasView: NSView {
     private func triggerGentleSettle(impulse: CGFloat) {
         for i in 0..<cardWobbleVels.count {
             let sign: CGFloat = i.isMultiple(of: 2) ? 1 : -1
-            let factor: CGFloat = 0.72 + CGFloat(i) * 0.09
+            let factor: CGFloat = 0.72 + CGFloat(i % 6) * 0.09
             cardWobbleVels[i] += sign * impulse * factor
         }
     }
 
     private func recalculateCapacity() {
-        let usable = bounds.height - 108
-        visibleCapacity = max(3, min(5, Int(usable / 116)))
+        visibleCapacity = min(12, max(3, maxItems))
     }
 
     private func startAnimationLoop() {
@@ -479,9 +566,12 @@ private final class DropGalleryCanvasView: NSView {
     override func mouseExited(with event: NSEvent) {
         hoveredSlotIndex = nil
         hoveredAction = nil
+        hoveredNailSlotIndex = nil
         hoveredHandle = false
         hoveredStylePill = false
+        hoveredCountPill = false
         hoveredEdgePill = false
+        hoveredClearPill = false
         hoveredEmptyButton = false
         startAnimationLoop()
         needsDisplay = true
@@ -490,26 +580,36 @@ private final class DropGalleryCanvasView: NSView {
     private func updateHover(at point: CGPoint) {
         let prevSlot = hoveredSlotIndex
         let prevAction = hoveredAction
+        let prevNail = hoveredNailSlotIndex
         let prevHandle = hoveredHandle
         let prevStyle = hoveredStylePill
+        let prevCount = hoveredCountPill
         let prevEdge = hoveredEdgePill
+        let prevClear = hoveredClearPill
         let prevEmpty = hoveredEmptyButton
 
         hoveredSlotIndex = nil
         hoveredAction = nil
+        hoveredNailSlotIndex = nil
         hoveredHandle = handleRect.contains(point)
         hoveredStylePill = stylePillRect.contains(point)
+        hoveredCountPill = countPillRect.contains(point)
         hoveredEdgePill = edgePillRect.contains(point)
+        hoveredClearPill = clearPillRect.contains(point)
         hoveredEmptyButton = emptyButtonRect.contains(point)
 
         for slot in slots {
-            // 悬停命中区域略放大以包含动作胶囊
-            let expanded = slot.cardRect.insetBy(dx: -16, dy: -8)
-            if expanded.contains(point) {
+            // 悬停命中区域略放大以包含动作胶囊与右上角钉子
+            let expanded = slot.cardRect.insetBy(dx: -18, dy: -8)
+            if expanded.contains(point) || slot.nailRect.contains(point) {
                 hoveredSlotIndex = slot.index
-                for hit in slot.actionHits where hit.rect.contains(point) {
-                    hoveredAction = hit.kind
-                    break
+                if slot.nailRect.contains(point) {
+                    hoveredNailSlotIndex = slot.index
+                } else {
+                    for hit in slot.actionHits where hit.rect.contains(point) {
+                        hoveredAction = hit.kind
+                        break
+                    }
                 }
                 break
             }
@@ -521,8 +621,9 @@ private final class DropGalleryCanvasView: NSView {
             }
             startAnimationLoop()
         }
-        if prevSlot != hoveredSlotIndex || prevAction != hoveredAction || prevHandle != hoveredHandle
-            || prevStyle != hoveredStylePill || prevEdge != hoveredEdgePill || prevEmpty != hoveredEmptyButton {
+        if prevSlot != hoveredSlotIndex || prevAction != hoveredAction || prevNail != hoveredNailSlotIndex
+            || prevHandle != hoveredHandle || prevStyle != hoveredStylePill || prevCount != hoveredCountPill
+            || prevEdge != hoveredEdgePill || prevClear != hoveredClearPill || prevEmpty != hoveredEmptyButton {
             needsDisplay = true
         }
     }
@@ -539,12 +640,40 @@ private final class DropGalleryCanvasView: NSView {
             }
             return
         }
+        if countPillRect.contains(p) {
+            let next = Self.countPresets.first(where: { $0 > maxItems }) ?? Self.countPresets[0]
+            maxItems = next
+            recalculateCapacity()
+            onCommitMaxItems?(next)
+            triggerGentleSettle(impulse: 6.0)
+            startAnimationLoop()
+            needsDisplay = true
+            return
+        }
         if edgePillRect.contains(p) {
             onToggleEdge?()
             return
         }
+        if clearPillRect.contains(p) && !entries.isEmpty {
+            if confirmClearUnpinned {
+                resetClearConfirm()
+                onClearUnpinned?()
+            } else {
+                confirmClearUnpinned = true
+                confirmClearTimer?.invalidate()
+                confirmClearTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+                    self?.resetClearConfirm()
+                    self?.needsDisplay = true
+                }
+            }
+            needsDisplay = true
+            return
+        }
         if handleRect.contains(p) {
-            onRetractRequest?()
+            isHandlePressed = true
+            isDraggingHandle = false
+            handleDragStartScreenY = NSEvent.mouseLocation.y
+            handleDragStartItems = maxItems
             return
         }
         if entries.isEmpty && emptyButtonRect.contains(p) {
@@ -553,6 +682,10 @@ private final class DropGalleryCanvasView: NSView {
         }
 
         for slot in slots {
+            if slot.nailRect.contains(p) {
+                onToggleEntryPin?(slot.entry)
+                return
+            }
             for hit in slot.actionHits where hit.rect.contains(p) {
                 performAction(hit.kind, entry: hit.entry)
                 return
@@ -572,6 +705,28 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if isHandlePressed {
+            let dy = handleDragStartScreenY - NSEvent.mouseLocation.y // 向下拖为正
+            if abs(dy) >= 6 {
+                isDraggingHandle = true
+            }
+            if isDraggingHandle {
+                let step = max(46, lastCardSpacing * 0.72)
+                let delta = Int((dy / step).rounded())
+                let candidate = min(12, max(3, handleDragStartItems + delta))
+                if candidate != maxItems {
+                    maxItems = candidate
+                    recalculateCapacity()
+                    let maxOffset = max(0, entries.count - visibleCapacity)
+                    scrollOffset = min(scrollOffset, maxOffset)
+                    onPreviewMaxItems?(candidate)
+                    triggerGentleSettle(impulse: delta > 0 ? 4.5 : -4.5)
+                    startAnimationLoop()
+                }
+                needsDisplay = true
+            }
+            return
+        }
         guard dragEntry != nil else { return }
         let p = convert(event.locationInWindow, from: nil)
         dragCurrentPoint = p
@@ -583,6 +738,18 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if isHandlePressed {
+            let dragged = isDraggingHandle
+            isHandlePressed = false
+            isDraggingHandle = false
+            needsDisplay = true
+            if dragged {
+                onCommitMaxItems?(maxItems)
+            } else {
+                onRetractRequest?()
+            }
+            return
+        }
         guard let entry = dragEntry else { return }
         defer {
             dragEntry = nil
@@ -610,7 +777,21 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) {
+        let p = convert(event.locationInWindow, from: nil)
         let menu = NSMenu()
+
+        if let slot = slots.first(where: { $0.cardRect.contains(p) || $0.nailRect.contains(p) }) {
+            let pinItem = NSMenuItem(
+                title: slot.entry.isPinned ? "取消钉住此图" : "钉住此图（清空时保留）",
+                action: #selector(toggleEntryPinFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            pinItem.target = self
+            pinItem.representedObject = slot.entry.id
+            menu.addItem(pinItem)
+            menu.addItem(.separator())
+        }
+
         let styleHeader = NSMenuItem(title: "垂落画廊样式", action: nil, keyEquivalent: "")
         styleHeader.isEnabled = false
         menu.addItem(styleHeader)
@@ -624,6 +805,19 @@ private final class DropGalleryCanvasView: NSView {
         }
 
         menu.addItem(.separator())
+
+        let countRoot = NSMenuItem(title: "展示数量（当前 \(maxItems) 张）", action: nil, keyEquivalent: "")
+        let countSub = NSMenu()
+        for count in [3, 4, 6, 8, 10, 12] {
+            let item = NSMenuItem(title: "\(count) 张", action: #selector(selectMaxItemsFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = count
+            item.state = count == maxItems ? .on : .off
+            countSub.addItem(item)
+        }
+        countRoot.submenu = countSub
+        menu.addItem(countRoot)
+
         let edgeItem = NSMenuItem(
             title: edge == .right ? "切换到屏幕左侧" : "切换到屏幕右侧",
             action: #selector(toggleEdgeFromMenu),
@@ -631,6 +825,14 @@ private final class DropGalleryCanvasView: NSView {
         )
         edgeItem.target = self
         menu.addItem(edgeItem)
+
+        if !entries.isEmpty {
+            let clearItem = NSMenuItem(title: "清空其他（保留已钉住）", action: #selector(clearUnpinnedFromMenu), keyEquivalent: "")
+            clearItem.target = self
+            menu.addItem(clearItem)
+        }
+
+        menu.addItem(.separator())
 
         let historyItem = NSMenuItem(title: "打开完整剪贴板历史…", action: #selector(openHistoryFromMenu), keyEquivalent: "")
         historyItem.target = self
@@ -643,9 +845,27 @@ private final class DropGalleryCanvasView: NSView {
         NSMenu.popUpContextMenu(menu, with: event, for: self)
     }
 
+    @objc private func toggleEntryPinFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let entry = entries.first(where: { $0.id == id }) else { return }
+        onToggleEntryPin?(entry)
+    }
+
     @objc private func selectStyleFromMenu(_ sender: NSMenuItem) {
         guard let raw = sender.representedObject as? String, let chosen = DropGalleryStyle(rawValue: raw) else { return }
         onSelectStyle?(chosen)
+    }
+
+    @objc private func selectMaxItemsFromMenu(_ sender: NSMenuItem) {
+        let count = min(12, max(3, sender.tag))
+        maxItems = count
+        recalculateCapacity()
+        onCommitMaxItems?(count)
+    }
+
+    @objc private func clearUnpinnedFromMenu() {
+        resetClearConfirm()
+        onClearUnpinned?()
     }
 
     @objc private func toggleEdgeFromMenu() { onToggleEdge?() }
@@ -654,6 +874,8 @@ private final class DropGalleryCanvasView: NSView {
 
     private func performAction(_ kind: ActionHit.Kind, entry: ClipboardHistory.Entry) {
         switch kind {
+        case .togglePin:
+            onToggleEntryPin?(entry)
         case .copy:
             onCopy?(entry)
         case .pin:
@@ -678,11 +900,19 @@ private final class DropGalleryCanvasView: NSView {
 
         recalculateCapacity()
         let visibleSlice = Array(entries.dropFirst(scrollOffset).prefix(visibleCapacity))
-        let count = max(1, visibleSlice.count)
+        let count = isDraggingHandle ? max(visibleCapacity, visibleSlice.count) : max(1, visibleSlice.count)
         let isFilm = style == .cinemaFilm || style == .daylightFilm
-        let spacing: CGFloat = isFilm ? 114 : 112
+        let idealSpacing: CGFloat = isFilm ? 114 : 112
         let topPad: CGFloat = 28
-        let fullLength = min(bounds.height - 64, topPad + CGFloat(count) * spacing + 22)
+        let bottomReserve: CGFloat = 90
+        let availableCardsH = max(140, bounds.height - topPad - bottomReserve - 18)
+        let layoutSlots = isDraggingHandle ? visibleCapacity : max(1, visibleSlice.count)
+        let spacing = min(idealSpacing, max(54, availableCardsH / CGFloat(layoutSlots)))
+        lastCardSpacing = spacing
+        let ratio = min(1.0, spacing / idealSpacing)
+        let baseCardW: CGFloat = max(112, (isFilm ? 132 : 148) * (0.76 + 0.24 * ratio))
+        let baseCardH: CGFloat = max(44, (isFilm ? 86 : 92) * ratio)
+        let fullLength = min(bounds.height - bottomReserve, topPad + CGFloat(count) * spacing + 18)
         let currentLength = fullLength * dropProgress
         let cx = anchorX
 
@@ -713,10 +943,10 @@ private final class DropGalleryCanvasView: NSView {
             drawEmptyCard(in: ctx, cx: cx, currentLength: currentLength)
         } else {
             for (idx, entry) in visibleSlice.enumerated() {
-                let targetY = topPad + CGFloat(idx) * spacing + 52
+                let targetY = topPad + CGFloat(idx) * spacing + spacing * 0.46
                 let cardY = targetY * dropProgress - (1 - dropProgress) * 32
-                let alpha = min(1, max(0, (dropProgress - CGFloat(idx) * 0.04) * 1.4))
-                let hover = hoverProgress[idx]
+                let alpha = min(1, max(0, (dropProgress - CGFloat(idx) * 0.03) * 1.4))
+                let hover = idx < hoverProgress.count ? hoverProgress[idx] : 0
                 let baseTilt: CGFloat
                 let baseOffsetX: CGFloat
                 switch style {
@@ -731,20 +961,22 @@ private final class DropGalleryCanvasView: NSView {
                     baseOffsetX = Self.organicOffsetsX[idx % Self.organicOffsetsX.count]
                 }
 
-                let wobble = cardWobbleAngles[idx] * (isFilm ? 0.22 : 1.0)
+                let rawWobble = idx < cardWobbleAngles.count ? cardWobbleAngles[idx] : 0
+                let wobble = rawWobble * (isFilm ? 0.22 : 1.0)
                 let rotation = (baseTilt + wobble) * (1 - hover)
                 let peekDir: CGFloat = edge == .right ? -1 : 1
                 let centerX = cx + baseOffsetX * (1 - hover) + peekDir * (16 * hover)
                 let scale: CGFloat = 1.0 + 0.09 * hover
 
-                let cardW: CGFloat = isFilm ? 132 : 148
-                let cardH: CGFloat = isFilm ? 86 : 92
+                let cardW = baseCardW
+                let cardH = baseCardH
                 let cardRect = CGRect(
                     x: centerX - (cardW * scale) / 2,
                     y: cardY - (cardH * scale) / 2,
                     width: cardW * scale,
                     height: cardH * scale
                 )
+                let nailRect = CGRect(x: cardRect.maxX - 24, y: cardRect.minY + 2, width: 22, height: 22)
 
                 var actionHits: [ActionHit] = []
                 if hover > 0.25 {
@@ -755,6 +987,7 @@ private final class DropGalleryCanvasView: NSView {
                     index: idx,
                     entry: entry,
                     cardRect: cardRect,
+                    nailRect: nailRect,
                     center: CGPoint(x: centerX, y: cardY),
                     rotationDeg: rotation,
                     scale: scale,
@@ -1126,10 +1359,12 @@ private final class DropGalleryCanvasView: NSView {
         }
         ctx.restoreGState()
 
-        // 外框高光边
+        // 外框高光边（已钉住的图片带暖琥珀金边框标识）
         let strokeColor: NSColor
         if hover > 0.3 {
             strokeColor = NSColor(red: 0.56, green: 0.64, blue: 1.0, alpha: 0.85)
+        } else if geom.entry.isPinned {
+            strokeColor = NSColor(red: 0.96, green: 0.65, blue: 0.14, alpha: 0.88)
         } else if style == .daylightFilm {
             strokeColor = NSColor(red: 0.06, green: 0.09, blue: 0.16, alpha: 0.14)
         } else {
@@ -1137,11 +1372,24 @@ private final class DropGalleryCanvasView: NSView {
         }
         ctx.addPath(framePath)
         ctx.setStrokeColor(strokeColor.cgColor)
-        ctx.setLineWidth(hover > 0.3 ? 1.4 : 0.9)
+        ctx.setLineWidth(hover > 0.3 ? 1.4 : (geom.entry.isPinned ? 1.5 : 0.9))
         ctx.strokePath()
 
         // 顶部夹子 / 侧边金属扣件
         drawCardFastener(in: ctx, localRect: localRect)
+
+        // 右上角钉子徽章（已钉住常驻金色图钉；未钉住悬停时淡入可点击图钉）
+        if geom.entry.isPinned || hover > 0.2 {
+            let nailAlpha: CGFloat = geom.entry.isPinned ? 1.0 : min(1, (hover - 0.2) / 0.5)
+            let nailHot = hoveredNailSlotIndex == geom.index
+            drawPinNailBadge(
+                in: ctx,
+                center: CGPoint(x: localRect.maxX - 13, y: localRect.minY + 13),
+                pinned: geom.entry.isPinned,
+                hot: nailHot,
+                alpha: nailAlpha
+            )
+        }
 
         ctx.restoreGState()
 
@@ -1149,6 +1397,57 @@ private final class DropGalleryCanvasView: NSView {
         if hover > 0.25 {
             drawHoverActionBar(in: ctx, geom: geom, alpha: min(1, (hover - 0.25) / 0.55))
         }
+    }
+
+    private func drawPinNailBadge(in ctx: CGContext, center: CGPoint, pinned: Bool, hot: Bool, alpha: CGFloat) {
+        ctx.saveGState()
+        ctx.setAlpha(alpha)
+        let r: CGFloat = hot ? 10.5 : 9.5
+        let circle = CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2)
+
+        ctx.setShadow(offset: CGSize(width: 0, height: 2), blur: 5, color: NSColor.black.withAlphaComponent(0.38).cgColor)
+        if pinned {
+            ctx.setFillColor(NSColor(red: 0.96, green: 0.62, blue: 0.08, alpha: 0.98).cgColor)
+        } else {
+            ctx.setFillColor(NSColor(white: hot ? 0.20 : 0.08, alpha: hot ? 0.90 : 0.72).cgColor)
+        }
+        ctx.fillEllipse(in: circle)
+        ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(pinned ? 0.88 : (hot ? 0.65 : 0.32)).cgColor)
+        ctx.setLineWidth(1.0)
+        ctx.strokeEllipse(in: circle.insetBy(dx: 0.5, dy: 0.5))
+
+        // 手绘精致斜向图钉图标
+        ctx.translateBy(x: center.x, y: center.y)
+        ctx.rotate(by: 0.42)
+        ctx.setStrokeColor(NSColor.white.withAlphaComponent(pinned || hot ? 1.0 : 0.82).cgColor)
+        ctx.setFillColor(NSColor.white.withAlphaComponent(pinned ? 0.96 : 0.20).cgColor)
+        ctx.setLineWidth(1.25)
+        ctx.setLineCap(.round)
+        ctx.setLineJoin(.round)
+
+        // 钉帽 + 钉身
+        let head = CGMutablePath()
+        head.move(to: CGPoint(x: -3.2, y: -4.2))
+        head.addLine(to: CGPoint(x: 3.2, y: -4.2))
+        head.addLine(to: CGPoint(x: 2.3, y: -0.6))
+        head.addLine(to: CGPoint(x: 4.0, y: 1.4))
+        head.addLine(to: CGPoint(x: -4.0, y: 1.4))
+        head.addLine(to: CGPoint(x: -2.3, y: -0.6))
+        head.closeSubpath()
+        ctx.addPath(head)
+        if pinned {
+            ctx.fillPath()
+        } else {
+            ctx.strokePath()
+        }
+
+        // 钉尖
+        ctx.move(to: CGPoint(x: 0, y: 1.4))
+        ctx.addLine(to: CGPoint(x: 0, y: 5.2))
+        ctx.strokePath()
+        ctx.restoreGState()
     }
 
     private func drawCardFastener(in ctx: CGContext, localRect: CGRect) {
@@ -1203,11 +1502,12 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     private func computeActionHits(for entry: ClipboardHistory.Entry, cardRect: CGRect) -> [ActionHit] {
-        let items: [(ActionHit.Kind, CGFloat)] = [(.copy, 34), (.pin, 34), (.edit, 34), (.ocr, 34)]
-        let gap: CGFloat = 4
+        let items: [(ActionHit.Kind, CGFloat)] = [(.togglePin, 31), (.copy, 31), (.pin, 31), (.edit, 31), (.ocr, 31)]
+        let gap: CGFloat = 3
         let totalW = items.reduce(0) { $0 + $1.1 } + gap * CGFloat(items.count - 1)
-        var x = cardRect.midX - totalW / 2
-        let y = cardRect.maxY - 26
+        let idealStart = cardRect.midX - totalW / 2
+        var x = max(10, min(bounds.width - totalW - 10, idealStart))
+        let y = cardRect.maxY - 25
         var result: [ActionHit] = []
         for (kind, w) in items {
             result.append(ActionHit(kind: kind, entry: entry, rect: CGRect(x: x, y: y, width: w, height: 22)))
@@ -1230,7 +1530,7 @@ private final class DropGalleryCanvasView: NSView {
         let pillPath = CGPath(roundedRect: pillRect, cornerWidth: 9, cornerHeight: 9, transform: nil)
         ctx.setShadow(offset: CGSize(width: 0, height: 4), blur: 10, color: NSColor.black.withAlphaComponent(0.42).cgColor)
         ctx.addPath(pillPath)
-        ctx.setFillColor(NSColor(white: 0.09, alpha: 0.86).cgColor)
+        ctx.setFillColor(NSColor(white: 0.09, alpha: 0.88).cgColor)
         ctx.fillPath()
         ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
@@ -1241,22 +1541,28 @@ private final class DropGalleryCanvasView: NSView {
 
         for hit in geom.actionHits {
             let isHot = (hoveredSlotIndex == geom.index && hoveredAction == hit.kind)
-            if isHot {
+            let isPinnedBtn = hit.kind == .togglePin && hit.entry.isPinned
+            if isHot || isPinnedBtn {
                 let bg = CGPath(roundedRect: hit.rect, cornerWidth: 6, cornerHeight: 6, transform: nil)
                 ctx.addPath(bg)
-                ctx.setFillColor(NSColor(red: 0.42, green: 0.50, blue: 1.0, alpha: 0.88).cgColor)
+                if hit.kind == .togglePin {
+                    ctx.setFillColor(NSColor(red: 0.96, green: 0.62, blue: 0.08, alpha: isHot ? 0.96 : 0.78).cgColor)
+                } else {
+                    ctx.setFillColor(NSColor(red: 0.42, green: 0.50, blue: 1.0, alpha: 0.88).cgColor)
+                }
                 ctx.fillPath()
             }
             let title: String
             switch hit.kind {
+            case .togglePin: title = hit.entry.isPinned ? "已钉" : "钉住"
             case .copy: title = "复制"
             case .pin: title = "贴图"
             case .edit: title = "编辑"
             case .ocr: title = "取字"
             }
             let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
-                .foregroundColor: NSColor.white.withAlphaComponent(isHot ? 1.0 : 0.90)
+                .font: NSFont.systemFont(ofSize: 10.2, weight: .semibold),
+                .foregroundColor: NSColor.white.withAlphaComponent(isHot || isPinnedBtn ? 1.0 : 0.90)
             ]
             let size = (title as NSString).size(withAttributes: attrs)
             let pt = CGPoint(x: hit.rect.midX - size.width / 2, y: hit.rect.midY - size.height / 2)
@@ -1408,41 +1714,89 @@ private final class DropGalleryCanvasView: NSView {
             txt.draw(at: CGPoint(x: pill.midX - sz.width / 2, y: pill.midY - sz.height / 2), withAttributes: attrs)
         }
 
-        // 底部轻巧控制条（样式切换 + 左右边缘切换，透明度随下落渐显）
+        // 拖动拉手时显示实时长度指示胶囊
+        if isDraggingHandle {
+            let badgeText = "↕ 最多展示 \(maxItems) 张" as NSString
+            let bAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 10.5, weight: .semibold),
+                .foregroundColor: NSColor.white
+            ]
+            let bw = badgeText.size(withAttributes: bAttrs).width + 18
+            let bx = max(8, min(bounds.width - bw - 8, cx - bw / 2))
+            let by = min(bounds.height - 28, bottomY + 30)
+            drawMiniPill(in: ctx, rect: CGRect(x: bx, y: by, width: bw, height: 22), title: badgeText, attrs: bAttrs, hot: true, danger: false)
+            stylePillRect = .zero
+            countPillRect = .zero
+            edgePillRect = .zero
+            clearPillRect = .zero
+            ctx.restoreGState()
+            return
+        }
+
+        // 底部双行对称控制条（第 1 行：样式 + 数量；第 2 行：左右切换 + 清空其他）
         let ctrlAlpha = max(0, (dropProgress - 0.5) * 2.0)
         if ctrlAlpha > 0.02 {
             ctx.setAlpha(ctrlAlpha)
-            let y = min(bounds.height - 28, bottomY + 30)
-            let styleTitle = style.displayName as NSString
+            let y1 = min(bounds.height - 54, bottomY + 29)
+            let y2 = min(bounds.height - 28, y1 + 26)
             let pillAttrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 10, weight: .medium),
                 .foregroundColor: NSColor.white.withAlphaComponent(0.92)
             ]
-            let sw = styleTitle.size(withAttributes: pillAttrs).width + 18
+
+            let styleTitle = style.displayName as NSString
+            let sw = styleTitle.size(withAttributes: pillAttrs).width + 16
+            let countTitle = "↕ \(maxItems)张" as NSString
+            let cw = countTitle.size(withAttributes: pillAttrs).width + 14
+            let row1W = sw + cw + 6
+            let row1X = max(8, min(bounds.width - row1W - 8, cx - row1W / 2))
+
+            stylePillRect = CGRect(x: row1X, y: y1, width: sw, height: 22)
+            countPillRect = CGRect(x: row1X + sw + 6, y: y1, width: cw, height: 22)
+
+            drawMiniPill(in: ctx, rect: stylePillRect, title: styleTitle, attrs: pillAttrs, hot: hoveredStylePill, danger: false)
+            drawMiniPill(in: ctx, rect: countPillRect, title: countTitle, attrs: pillAttrs, hot: hoveredCountPill, danger: false)
+
             let edgeTitle = (edge == .right ? "⇄ 左侧" : "⇄ 右侧") as NSString
             let ew = edgeTitle.size(withAttributes: pillAttrs).width + 14
-            let totalW = sw + ew + 6
-            let startX = max(8, min(bounds.width - totalW - 8, cx - totalW / 2))
 
-            stylePillRect = CGRect(x: startX, y: y, width: sw, height: 22)
-            edgePillRect = CGRect(x: startX + sw + 6, y: y, width: ew, height: 22)
-
-            drawMiniPill(in: ctx, rect: stylePillRect, title: styleTitle, attrs: pillAttrs, hot: hoveredStylePill)
-            drawMiniPill(in: ctx, rect: edgePillRect, title: edgeTitle, attrs: pillAttrs, hot: hoveredEdgePill)
+            if !entries.isEmpty {
+                let clearTitle = (confirmClearUnpinned ? "确认清空?" : "清空其他") as NSString
+                let clw = clearTitle.size(withAttributes: pillAttrs).width + 14
+                let row2W = ew + clw + 6
+                let row2X = max(8, min(bounds.width - row2W - 8, cx - row2W / 2))
+                edgePillRect = CGRect(x: row2X, y: y2, width: ew, height: 22)
+                clearPillRect = CGRect(x: row2X + ew + 6, y: y2, width: clw, height: 22)
+                drawMiniPill(in: ctx, rect: edgePillRect, title: edgeTitle, attrs: pillAttrs, hot: hoveredEdgePill, danger: false)
+                drawMiniPill(in: ctx, rect: clearPillRect, title: clearTitle, attrs: pillAttrs, hot: hoveredClearPill, danger: confirmClearUnpinned)
+            } else {
+                let row2X = max(8, min(bounds.width - ew - 8, cx - ew / 2))
+                edgePillRect = CGRect(x: row2X, y: y2, width: ew, height: 22)
+                clearPillRect = .zero
+                drawMiniPill(in: ctx, rect: edgePillRect, title: edgeTitle, attrs: pillAttrs, hot: hoveredEdgePill, danger: false)
+            }
         } else {
             stylePillRect = .zero
+            countPillRect = .zero
             edgePillRect = .zero
+            clearPillRect = .zero
         }
         ctx.restoreGState()
     }
 
-    private func drawMiniPill(in ctx: CGContext, rect: CGRect, title: NSString, attrs: [NSAttributedString.Key: Any], hot: Bool) {
+    private func drawMiniPill(in ctx: CGContext, rect: CGRect, title: NSString, attrs: [NSAttributedString.Key: Any], hot: Bool, danger: Bool = false) {
         let path = CGPath(roundedRect: rect, cornerWidth: 11, cornerHeight: 11, transform: nil)
         ctx.addPath(path)
-        ctx.setFillColor(NSColor(white: hot ? 0.22 : 0.10, alpha: 0.84).cgColor)
+        if danger {
+            ctx.setFillColor(NSColor(red: 0.86, green: 0.16, blue: 0.16, alpha: 0.94).cgColor)
+        } else {
+            ctx.setFillColor(NSColor(white: hot ? 0.22 : 0.10, alpha: 0.84).cgColor)
+        }
         ctx.fillPath()
         ctx.addPath(path)
-        ctx.setStrokeColor(NSColor.white.withAlphaComponent(hot ? 0.36 : 0.16).cgColor)
+        ctx.setStrokeColor((danger
+            ? NSColor(red: 1.0, green: 0.55, blue: 0.55, alpha: 0.65)
+            : NSColor.white.withAlphaComponent(hot ? 0.36 : 0.16)).cgColor)
         ctx.setLineWidth(0.75)
         ctx.strokePath()
         let sz = title.size(withAttributes: attrs)

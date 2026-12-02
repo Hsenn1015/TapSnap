@@ -33,6 +33,7 @@ internal static class ToolbarGlyph
             "shield" => "M8,1 L14,3 V8 Q14,12 8,15 Q2,12 2,8 V3Z M6,7 V6 A2,2 0 0 1 10,6 V7 M5,7 H11 V11 H5 Z",
             "⌗" => "M5,2 V11 H14 M2,5 H11 V14",
             "pin" => "M5,2 H11 M6,2 V7 L4,10 H12 L10,7 V2 M8,10 V15",
+            "pin-filled" => "M5,2 H11 M6,2 V7 L4,10 H12 L10,7 V2 Z M8,10 V15",
             "▢" => "M6,5 H14 V14 H6Z M10,5 V2 H2 V11 H6",
             "↓" => "M3,8 V14 H13 V8 M8,2 V10 M5,7 L8,10 L11,7",
             "⎙" => "M5,6 V2 H11 V6 M4,12 H2 V6 H14 V12 H12 M5,9 H11 V15 H5Z M11,8 H12",
@@ -89,7 +90,7 @@ internal static class ToolbarGlyph
         else
             path.SetBinding(Shape.StrokeProperty, new Binding("Foreground") { RelativeSource = new RelativeSource(
                 RelativeSourceMode.FindAncestor, typeof(Control), 1) });
-        if (symbol is "▦" or "star-filled") path.SetBinding(Shape.FillProperty, new Binding("Stroke") { Source = path });
+        if (symbol is "▦" or "star-filled" or "pin-filled") path.SetBinding(Shape.FillProperty, new Binding("Stroke") { Source = path });
         var viewport = new Canvas { Width = 16, Height = 16, IsHitTestVisible = false };
         if (symbol is "◐" or "●")
         {

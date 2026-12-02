@@ -827,6 +827,7 @@ public struct Settings: Codable, Hashable, Sendable {
         public var windowHeight: Double = 480
         private var galleryStyleRaw: String?
         private var galleryEdgeRaw: String?
+        private var galleryMaxItemsRaw: Int?
 
         public var galleryStyle: DropGalleryStyle {
             get { galleryStyleRaw.flatMap(DropGalleryStyle.init(rawValue:)) ?? .twistedHemp }
@@ -838,12 +839,22 @@ public struct Settings: Codable, Hashable, Sendable {
             set { galleryEdgeRaw = newValue == .right ? nil : newValue.rawValue }
         }
 
+        /// 侧边垂落画廊单屏展示数量（3 ~ 12 张，默认 6 张）。
+        public var galleryMaxItems: Int {
+            get { min(12, max(3, galleryMaxItemsRaw ?? 6)) }
+            set {
+                let clamped = min(12, max(3, newValue))
+                galleryMaxItemsRaw = clamped == 6 ? nil : clamped
+            }
+        }
+
         public init() {}
 
         private enum CodingKeys: String, CodingKey {
             case windowWidth, windowHeight
             case galleryStyleRaw = "galleryStyle"
             case galleryEdgeRaw = "galleryEdge"
+            case galleryMaxItemsRaw = "galleryMaxItems"
         }
 
         public init(from decoder: Decoder) throws {
@@ -852,6 +863,7 @@ public struct Settings: Codable, Hashable, Sendable {
             windowHeight = max(400, min(1200, try values.decodeIfPresent(Double.self, forKey: .windowHeight) ?? 480))
             galleryStyleRaw = try values.decodeIfPresent(String.self, forKey: .galleryStyleRaw)
             galleryEdgeRaw = try values.decodeIfPresent(String.self, forKey: .galleryEdgeRaw)
+            galleryMaxItemsRaw = try values.decodeIfPresent(Int.self, forKey: .galleryMaxItemsRaw)
         }
     }
 

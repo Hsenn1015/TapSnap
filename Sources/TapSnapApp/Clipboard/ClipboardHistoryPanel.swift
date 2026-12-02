@@ -93,6 +93,18 @@ final class ClipboardHistoryPanel: NSObject, NSWindowDelegate {
                 self?.close()
                 self?.openGallery()
             },
+            onClear: { [weak self] in
+                guard let self else { return }
+                let removed = self.history.clear(keepingPinned: true)
+                let kept = self.history.entries.filter(\.isPinned).count
+                if removed == 0 && kept > 0 {
+                    self.notify("全部 \(kept) 条记录均已钉住，未清空")
+                } else if kept > 0 {
+                    self.notify("已清空 \(removed) 条记录，保留 \(kept) 条已钉住内容")
+                } else if removed > 0 {
+                    self.notify("已清空 \(removed) 条记录")
+                }
+            },
             onClose: { [weak self] in self?.close() }
         )
 
@@ -319,6 +331,7 @@ struct ClipboardHistoryView: View {
     let onPinText: (String) -> Void
     let onRecognize: (CGImage) -> Void
     let onOpenGallery: () -> Void
+    let onClear: () -> Void
     let onClose: () -> Void
 
     @FocusState private var searchFocused: Bool
@@ -465,7 +478,7 @@ struct ClipboardHistoryView: View {
             if model.confirmClear {
                 Button {
                     model.confirmClear = false
-                    history.clear()
+                    onClear()
                 } label: {
                     Text("确认清空?")
                         .font(.system(size: 11, weight: .semibold))
@@ -476,7 +489,7 @@ struct ClipboardHistoryView: View {
                 }
                 .buttonStyle(SnapPressStyle(scale: 0.95))
             } else {
-                headerIconButton(title: "清空本地剪贴板历史", icon: "trash", active: false) {
+                headerIconButton(title: "清空未钉住记录（已钉住的内容会保留）", icon: "trash", active: false) {
                     model.confirmClear = true
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                         if model.confirmClear { model.confirmClear = false }
@@ -543,7 +556,7 @@ struct ClipboardHistoryView: View {
             Button {
                 model.pinnedOnly.toggle()
             } label: {
-                Image(systemName: model.pinnedOnly ? "star.fill" : "star")
+                Image(systemName: model.pinnedOnly ? "pin.fill" : "pin")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(model.pinnedOnly ? Color.orange : theme.token(.mutedForeground))
                     .frame(width: 28, height: 28)
@@ -554,7 +567,7 @@ struct ClipboardHistoryView: View {
                     }
             }
             .buttonStyle(SnapPressStyle(scale: 0.94))
-            .help(model.pinnedOnly ? "显示全部记录" : "仅看已收藏记录")
+            .help(model.pinnedOnly ? "显示全部记录" : "仅看已钉住记录（清空时保留）")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -636,9 +649,9 @@ struct ClipboardHistoryView: View {
                         .foregroundStyle(theme.token(.mutedForeground))
 
                     detailSmallIconButton(
-                        icon: entry.isPinned ? "star.fill" : "star",
+                        icon: entry.isPinned ? "pin.fill" : "pin",
                         tint: entry.isPinned ? .orange : theme.token(.mutedForeground),
-                        help: entry.isPinned ? "取消收藏" : "收藏置顶（免于自动清理）"
+                        help: entry.isPinned ? "取消钉住" : "钉住（置顶且清空时保留）"
                     ) {
                         history.togglePin(entry.id)
                     }
@@ -761,7 +774,7 @@ struct ClipboardHistoryView: View {
 
     private var emptyState: some View {
         VStack(spacing: 8) {
-            Image(systemName: model.pinnedOnly ? "star" : "doc.on.clipboard")
+            Image(systemName: model.pinnedOnly ? "pin" : "doc.on.clipboard")
                 .font(.system(size: 22, weight: .light))
                 .foregroundStyle(theme.token(.mutedForeground))
                 .frame(width: 44, height: 44)
@@ -777,13 +790,13 @@ struct ClipboardHistoryView: View {
 
     private var emptyTitle: String {
         if !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "没有匹配的记录" }
-        if model.pinnedOnly { return "还没有收藏的记录" }
+        if model.pinnedOnly { return "还没有钉住的记录" }
         return model.filter == .all ? "还没有记录" : "还没有\(model.filter.rawValue)记录"
     }
 
     private var emptySubtitle: String {
         if !model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return "试试更换搜索关键词" }
-        if model.pinnedOnly { return "点亮星标可置顶常用文本或截图" }
+        if model.pinnedOnly { return "点击图钉可钉住常用内容，清空时自动保留" }
         return "复制的文字和截图会自动出现在这里"
     }
 
@@ -870,7 +883,7 @@ private struct HistoryListRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 4) {
                         if entry.isPinned {
-                            Image(systemName: "star.fill")
+                            Image(systemName: "pin.fill")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.orange)
                         }
@@ -913,7 +926,7 @@ private struct HistoryListRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 4) {
                         if entry.isPinned {
-                            Image(systemName: "star.fill")
+                            Image(systemName: "pin.fill")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.orange)
                         }
@@ -942,9 +955,9 @@ private struct HistoryListRow: View {
                     if !isSplit && entry.isImage {
                         rowMiniButton("pencil", help: "编辑图片", action: onEdit)
                     }
-                    rowMiniButton(entry.isPinned ? "star.fill" : "star",
+                    rowMiniButton(entry.isPinned ? "pin.fill" : "pin",
                                   tint: entry.isPinned ? .orange : theme.token(.mutedForeground),
-                                  help: entry.isPinned ? "取消收藏" : "收藏置顶",
+                                  help: entry.isPinned ? "取消钉住" : "钉住（清空时保留）",
                                   action: onTogglePin)
                     rowMiniButton("doc.on.doc", help: "复制", action: onCopy)
                     rowMiniButton("trash", help: "删除", action: onDelete)

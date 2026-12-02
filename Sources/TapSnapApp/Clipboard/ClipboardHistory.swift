@@ -99,7 +99,8 @@ final class ClipboardHistory: ObservableObject {
     }
 
     var recentImageEntries: [Entry] {
-        entries.filter(\.isImage)
+        let images = entries.filter(\.isImage)
+        return images.filter(\.isPinned) + images.filter { !$0.isPinned }
     }
 
     func filteredEntries(filter: Filter, pinnedOnly: Bool = false, query: String = "") -> [Entry] {
@@ -139,10 +140,34 @@ final class ClipboardHistory: ObservableObject {
         archive.flush()
     }
 
-    func clear() {
-        entries.removeAll()
-        persist()
-        archive.flush()
+    /// 清空历史记录。默认保留所有已钉住的条目，返回实际删除的条数。
+    @discardableResult
+    func clear(keepingPinned: Bool = true) -> Int {
+        let before = entries.count
+        if keepingPinned {
+            entries.removeAll { !$0.isPinned }
+        } else {
+            entries.removeAll()
+        }
+        let removed = before - entries.count
+        if removed > 0 || !keepingPinned {
+            persist()
+            archive.flush()
+        }
+        return removed
+    }
+
+    /// 仅清空未钉住的图片记录，保留所有已钉住图片及文字记录（供侧边画廊「清空其他」使用）。
+    @discardableResult
+    func clearUnpinnedImages() -> Int {
+        let before = entries.count
+        entries.removeAll { $0.isImage && !$0.isPinned }
+        let removed = before - entries.count
+        if removed > 0 {
+            persist()
+            archive.flush()
+        }
+        return removed
     }
 
     /// 把某一条放回剪贴板，不把自己恢复的内容再次收录。

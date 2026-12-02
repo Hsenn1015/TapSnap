@@ -69,19 +69,27 @@ internal static partial class Program
         Snapshot((FrameworkElement)window.Content, Path.Combine(output, "clipboard-filters.png"));
         window.Close();
 
-        // 验证收藏置顶与侧边垂落画廊样式目录及呼出/收起生命周期
+        // 验证收藏置顶、清空保留已钉住项与侧边垂落画廊样式目录及呼出/收起生命周期
         Require(DropGalleryCatalog.Styles.SequenceEqual(["扭绞天然麻绳", "徕卡编织伞绳", "双轨垂绳画廊", "相机编织宽挂带", "暗房电影胶片", "日光白胶片"]),
             "Unexpected drop gallery styles.");
+        Require(DropGalleryCatalog.ResolveMaxItems(0) == 6 && DropGalleryCatalog.ResolveMaxItems(10) == 10 && DropGalleryCatalog.ResolveMaxItems(99) == 12,
+            "Unexpected drop gallery max items clamp.");
         var textEntry = history.Entries.First(e => e.Text == example);
+        var imageEntry = history.Entries.First(e => e.ImagePath != null);
         history.TogglePin(textEntry.Id);
         Require(history.Entries.First(e => e.Id == textEntry.Id).Pinned, "Pin toggle did not persist in memory.");
+        Require(history.ClearUnpinnedImages() >= 1, "ClearUnpinnedImages should remove unpinned images.");
+        Require(history.Entries.Any(e => e.Id == textEntry.Id), "ClearUnpinnedImages must keep pinned text.");
+        Require(!history.Entries.Any(e => e.Id == imageEntry.Id), "ClearUnpinnedImages must remove unpinned image.");
+        history.Clear(keepPinned: true);
+        Require(history.Entries.Any(e => e.Id == textEntry.Id && e.Pinned), "Clear(keepPinned: true) must keep pinned entries.");
         history.TogglePin(textEntry.Id);
 
         shortcuts["gallery"].Action();
         var gallery = Application.Current.Windows.OfType<DropGalleryWindow>().Single();
         gallery.UpdateLayout();
         gallery.Close();
-        Console.WriteLine("PASS one-click history segments, pinning, and side drop gallery lifecycle.");
+        Console.WriteLine("PASS one-click history segments, pinning, clear-protection, and side drop gallery lifecycle.");
     }
 
     private static void EditField(Window panel, string name, string text)

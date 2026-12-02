@@ -40,7 +40,9 @@ internal sealed class ClipboardHistory : IDisposable
     public IReadOnlyList<ClipboardEntry> Entries => entries;
 
     public IReadOnlyList<ClipboardEntry> RecentImages() =>
-        entries.Where(e => e.ImagePath != null).ToList();
+        entries.Where(e => e.ImagePath != null)
+            .OrderByDescending(e => e.Pinned)
+            .ToList();
 
     public void Activate(ClipboardEntry entry)
     {
@@ -87,13 +89,42 @@ internal sealed class ClipboardHistory : IDisposable
         Changed?.Invoke();
     }
 
-    public void Clear()
+    /// 清空历史记录。默认保留所有已钉住的条目，返回实际删除的条数。
+    public int Clear(bool keepPinned = true)
     {
-        foreach (var entry in entries) DeleteImage(entry);
-        entries.Clear();
-        thumbnailCache.Clear();
+        var removedEntries = keepPinned ? entries.Where(e => !e.Pinned).ToList() : entries.ToList();
+        if (removedEntries.Count == 0 && keepPinned) return 0;
+        foreach (var entry in removedEntries)
+        {
+            thumbnailCache.Remove(entry.Id);
+            DeleteImage(entry);
+        }
+        if (keepPinned)
+            entries.RemoveAll(e => !e.Pinned);
+        else
+        {
+            entries.Clear();
+            thumbnailCache.Clear();
+        }
         Persist();
         Changed?.Invoke();
+        return removedEntries.Count;
+    }
+
+    /// 仅清空未钉住的图片记录，保留所有已钉住图片及文字记录（供侧边画廊「清空其他」使用）。
+    public int ClearUnpinnedImages()
+    {
+        var removedEntries = entries.Where(e => e.ImagePath != null && !e.Pinned).ToList();
+        if (removedEntries.Count == 0) return 0;
+        foreach (var entry in removedEntries)
+        {
+            thumbnailCache.Remove(entry.Id);
+            DeleteImage(entry);
+        }
+        entries.RemoveAll(e => e.ImagePath != null && !e.Pinned);
+        Persist();
+        Changed?.Invoke();
+        return removedEntries.Count;
     }
 
     private List<ClipboardEntry> Load()
@@ -303,7 +334,7 @@ internal sealed class ClipboardHistoryWindow : Window
         var header = new DockPanel { LastChildFill = true };
 
         var closeBtn = HeaderIconButton("×", "关闭", Close);
-        clearButton = HeaderIconButton("delete", "清空本地剪贴板历史", OnClearClick);
+        clearButton = HeaderIconButton("delete", "清空未钉住记录（已钉住的内容会保留）", OnClearClick);
         autoHideButton = HeaderIconButton("pin", "切换失焦自动收起", ToggleAutoHide);
 
         DockPanel.SetDock(closeBtn, Dock.Right);
@@ -402,11 +433,11 @@ internal sealed class ClipboardHistoryWindow : Window
             BorderBrush = palette.Border,
             BorderThickness = new Thickness(1),
             Foreground = palette.Muted,
-            Content = ToolbarGlyph.Make("star", 12),
-            ToolTip = "仅看已收藏记录",
+            Content = ToolbarGlyph.Make("pin", 12),
+            ToolTip = "仅看已钉住记录（清空时保留）",
             Template = RoundedButton(HorizontalAlignment.Center, 7)
         };
-        AutomationProperties.SetName(pinnedFilterButton, "仅看已收藏记录");
+        AutomationProperties.SetName(pinnedFilterButton, "仅看已钉住记录");
         pinnedFilterButton.Click += (_, _) =>
         {
             pinnedOnly = !pinnedOnly;
@@ -684,7 +715,14 @@ internal sealed class ClipboardHistoryWindow : Window
         clearResetTimer.Stop();
         confirmClear = false;
         UpdateClearButtonVisual();
-        history.Clear();
+        int removed = history.Clear(keepPinned: true);
+        int kept = history.Entries.Count(e => e.Pinned);
+        if (removed == 0 && kept > 0)
+            notify?.Invoke($"全部 {kept} 条记录均已钉住，未清空");
+        else if (kept > 0)
+            notify?.Invoke($"已清空 {removed} 条记录，保留 {kept} 条已钉住内容");
+        else if (removed > 0)
+            notify?.Invoke($"已清空 {removed} 条记录");
     }
 
     private void UpdateClearButtonVisual()
@@ -729,8 +767,8 @@ internal sealed class ClipboardHistoryWindow : Window
         pinnedFilterButton.Foreground = pinnedOnly ? starBrush : palette.Muted;
         pinnedFilterButton.Background = pinnedOnly ? new SolidColorBrush(Color.FromArgb(36, 245, 158, 11)) : palette.Panel;
         pinnedFilterButton.BorderBrush = pinnedOnly ? new SolidColorBrush(Color.FromArgb(120, 245, 158, 11)) : palette.Border;
-        pinnedFilterButton.Content = ToolbarGlyph.Make(pinnedOnly ? "star-filled" : "star", 12);
-        pinnedFilterButton.ToolTip = pinnedOnly ? "显示全部记录" : "仅看已收藏记录";
+        pinnedFilterButton.Content = ToolbarGlyph.Make(pinnedOnly ? "pin-filled" : "pin", 12);
+        pinnedFilterButton.ToolTip = pinnedOnly ? "显示全部记录" : "仅看已钉住记录（清空时保留）";
     }
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
@@ -865,15 +903,15 @@ internal sealed class ClipboardHistoryWindow : Window
         if (currentVisible.Count == 0)
         {
             var empty = new StackPanel { HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(12, 108, 12, 0) };
-            var badge = GlyphTile(pinnedOnly ? "star" : "clipboard", palette.Muted, 40, 18);
+            var badge = GlyphTile(pinnedOnly ? "pin" : "clipboard", palette.Muted, 40, 18);
             badge.HorizontalAlignment = HorizontalAlignment.Center;
             empty.Children.Add(badge);
             string emptyTitle = !string.IsNullOrEmpty(trimmedQuery)
                 ? "没有匹配的记录"
-                : pinnedOnly ? "还没有收藏的记录" : (filter == "全部" ? "还没有记录" : $"还没有{filter}记录");
+                : pinnedOnly ? "还没有钉住的记录" : (filter == "全部" ? "还没有记录" : $"还没有{filter}记录");
             string emptySub = !string.IsNullOrEmpty(trimmedQuery)
                 ? "试试更换搜索关键词"
-                : pinnedOnly ? "点亮星标可置顶常用文本或截图" : "复制的文字和图片会出现在这里";
+                : pinnedOnly ? "点击图钉可钉住常用内容，清空时自动保留" : "复制的文字和图片会出现在这里";
             empty.Children.Add(new TextBlock
             {
                 Text = emptyTitle,
@@ -927,8 +965,8 @@ internal sealed class ClipboardHistoryWindow : Window
             Margin = new Thickness(6, 0, 0, 0),
             Visibility = Visibility.Collapsed
         };
-        var starBtn = MiniIconButton(entry.Pinned ? "star-filled" : "star", entry.Pinned ? starBrush : palette.Muted,
-            entry.Pinned ? "取消收藏" : "收藏置顶", () => history.TogglePin(entry.Id));
+        var starBtn = MiniIconButton(entry.Pinned ? "pin-filled" : "pin", entry.Pinned ? starBrush : palette.Muted,
+            entry.Pinned ? "取消钉住" : "钉住（清空时保留）", () => history.TogglePin(entry.Id));
         var delBtn = MiniIconButton("delete", palette.Muted, "删除此条记录", () => DeleteEntry(entry));
         quickActions.Children.Add(starBtn);
         quickActions.Children.Add(delBtn);
@@ -964,7 +1002,7 @@ internal sealed class ClipboardHistoryWindow : Window
             var titleLine = new StackPanel { Orientation = Orientation.Horizontal };
             if (entry.Pinned)
             {
-                var starIcon = IconCarrier("star-filled", starBrush, 9.5);
+                var starIcon = IconCarrier("pin-filled", starBrush, 9.5);
                 starIcon.Margin = new Thickness(0, 0, 4, 0);
                 titleLine.Children.Add(starIcon);
             }
@@ -989,7 +1027,7 @@ internal sealed class ClipboardHistoryWindow : Window
             var firstLine = new DockPanel { LastChildFill = true };
             if (entry.Pinned)
             {
-                var starIcon = IconCarrier("star-filled", starBrush, 9.5);
+                var starIcon = IconCarrier("pin-filled", starBrush, 9.5);
                 starIcon.Margin = new Thickness(0, 2, 4, 0);
                 starIcon.VerticalAlignment = VerticalAlignment.Top;
                 DockPanel.SetDock(starIcon, Dock.Left);
@@ -1091,8 +1129,8 @@ internal sealed class ClipboardHistoryWindow : Window
         // 顶部元信息条
         var metaBar = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 10) };
         var delBtn = MiniIconButton("delete", palette.Muted, "删除此条记录", () => DeleteEntry(entry));
-        var starBtn = MiniIconButton(entry.Pinned ? "star-filled" : "star", entry.Pinned ? starBrush : palette.Muted,
-            entry.Pinned ? "取消收藏" : "收藏置顶", () => history.TogglePin(entry.Id));
+        var starBtn = MiniIconButton(entry.Pinned ? "pin-filled" : "pin", entry.Pinned ? starBrush : palette.Muted,
+            entry.Pinned ? "取消钉住" : "钉住（清空时保留）", () => history.TogglePin(entry.Id));
         var stamp = new TextBlock
         {
             Text = entry.Date.ToString("MM-dd HH:mm:ss"),

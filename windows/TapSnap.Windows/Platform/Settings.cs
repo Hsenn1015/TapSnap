@@ -113,6 +113,7 @@ internal sealed class Settings
     public double HistoryWindowHeight { get; set; } = 480;
     public string GalleryStyle { get; set; } = "扭绞天然麻绳";
     public string GalleryEdge { get; set; } = "right";
+    public int GalleryMaxItems { get; set; } = 6;
     public Dictionary<string, SavedToolStyle>? ToolStyles { get; set; }
 
     public static Dictionary<string, Hotkey> Defaults() => new()

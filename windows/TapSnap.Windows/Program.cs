@@ -1187,6 +1187,31 @@ internal sealed class TapSnapHost : IDisposable
             galleryWindow?.SyncPreferences();
         };
         SettingsLayout.Row(galleryGroup, "垂落位置", galleryEdgeBox);
+        settings.GalleryMaxItems = DropGalleryCatalog.ResolveMaxItems(settings.GalleryMaxItems);
+        var galleryCountOptions = DropGalleryCatalog.MaxItemPresets
+            .Append(settings.GalleryMaxItems)
+            .Distinct()
+            .OrderBy(v => v)
+            .Select(v => $"{v} 张")
+            .ToList();
+        var galleryCountBox = new ComboBox
+        {
+            ItemsSource = galleryCountOptions,
+            SelectedItem = $"{settings.GalleryMaxItems} 张",
+            Width = 152,
+            ToolTip = "拖动底部拉手或右键画廊也可随时调节长度"
+        };
+        AutomationProperties.SetName(galleryCountBox, "垂落画廊展示数量");
+        galleryCountBox.SelectionChanged += (_, _) =>
+        {
+            if (galleryCountBox.SelectedItem is not string chosen) return;
+            string digits = chosen.Replace("张", "").Trim();
+            if (!int.TryParse(digits, out int count)) return;
+            settings.GalleryMaxItems = DropGalleryCatalog.ResolveMaxItems(count);
+            settings.Save();
+            galleryWindow?.SyncPreferences();
+        };
+        SettingsLayout.Row(galleryGroup, "展示数量", galleryCountBox);
         SettingsLayout.Row(galleryGroup, "即时体验", RecordingWindow.Button("呼出预览", ToggleGallery));
         var demoGroup = SettingsLayout.Group(general, "录屏与演示");
         Option(demoGroup, "演示模式（允许录屏）", settings.AllowSelfCapture, v =>
