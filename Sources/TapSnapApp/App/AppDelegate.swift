@@ -69,6 +69,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidBecomeActive(_ notification: Notification) {
         shortcutCenter?.retryFailedRegistrations()
+        LaunchAtLogin.shared.refresh()
     }
 
     /// 菜单栏应用点 Dock 图标（或被 open 唤起）时不做任何事，只提示已在运行。

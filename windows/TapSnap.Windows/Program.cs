@@ -129,6 +129,7 @@ internal sealed class TapSnapHost : IDisposable
         Forms.ToolStripMenuItem desktopBarItem = null!;
         Forms.ToolStripMenuItem toolBallItem = null!;
         Forms.ToolStripMenuItem demoModeItem = null!;
+        Forms.ToolStripMenuItem startAtLoginItem = null!;
         Forms.ToolStripMenuItem updateBannerItem = null!;
 
         // 核心捕获（与 macOS MenuBarController 对齐）
@@ -197,6 +198,7 @@ internal sealed class TapSnapHost : IDisposable
             desktopBarItem = AddTo(sub, "桌面工具栏", () => ToggleDesktop(false), "dock");
             toolBallItem = AddShortcutTo(sub, "toolBall", "ball", "悬浮球");
             demoModeItem = AddTo(sub, "演示模式（允许录屏）", ToggleDemoMode, "demo");
+            startAtLoginItem = AddTo(sub, "开机自动启动", ToggleStartAtLogin, "autostart");
             AddTo(sub, "权限检查", CheckCapture, "shieldCheck");
             AddTo(sub, "使用指南", ShowGuide, "book");
             AddSeparator(sub);
@@ -223,6 +225,7 @@ internal sealed class TapSnapHost : IDisposable
             desktopBarItem.Checked = settings.ShowDesktopToolbar;
             toolBallItem.Checked = settings.ShowToolBall;
             demoModeItem.Checked = settings.AllowSelfCapture;
+            startAtLoginItem.Checked = SyncStartAtLoginFromRegistry();
         };
         SnapTrayMenu.Style(menu);
 
@@ -236,6 +239,7 @@ internal sealed class TapSnapHost : IDisposable
         BindHotkeys();
         if (settings.ShowDesktopToolbar) ShowDesktop(false);
         if (settings.ShowToolBall) ShowDesktop(true);
+        if (SyncStartAtLoginFromRegistry()) ApplyStartAtLogin(true, save: false, notify: false);
         updater.Start();
     }
 
@@ -271,6 +275,59 @@ internal sealed class TapSnapHost : IDisposable
         Desktop.RefreshCaptureVisibility(app);
         settings.Save();
         toast.Show(next ? "已开启演示模式：允许截屏/录屏捕获 TapSnap 窗口" : "已关闭演示模式：已恢复隐藏浮窗保护");
+    }
+
+    private const string RunRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    private const string RunRegistryValueName = "TapSnap";
+
+    private bool SyncStartAtLoginFromRegistry()
+    {
+        try
+        {
+            using var registry = Registry.CurrentUser.OpenSubKey(RunRegistryPath, writable: false);
+            bool registered = registry?.GetValue(RunRegistryValueName) is string value && !string.IsNullOrWhiteSpace(value);
+            if (settings.StartAtLogin != registered)
+            {
+                settings.StartAtLogin = registered;
+                settings.Save();
+            }
+            return registered;
+        }
+        catch
+        {
+            return settings.StartAtLogin;
+        }
+    }
+
+    private void ToggleStartAtLogin()
+    {
+        bool next = !SyncStartAtLoginFromRegistry();
+        ApplyStartAtLogin(next, save: true, notify: true);
+    }
+
+    private void ApplyStartAtLogin(bool enabled, bool save, bool notify)
+    {
+        try
+        {
+            using var registry = Registry.CurrentUser.CreateSubKey(RunRegistryPath);
+            if (enabled)
+            {
+                if (string.IsNullOrWhiteSpace(Environment.ProcessPath))
+                    throw new InvalidOperationException("无法定位当前程序路径");
+                registry.SetValue(RunRegistryValueName, $"\"{Environment.ProcessPath}\"");
+            }
+            else
+            {
+                registry.DeleteValue(RunRegistryValueName, false);
+            }
+            settings.StartAtLogin = enabled;
+            if (save) settings.Save();
+            if (notify) toast.Show(enabled ? "已开启开机自动启动" : "已关闭开机自动启动");
+        }
+        catch (Exception error)
+        {
+            if (notify) Info($"设置开机自启失败：{error.Message}", error: true);
+        }
     }
 
     private void Invoke(Action action)
@@ -1221,13 +1278,10 @@ internal sealed class TapSnapHost : IDisposable
             Desktop.RefreshCaptureVisibility(app);
         });
         demoGroup.ToolTip = "开启后允许系统截屏、录屏软件捕获本应用的选区、贴图与工具栏";
-        Option(SettingsLayout.Group(general, "启动"), "登录时启动", settings.StartAtLogin, v =>
+        Option(SettingsLayout.Group(general, "启动"), "开机自动启动", SyncStartAtLoginFromRegistry(), v =>
         {
-            using var registry = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-            if (v) registry.SetValue("TapSnap", $"\"{Environment.ProcessPath}\"");
-            else registry.DeleteValue("TapSnap", false);
-            settings.StartAtLogin = v;
-        });
+            ApplyStartAtLogin(v, save: false, notify: true);
+        }, "登录 Windows 时自动启动 TapSnap");
 
         void AddChoice<T>(Panel group, string title, T[] choices, T current, Action<T> change, double width = 144)
         {

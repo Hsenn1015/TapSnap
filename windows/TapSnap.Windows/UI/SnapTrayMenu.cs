@@ -461,6 +461,12 @@ internal sealed class SnapTrayMenu : Forms.ToolStripProfessionalRenderer
                 g.DrawLines(pen, [P(10.5f, 6.8f), P(14, 4.8f), P(14, 11.2f), P(10.5f, 9.2f)]);
                 break;
 
+            case "autostart":
+                g.DrawEllipse(pen, R(2, 2, 12, 12));
+                g.DrawArc(pen, R(4.6f, 4.8f, 6.8f, 6.8f), -45, 270);
+                g.DrawLine(pen, P(8, 3.8f), P(8, 7.8f));
+                break;
+
             case "shieldCheck":
                 g.DrawLines(pen, [P(8, 1.8f), P(13.5f, 3.8f), P(13.5f, 8.2f), P(8, 14.2f), P(2.5f, 8.2f), P(2.5f, 3.8f), P(8, 1.8f)]);
                 g.DrawLines(pen, [P(5.6f, 8.0f), P(7.4f, 9.8f), P(10.6f, 6.2f)]);

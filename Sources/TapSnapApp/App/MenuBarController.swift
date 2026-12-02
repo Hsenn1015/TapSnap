@@ -19,6 +19,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     private var togglePinsMenuItem: NSMenuItem?
     private var desktopBarMenuItem: NSMenuItem?
     private var demoModeMenuItem: NSMenuItem?
+    private var launchAtLoginMenuItem: NSMenuItem?
     private var shortcutItems: [ShortcutAction: (item: NSMenuItem, title: String)] = [:]
     private var shortcutFailures: [ShortcutAction: String] = [:]
 
@@ -135,6 +136,9 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
             let demoMode = menuItem("演示模式（允许录屏）", action: #selector(toggleDemoMode), symbol: "video.badge.checkmark")
             demoModeMenuItem = demoMode
             sub.addItem(demoMode)
+            let launchAtLogin = menuItem("开机自动启动", action: #selector(toggleLaunchAtLogin), symbol: "power.circle")
+            launchAtLoginMenuItem = launchAtLogin
+            sub.addItem(launchAtLogin)
             sub.addItem(menuItem("权限检查", action: #selector(checkPermissions), symbol: "checkmark.shield"))
             sub.addItem(menuItem("使用指南", action: #selector(showTutorial), symbol: "book"))
             sub.addItem(.separator())
@@ -153,6 +157,17 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
         togglePinsMenuItem?.title = environment.pinGroups.isHidden ? "显示所有贴图" : "隐藏所有贴图"
         desktopBarMenuItem?.state = environment.config.settings.appearance.showDesktopBar ? .on : .off
         demoModeMenuItem?.state = environment.config.settings.capture.allowSelfCapture ? .on : .off
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                LaunchAtLogin.shared.refresh()
+                launchAtLoginMenuItem?.state = LaunchAtLogin.shared.isEnabled ? .on : .off
+            }
+        } else {
+            Task { @MainActor in
+                LaunchAtLogin.shared.refresh()
+                launchAtLoginMenuItem?.state = LaunchAtLogin.shared.isEnabled ? .on : .off
+            }
+        }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -299,6 +314,22 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
         let next = !environment.config.settings.capture.allowSelfCapture
         environment.config.update { $0.capture.allowSelfCapture = next }
         environment.toast.info(next ? "已开启演示模式：允许截屏/录屏捕获 TapSnap 窗口" : "已关闭演示模式：已恢复隐藏浮窗保护")
+    }
+    @MainActor @objc private func toggleLaunchAtLogin() {
+        let target = !LaunchAtLogin.shared.isEnabled
+        switch LaunchAtLogin.shared.setEnabled(target) {
+        case .success(.enabled):
+            environment.toast.success("已开启开机自动启动")
+        case .success(.notRegistered):
+            environment.toast.info("已关闭开机自动启动")
+        case .success(.requiresApproval):
+            environment.toast.info("请在「系统设置 › 登录项」中允许 TapSnap 开机自启")
+            LaunchAtLogin.shared.openSystemSettings()
+        case .success(.unavailable):
+            environment.toast.warning("请从 TapSnap.app 启动后再开启开机自动启动")
+        case .failure(let error):
+            environment.toast.warning("设置开机自启失败：\(error.localizedDescription)")
+        }
     }
     @objc private func showTutorial() { environment.tutorial.show() }
 

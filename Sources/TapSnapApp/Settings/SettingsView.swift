@@ -222,7 +222,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 
     var subtitle: String {
         switch self {
-        case .general: return "外观主题、悬浮入口与演示录屏模式"
+        case .general: return "外观主题、悬浮入口、开机自启与演示录屏"
         case .capture: return "框选工具栏、选区边框风格与默认输出"
         case .translation: return "翻译服务引擎、目标语言与秒译卡片样式"
         case .privacy: return "本机脱敏规则、AI 补查与打码外观"
@@ -420,6 +420,7 @@ private struct GeneralSettings: View {
     let environment: AppEnvironment
     @ObservedObject private var config: ConfigStore
     @ObservedObject private var toolBall = ToolBallController.shared
+    @ObservedObject private var launchAtLogin = LaunchAtLogin.shared
     private var theme: Theme { environment.theme }
 
     init(environment: AppEnvironment) {
@@ -525,6 +526,62 @@ private struct GeneralSettings: View {
                     )
                 }
             }
+
+            SnapSettingGroup("启动", theme: theme) {
+                SnapSettingRow(
+                    "开机自动启动",
+                    subtitle: launchAtLoginSubtitle,
+                    theme: theme
+                ) {
+                    HStack(spacing: 10) {
+                        if launchAtLogin.requiresApproval {
+                            SnapButton("登录项设置…", theme: theme, variant: .outline, size: .sm) {
+                                launchAtLogin.openSystemSettings()
+                            }
+                        }
+                        SnapToggle(
+                            isOn: Binding(
+                                get: { launchAtLogin.isEnabled },
+                                set: { enabled in updateLaunchAtLogin(enabled) }
+                            ),
+                            theme: theme
+                        )
+                        .disabled(!launchAtLogin.isAvailable)
+                        .opacity(launchAtLogin.isAvailable ? 1 : 0.45)
+                    }
+                }
+            }
+        }
+        .onAppear {
+            launchAtLogin.refresh()
+        }
+    }
+
+    private var launchAtLoginSubtitle: String {
+        switch launchAtLogin.status {
+        case .enabled:
+            return "登录 macOS 后自动在菜单栏静默运行"
+        case .notRegistered:
+            return "登录 macOS 时自动启动 TapSnap"
+        case .requiresApproval:
+            return "需要在「系统设置 › 通用 › 登录项」中允许 TapSnap"
+        case .unavailable:
+            return "仅从 TapSnap.app 启动时支持配置开机自动启动"
+        }
+    }
+
+    private func updateLaunchAtLogin(_ enabled: Bool) {
+        switch launchAtLogin.setEnabled(enabled) {
+        case .success(.enabled):
+            environment.toast.success("已开启开机自动启动")
+        case .success(.notRegistered):
+            environment.toast.info("已关闭开机自动启动")
+        case .success(.requiresApproval):
+            environment.toast.info("已请求开机自启，请在「系统设置 › 登录项」中允许 TapSnap")
+        case .success(.unavailable):
+            environment.toast.warning("请从 TapSnap.app 启动后再配置开机自启")
+        case .failure(let error):
+            environment.toast.warning("设置开机自启失败：\(error.localizedDescription)")
         }
     }
 }
