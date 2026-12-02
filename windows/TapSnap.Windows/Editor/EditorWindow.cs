@@ -482,7 +482,7 @@ public sealed partial class EditorWindow : Window
             Math.Clamp(style.BlockSize, 3, 24), style.Color.R << 16 | style.Color.G << 8 | style.Color.B);
     }
 
-    public void ConfigureToolStyles(IReadOnlyDictionary<string, SavedToolStyle>? saved,
+    internal void ConfigureToolStyles(IReadOnlyDictionary<string, SavedToolStyle>? saved,
         Action<Dictionary<string, SavedToolStyle>> saveStyles)
     {
         saveToolStyles = saveStyles;
