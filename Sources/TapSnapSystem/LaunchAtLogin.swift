@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import ServiceManagement
 import TapSnapCore

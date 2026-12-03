@@ -97,6 +97,9 @@ final class LongShotPreviewTests: XCTestCase {
         let regionButton = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == "滚动区域…" })
         let status = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("滚动") })
         let liveImage = try XCTUnwrap(views.compactMap { $0 as? LongShotPreviewView }.first)
+        for _ in 0..<100 where liveImage.image == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
         session.didScroll(at: CGPoint(x: rect.midX, y: rect.midY))
         for _ in 0..<100 {
             if status.stringValue.contains("沿用原选区"), liveImage.image != nil { break }
