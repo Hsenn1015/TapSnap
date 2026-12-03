@@ -399,7 +399,9 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         ])
 
         // 右侧液态玻璃成片检查器（4 Tab：画框 / 缩放 / 标注 / 音频）
+        // sizingOptions = [] 防止切换较短的「标注/音频」页签时反推压缩舞台高度、撑大底部时间轴！
         let inspectorHost = NSHostingView(rootView: RecordingStudioInspectorView(model: inspectorModel, isDark: theme.isDark))
+        inspectorHost.sizingOptions = []
         inspectorHost.translatesAutoresizingMaskIntoConstraints = false
         rightInspectorIsland.contentContainer.addSubview(inspectorHost)
         rightInspectorIsland.translatesAutoresizingMaskIntoConstraints = false
@@ -417,17 +419,27 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         workspaceRow.orientation = .horizontal
         workspaceRow.alignment = .top
         workspaceRow.spacing = 10
+        workspaceRow.setContentHuggingPriority(.defaultLow, for: .vertical)
+        workspaceRow.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        stageWrapper.setContentHuggingPriority(.defaultLow, for: .vertical)
+        rightInspectorIsland.setContentHuggingPriority(.defaultLow, for: .vertical)
         stageWrapper.heightAnchor.constraint(equalTo: workspaceRow.heightAnchor).isActive = true
         rightInspectorIsland.heightAnchor.constraint(equalTo: workspaceRow.heightAnchor).isActive = true
 
         // 选中标注时悬浮在画布下沿的独立液态玻璃属性胶囊（绝不推动 canvas.frame！）
         setupAnnotationInspectorOverlay(on: backdrop, anchoredTo: stageView)
 
-        // 3. 液态玻璃 4 轨时间轴浮岛（视频裁剪 + 缩放关键帧 + 时段标注 + 音频波形）
+        // 3. 液态玻璃 4 轨时间轴浮岛（锁定紧凑垂直高度，绝不随检查器页签切换拉伸出大片空白）
         let timelineIsland = makeTimelineIsland()
+        timelineIsland.setContentHuggingPriority(.required, for: .vertical)
+        timelineIsland.setContentCompressionResistancePriority(.required, for: .vertical)
 
         // 4. 底部居中悬浮液态玻璃操作胶囊（格式切换 + GIF 规格/倍速 + 拖出发送 + 保存 + 复制主按钮）
         let dockRow = makeBottomDockRow()
+        topBar.setContentHuggingPriority(.required, for: .vertical)
+        topBar.setContentCompressionResistancePriority(.required, for: .vertical)
+        dockRow.setContentHuggingPriority(.required, for: .vertical)
+        dockRow.setContentCompressionResistancePriority(.required, for: .vertical)
 
         let layout = NSStackView(views: [topBar, workspaceRow, timelineIsland, dockRow])
         layout.orientation = .vertical
@@ -604,6 +616,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         stack.orientation = .vertical
         stack.alignment = .centerX
         stack.spacing = 4
+        stack.setContentHuggingPriority(.required, for: .vertical)
+        stack.setContentCompressionResistancePriority(.required, for: .vertical)
         for view in [header, videoRow, zoomRow, markRow, audioRow] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }

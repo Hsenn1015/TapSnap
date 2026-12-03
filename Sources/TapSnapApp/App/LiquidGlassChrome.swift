@@ -160,16 +160,21 @@ final class LiquidGlassIslandView: NSView {
 
     override func layout() {
         super.layout()
-        let radius = cornerRadiusValue ?? (bounds.height / 2)
+        let rect = bounds
+        let radius = cornerRadiusValue ?? (rect.height / 2)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         effectView.layer?.cornerRadius = radius
         shadowHost.layer?.cornerRadius = radius
-        tintLayer.frame = effectView.bounds
-        rimLayer.frame = effectView.bounds
-        let inset = effectView.bounds.insetBy(dx: 0.5, dy: 0.5)
-        rimLayer.path = CGPath(roundedRect: inset, cornerWidth: max(0, radius - 0.5),
-                               cornerHeight: max(0, radius - 0.5), transform: nil)
+        tintLayer.frame = rect
+        rimLayer.frame = rect
+        let inset = rect.insetBy(dx: 0.5, dy: 0.5)
+        if inset.width > 0, inset.height > 0 {
+            rimLayer.path = CGPath(roundedRect: inset, cornerWidth: max(0, radius - 0.5),
+                                   cornerHeight: max(0, radius - 0.5), transform: nil)
+        } else {
+            rimLayer.path = nil
+        }
         CATransaction.commit()
     }
 }

@@ -90,9 +90,11 @@ struct RecordingStudioInspectorView: View {
                     }
                 }
                 .padding(12)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
             }
+            .frame(maxHeight: .infinity, alignment: .top)
         }
-        .frame(width: 256)
+        .frame(minWidth: 256, maxWidth: 256, maxHeight: .infinity, alignment: .top)
     }
 
     // MARK: - 顶部 4 标签切换条
