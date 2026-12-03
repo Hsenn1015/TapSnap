@@ -298,8 +298,12 @@ public final class RecordSession {
             monitor.start()
             if monitor.isRunning {
                 inputMonitor = monitor
-            } else if requiresInputMonitor {
-                throw RecordError.inputMonitoringUnavailable
+            } else {
+                monitor.onEvent = nil
+                monitor.stop()
+                if requiresInputMonitor {
+                    throw RecordError.inputMonitoringUnavailable
+                }
             }
         } catch {
             fail(error, token: token)
