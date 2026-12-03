@@ -12,6 +12,7 @@ final class RecordingZoomTimeline: NSView {
     var trimRange: RecordingTimeRange? { didSet { needsDisplay = true } }
     var segments: [RecordingZoomSegment] = [] { didSet { if segments != oldValue { refresh() } } }
     var selectedID: UUID? { didSet { if selectedID != oldValue { refresh() } } }
+    var selectedIDs: Set<UUID> = [] { didSet { if selectedIDs != oldValue { refresh() } } }
     var isEnabled = false {
         didSet {
             if !isEnabled { drag = nil; isScrubbing = false }
@@ -20,10 +21,14 @@ final class RecordingZoomTimeline: NSView {
     }
     var isDark = true { didSet { needsDisplay = true } }
 
-    var onSelect: ((UUID) -> Void)?
+    var onSelect: ((UUID, Bool, Bool) -> Void)?
     var onSeek: ((TimeInterval, Bool) -> Void)?
     var onChangeSegment: ((RecordingZoomSegment) -> Void)?
     var onActivateTrack: (() -> Void)?
+    var onSelectAll: (() -> Void)?
+    var onDeleteSelected: (() -> Void)?
+    var onClearAll: (() -> Void)?
+    var onApplySelectedScaleToAll: ((UUID) -> Void)?
 
     private enum DragTarget { case start, end, body }
     private struct Drag {
@@ -75,7 +80,8 @@ final class RecordingZoomTimeline: NSView {
         } else {
             for seg in segments {
                 let effective = (drag?.original.id == seg.id ? drag?.current : nil) ?? seg
-                drawSegment(effective, selected: seg.id == selectedID, in: ctx)
+                let isSelected = selectedIDs.contains(seg.id) || seg.id == selectedID
+                drawSegment(effective, selected: isSelected, in: ctx)
             }
         }
 
@@ -169,6 +175,12 @@ final class RecordingZoomTimeline: NSView {
         onActivateTrack?()
         let point = convert(event.locationInWindow, from: nil)
         if let seg = segments.last(where: { frame(for: $0).insetBy(dx: -3, dy: 0).contains(point) }) {
+            let additive = event.modifierFlags.contains(.command)
+            let rangeExtend = event.modifierFlags.contains(.shift)
+            if additive || rangeExtend {
+                onSelect?(seg.id, additive, rangeExtend)
+                return
+            }
             let rect = frame(for: seg)
             let edge = min(7, rect.width / 3)
             let target: DragTarget
@@ -176,13 +188,60 @@ final class RecordingZoomTimeline: NSView {
             else if abs(point.x - rect.maxX) <= edge { target = .end }
             else { target = .body }
             drag = Drag(original: seg, target: target, originX: point.x, current: seg)
-            onSelect?(seg.id)
+            onSelect?(seg.id, false, false)
             return
         }
         if track.contains(point) {
             isScrubbing = true
             onSeek?(time(at: point.x), true)
         }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard isEnabled, !segments.isEmpty else { return nil }
+        let point = convert(event.locationInWindow, from: nil)
+        let hit = segments.last(where: { frame(for: $0).insetBy(dx: -3, dy: 0).contains(point) })
+        if let hit, !selectedIDs.contains(hit.id) {
+            onSelect?(hit.id, false, false)
+        }
+        let menu = NSMenu()
+        let selectAllItem = NSMenuItem(title: "全选全部缩放段 (⌘A)", action: #selector(contextSelectAll), keyEquivalent: "")
+        selectAllItem.target = self
+        menu.addItem(selectAllItem)
+
+        if let targetSeg = hit ?? segments.first(where: { $0.id == selectedID }) {
+            let applyAll = NSMenuItem(
+                title: String(format: "将 %.2f× 倍率应用到全部", targetSeg.scale),
+                action: #selector(contextApplyScaleToAll(_:)),
+                keyEquivalent: ""
+            )
+            applyAll.target = self
+            applyAll.representedObject = targetSeg.id
+            menu.addItem(applyAll)
+        }
+
+        menu.addItem(.separator())
+        let deleteCount = max(selectedIDs.count, hit != nil ? 1 : 0)
+        if deleteCount > 0 {
+            let del = NSMenuItem(
+                title: deleteCount > 1 ? "删除所选 \(deleteCount) 个缩放段 (⌫)" : "删除该缩放段 (⌫)",
+                action: #selector(contextDeleteSelected),
+                keyEquivalent: ""
+            )
+            del.target = self
+            menu.addItem(del)
+        }
+        let clearAll = NSMenuItem(title: "清空全部缩放段", action: #selector(contextClearAll), keyEquivalent: "")
+        clearAll.target = self
+        menu.addItem(clearAll)
+        return menu
+    }
+
+    @objc private func contextSelectAll() { onSelectAll?() }
+    @objc private func contextDeleteSelected() { onDeleteSelected?() }
+    @objc private func contextClearAll() { onClearAll?() }
+    @objc private func contextApplyScaleToAll(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID { onApplySelectedScaleToAll?(id) }
     }
 
     override func mouseDragged(with event: NSEvent) {

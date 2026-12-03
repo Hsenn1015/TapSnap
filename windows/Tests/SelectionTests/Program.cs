@@ -329,8 +329,8 @@ Check(insertedZoom != null && insertedZoom.Start >= zoomSegments[0].End && inser
 
 var midCam = RecordingStudioMath.EvaluateCamera(
     (zoomSegments[0].Start + zoomSegments[0].End) / 2.0, zoomSegments, true, RecordingZoomEasing.Cinema);
-Check(Math.Abs(midCam.Scale - 1.8) < 0.01 && midCam.ActiveSegmentId == zoomSegments[0].Id,
-    "自动缩放相机在中段保持目标倍率并报告激活段 ID");
+Check(Math.Abs(midCam.Scale - 1.5) < 0.01 && midCam.ActiveSegmentId == zoomSegments[0].Id,
+    "自动缩放相机在中段保持默认目标倍率并报告激活段 ID");
 
 byte[] pcm = new byte[8];
 // 帧0: L=10000, R=0; 帧1: L=-20000, R=0

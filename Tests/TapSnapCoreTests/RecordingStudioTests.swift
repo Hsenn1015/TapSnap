@@ -1,6 +1,7 @@
 import AVFoundation
 import CoreGraphics
 import ImageIO
+import os
 import TapSnapCore
 import TapSnapMedia
 import XCTest
@@ -17,7 +18,7 @@ final class RecordingStudioTests: XCTestCase {
         XCTAssertLessThan(segments[0].end, segments[1].start)
         XCTAssertEqual(segments[0].focusX, 0.32, accuracy: 0.01)
         XCTAssertEqual(segments[1].focusX, 0.78, accuracy: 0.01)
-        XCTAssertEqual(segments[0].scale, 1.8, accuracy: 0.001)
+        XCTAssertEqual(segments[0].scale, 1.5, accuracy: 0.001)
     }
 
     func testInsertNonOverlappingZoomFindsOpenGap() {
@@ -133,6 +134,26 @@ final class RecordingStudioTests: XCTestCase {
         XCTAssertGreaterThan(CGImageSourceGetCount(gifSource), 2)
         let firstGifFrame = try XCTUnwrap(CGImageSourceCreateImageAtIndex(gifSource, 0, nil))
         XCTAssertEqual(Double(firstGifFrame.width) / Double(firstGifFrame.height), 16.0 / 9.0, accuracy: 0.03)
+
+        // 4. 纯自动缩放（原始画幅无画框）GPU 直通导出与进度回调验证
+        let zoomOnlyOut = dir.appendingPathComponent("zoom-only.mp4")
+        var zoomOnly = RecordingStudioSettings.raw
+        zoomOnly.autoZoomEnabled = true
+        zoomOnly.zoomRampDuration = 0.22
+        zoomOnly.zoomSegments = [RecordingZoomSegment(start: 0.2, end: 1.2, scale: 1.5, focusX: 0.5, focusY: 0.5)]
+        let progressCollector = OSAllocatedUnfairLock(initialState: [Double]())
+        try await VideoTrimmer.export(
+            videoURL: sourceURL,
+            to: zoomOnlyOut,
+            range: range,
+            annotations: [],
+            studio: zoomOnly,
+            progress: { value in
+                progressCollector.withLock { $0.append(value) }
+            }
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: zoomOnlyOut.path))
+        XCTAssertEqual(progressCollector.withLock { $0.last ?? 0 }, 1.0, accuracy: 0.001)
     }
 
     private func makeSolidImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) -> CGImage {

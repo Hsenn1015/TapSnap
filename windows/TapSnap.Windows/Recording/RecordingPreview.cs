@@ -38,6 +38,9 @@ internal sealed partial class RecordingPreview : IDisposable
     private RecordingMark[] marks = [];
     private RecordingStudioSettings studio = RecordingStudioSettings.Raw;
     private Guid? selectedZoomId;
+    private readonly HashSet<Guid> selectedZoomIds = [];
+    private readonly Stack<(RecordingStudioSettings Settings, Guid? Primary, HashSet<Guid> Selection)> studioUndo = new();
+    private readonly Stack<(RecordingStudioSettings Settings, Guid? Primary, HashSet<Guid> Selection)> studioRedo = new();
     private double trimStart, trimEnd;
     private double exportSpeed = 1.0;
     private Action<double>? prepareProgressSink;
@@ -53,11 +56,12 @@ internal sealed partial class RecordingPreview : IDisposable
         trimEnd = duration.TotalSeconds;
         if (clickSamples != null && clickSamples.Count > 0)
         {
-            var generated = RecordingStudioMath.GenerateZoomSegments(clickSamples, duration.TotalSeconds);
+            var generated = RecordingStudioMath.GenerateZoomSegments(clickSamples, duration.TotalSeconds, studio.DefaultZoomScale);
             if (generated.Length > 0)
             {
                 studio = studio with { ZoomSegments = generated, AutoZoomEnabled = true };
                 selectedZoomId = generated[0].Id;
+                selectedZoomIds.Add(generated[0].Id);
             }
         }
     }
@@ -756,7 +760,7 @@ internal sealed partial class RecordingPreview : IDisposable
         void UpdateCameraTransform(double seconds)
         {
             var eff = compareOriginal ? RecordingStudioSettings.Raw : studio;
-            var cam = RecordingStudioMath.EvaluateCamera(seconds, eff.Segments, eff.AutoZoomEnabled, eff.ZoomEasing);
+            var cam = RecordingStudioMath.EvaluateCamera(seconds, eff.Segments, eff.AutoZoomEnabled, eff.ZoomEasing, eff.ZoomRampDuration);
             if (!eff.AutoZoomEnabled || cam.Scale <= 1.002)
             {
                 sceneScale.ScaleX = 1;
@@ -781,7 +785,7 @@ internal sealed partial class RecordingPreview : IDisposable
 
             var activeSeg = (selectedZoomId != null ? studio.Segments.FirstOrDefault(s => s.Id == selectedZoomId) : null)
                 ?? (cam.ActiveSegmentId != null ? studio.Segments.FirstOrDefault(s => s.Id == cam.ActiveSegmentId) : null);
-            bool showReticle = !playing && !compareOriginal && studioInspector.ActiveTab == 1 && activeSeg != null;
+            bool showReticle = !playing && !compareOriginal && studioInspector.ActiveTab == 1 && selectedZoomIds.Count <= 1 && activeSeg != null;
             focusReticle.Visibility = showReticle ? Visibility.Visible : Visibility.Collapsed;
             if (activeSeg != null) focusReticle.SetFocus(activeSeg.FocusX, activeSeg.FocusY);
         }
@@ -859,19 +863,43 @@ internal sealed partial class RecordingPreview : IDisposable
             media.Volume = Math.Clamp(studio.AudioEdits.Gain, 0, 1);
             quickTrackMute.Content = StudioGlyph.Make(studio.AudioEdits.IsMuted ? "mute" : "sound", 11,
                 studio.AudioEdits.IsMuted ? SnapTheme.Brush(0xef4444u) : muted);
-            zoomTrack.Update(studio.Segments, selectedZoomId, from, to, head);
+            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head);
             audioTrack.Update(studio.AudioEdits, from, to, head);
-            studioInspector.Sync(studio, selectedZoomId, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
+            studioInspector.Sync(studio, selectedZoomId, selectedZoomIds, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
             UpdateSpecText();
             UpdateStageVisuals();
         }
 
-        void ApplyStudio(RecordingStudioSettings next)
+        void ApplyStudio(RecordingStudioSettings next, bool recordUndo = false)
         {
+            if (recordUndo && next != studio)
+            {
+                studioUndo.Push((studio, selectedZoomId, [.. selectedZoomIds]));
+                studioRedo.Clear();
+            }
             studio = next;
+            var valid = studio.Segments.Select(s => s.Id).ToHashSet();
+            selectedZoomIds.IntersectWith(valid);
+            if (selectedZoomId != null && !valid.Contains(selectedZoomId.Value))
+                selectedZoomId = selectedZoomIds.FirstOrDefault() is Guid g && g != Guid.Empty ? g : studio.Segments.FirstOrDefault()?.Id;
             SyncStudioUi();
         }
-        applyStudioRef = ApplyStudio;
+        applyStudioRef = s => ApplyStudio(s, recordUndo: false);
+
+        bool TryUndoRedoStudio(bool redo)
+        {
+            var src = redo ? studioRedo : studioUndo;
+            if (src.Count == 0) return false;
+            var dst = redo ? studioUndo : studioRedo;
+            dst.Push((studio, selectedZoomId, [.. selectedZoomIds]));
+            var prev = src.Pop();
+            studio = prev.Settings;
+            selectedZoomId = prev.Primary;
+            selectedZoomIds.Clear();
+            foreach (var id in prev.Selection) selectedZoomIds.Add(id);
+            SyncStudioUi();
+            return true;
+        }
 
         comparePill.PreviewMouseLeftButtonDown += (_, _) => { compareOriginal = true; UpdateStageVisuals(); };
         comparePill.PreviewMouseLeftButtonUp += (_, _) => { compareOriginal = false; UpdateStageVisuals(); };
@@ -937,13 +965,108 @@ internal sealed partial class RecordingPreview : IDisposable
         void AddZoomAtHead()
         {
             SetPlaying(false);
-            var created = RecordingStudioMath.InsertNonOverlappingZoom(head, full, studio.Segments);
+            var created = RecordingStudioMath.InsertNonOverlappingZoom(head, full, studio.Segments, scale: studio.DefaultZoomScale);
             if (created == null) { status.Text = "当前时间轴已满，请先调整或删除现有缩放段"; return; }
             var list = studio.Segments.Append(created).OrderBy(s => s.Start).ToArray();
             selectedZoomId = created.Id;
+            selectedZoomIds.Clear();
+            selectedZoomIds.Add(created.Id);
             studioInspector.SetTab(1);
-            ApplyStudio(studio with { ZoomSegments = list, AutoZoomEnabled = true });
+            ApplyStudio(studio with { ZoomSegments = list, AutoZoomEnabled = true }, recordUndo: true);
             Seek(Math.Min(full, created.Start + Math.Min(0.35, created.Duration / 2)));
+        }
+
+        void SelectZoom(Guid id, bool additive, bool rangeExtend, bool seekToSeg)
+        {
+            var segs = studio.Segments;
+            if (rangeExtend && selectedZoomId != null)
+            {
+                int a = Array.FindIndex(segs, s => s.Id == selectedZoomId.Value);
+                int b = Array.FindIndex(segs, s => s.Id == id);
+                if (a >= 0 && b >= 0)
+                {
+                    for (int k = Math.Min(a, b); k <= Math.Max(a, b); k++)
+                        selectedZoomIds.Add(segs[k].Id);
+                    selectedZoomId = id;
+                }
+            }
+            else if (additive)
+            {
+                if (!selectedZoomIds.Add(id))
+                {
+                    selectedZoomIds.Remove(id);
+                    if (selectedZoomId == id) selectedZoomId = selectedZoomIds.FirstOrDefault() is Guid g && g != Guid.Empty ? g : null;
+                }
+                else
+                {
+                    selectedZoomId = id;
+                }
+            }
+            else
+            {
+                selectedZoomId = id;
+                selectedZoomIds.Clear();
+                selectedZoomIds.Add(id);
+            }
+            studioInspector.SetTab(1);
+            if (seekToSeg)
+            {
+                var seg = segs.FirstOrDefault(s => s.Id == id);
+                if (seg != null) Seek(Math.Min(full, seg.Start + Math.Min(0.35, seg.Duration / 2)));
+            }
+            SyncStudioUi();
+        }
+
+        void SelectAllZooms()
+        {
+            if (studio.Segments.Length == 0) return;
+            selectedZoomIds.Clear();
+            foreach (var s in studio.Segments) selectedZoomIds.Add(s.Id);
+            selectedZoomId = studio.Segments[0].Id;
+            studioInspector.SetTab(1);
+            SyncStudioUi();
+            status.Text = $"已全选 {selectedZoomIds.Count} 个缩放段（可批量调倍率或按 Delete/Backspace 删除）";
+        }
+
+        void DeleteZoomIds(HashSet<Guid> targets)
+        {
+            if (targets.Count == 0) return;
+            var remaining = studio.Segments.Where(s => !targets.Contains(s.Id)).ToArray();
+            int removed = studio.Segments.Length - remaining.Length;
+            if (removed == 0) return;
+            selectedZoomIds.ExceptWith(targets);
+            if (selectedZoomId != null && targets.Contains(selectedZoomId.Value))
+                selectedZoomId = remaining.FirstOrDefault()?.Id;
+            if (selectedZoomIds.Count == 0 && selectedZoomId != null)
+                selectedZoomIds.Add(selectedZoomId.Value);
+            ApplyStudio(studio with { ZoomSegments = remaining }, recordUndo: true);
+            status.Text = $"已删除 {removed} 个缩放段（Ctrl+Z 可撤销）";
+        }
+
+        void DeleteSelectedZooms()
+        {
+            var targets = new HashSet<Guid>(selectedZoomIds);
+            if (targets.Count == 0 && selectedZoomId != null) targets.Add(selectedZoomId.Value);
+            DeleteZoomIds(targets);
+        }
+
+        void ApplyScaleToAllZooms(double scale)
+        {
+            if (studio.Segments.Length == 0) return;
+            double clamped = Math.Clamp(scale, 1.15, 2.6);
+            var updated = studio.Segments.Select(s => s with { Scale = clamped }).ToArray();
+            ApplyStudio(studio with { DefaultZoomScale = clamped, ZoomSegments = updated, AutoZoomEnabled = true }, recordUndo: true);
+            status.Text = $"已将全部 {updated.Length} 个缩放段统一调整为 {clamped:0.00}×";
+        }
+
+        void ApplyScaleToSelectedZooms(double scale)
+        {
+            var targets = new HashSet<Guid>(selectedZoomIds);
+            if (targets.Count == 0 && selectedZoomId != null) targets.Add(selectedZoomId.Value);
+            if (targets.Count == 0) return;
+            double clamped = Math.Clamp(scale, 1.15, 2.6);
+            var updated = studio.Segments.Select(s => targets.Contains(s.Id) ? s with { Scale = clamped } : s).ToArray();
+            ApplyStudio(studio with { ZoomSegments = updated, AutoZoomEnabled = true });
         }
 
         async void RunSmartPrivacyScan()
@@ -1028,38 +1151,39 @@ internal sealed partial class RecordingPreview : IDisposable
         };
 
         studioInspector.TabChanged += _ => UpdateCameraTransform(head);
-        studioInspector.SettingsChanged += ApplyStudio;
+        studioInspector.SettingsChanged += s => ApplyStudio(s);
         studioInspector.AddZoomRequested += AddZoomAtHead;
-        studioInspector.SelectZoomRequested += id =>
+        studioInspector.SelectZoomRequested += (id, add, range) => SelectZoom(id, add, range, !add && !range);
+        studioInspector.SelectAllZoomsRequested += SelectAllZooms;
+        studioInspector.ClearZoomSelectionRequested += () =>
         {
-            selectedZoomId = id;
-            var seg = studio.Segments.FirstOrDefault(s => s.Id == id);
-            if (seg != null) Seek(Math.Min(full, seg.Start + Math.Min(0.35, seg.Duration / 2)));
+            selectedZoomId = null;
+            selectedZoomIds.Clear();
             SyncStudioUi();
         };
-        studioInspector.DeleteZoomRequested += id =>
-        {
-            var remaining = studio.Segments.Where(s => s.Id != id).ToArray();
-            if (selectedZoomId == id) selectedZoomId = remaining.FirstOrDefault()?.Id;
-            ApplyStudio(studio with { ZoomSegments = remaining });
-        };
+        studioInspector.DeleteZoomRequested += id => DeleteZoomIds([id]);
+        studioInspector.DeleteSelectedZoomsRequested += DeleteSelectedZooms;
+        studioInspector.ClearAllZoomsRequested += () => DeleteZoomIds(studio.Segments.Select(s => s.Id).ToHashSet());
+        studioInspector.ApplyScaleToAllZoomsRequested += ApplyScaleToAllZooms;
+        studioInspector.ApplyScaleToSelectedZoomsRequested += ApplyScaleToSelectedZooms;
         studioInspector.SmartPrivacyRequested += RunSmartPrivacyScan;
         studioInspector.SelectMarkRequested += idx => ink.SelectMark(idx, true);
         studioInspector.DeleteMarkRequested += idx => ink.DeleteAt(idx);
 
         zoomTrack.ActivateTrack += () => { studioInspector.SetTab(1); UpdateCameraTransform(head); };
-        zoomTrack.SelectSegment += id =>
+        zoomTrack.SelectSegment += (id, add, range) => SelectZoom(id, add, range, !add && !range);
+        zoomTrack.SelectAllRequested += SelectAllZooms;
+        zoomTrack.DeleteSelectedRequested += DeleteSelectedZooms;
+        zoomTrack.ClearAllRequested += () => DeleteZoomIds(studio.Segments.Select(s => s.Id).ToHashSet());
+        zoomTrack.ApplyScaleToAllRequested += id =>
         {
-            selectedZoomId = id;
-            studioInspector.SetTab(1);
             var seg = studio.Segments.FirstOrDefault(s => s.Id == id);
-            if (seg != null) Seek(Math.Min(full, seg.Start + Math.Min(0.35, seg.Duration / 2)));
-            SyncStudioUi();
+            if (seg != null) ApplyScaleToAllZooms(seg.Scale);
         };
         zoomTrack.ChangeSegment += updated =>
         {
             var list = studio.Segments.Select(s => s.Id == updated.Id ? updated : s).OrderBy(s => s.Start).ToArray();
-            ApplyStudio(studio with { ZoomSegments = list });
+            ApplyStudio(studio with { ZoomSegments = list }, recordUndo: true);
         };
         zoomTrack.Seek += Seek;
 
@@ -1068,7 +1192,7 @@ internal sealed partial class RecordingPreview : IDisposable
 
         focusReticle.FocusChanged += (fx, fy) =>
         {
-            var id = selectedZoomId ?? RecordingStudioMath.EvaluateCamera(head, studio.Segments, studio.AutoZoomEnabled, studio.ZoomEasing).ActiveSegmentId;
+            var id = selectedZoomId ?? RecordingStudioMath.EvaluateCamera(head, studio.Segments, studio.AutoZoomEnabled, studio.ZoomEasing, studio.ZoomRampDuration).ActiveSegmentId;
             if (id == null) return;
             var list = studio.Segments.Select(s => s.Id == id ? s with { FocusX = fx, FocusY = fy } : s).ToArray();
             ApplyStudio(studio with { ZoomSegments = list, AutoZoomEnabled = true });
@@ -1118,7 +1242,7 @@ internal sealed partial class RecordingPreview : IDisposable
             if (marks != ink.Items && export == null && opened) status.Text = RangeText();
             marks = ink.Items;
             timeline.Marks(marks, ink.Selection);
-            studioInspector.Sync(studio, selectedZoomId, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
+            studioInspector.Sync(studio, selectedZoomId, selectedZoomIds, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
         };
 
         void ApplyRange(double start, double end, double seek)
@@ -1128,7 +1252,7 @@ internal sealed partial class RecordingPreview : IDisposable
             startField.Text = TimeText(from);
             endField.Text = TimeText(to);
             timeline.Range(from, to);
-            zoomTrack.Update(studio.Segments, selectedZoomId, from, to, head);
+            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head);
             audioTrack.Update(studio.AudioEdits, from, to, head);
             Seek(seek);
             if (export == null && opened) status.Text = RangeText();
@@ -1420,9 +1544,19 @@ internal sealed partial class RecordingPreview : IDisposable
                 return;
             }
             if (Keyboard.FocusedElement is TextBox or ComboBox) return;
+            if (export == null && Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.A)
+            { SelectAllZooms(); e.Handled = true; return; }
             if (export == null && Keyboard.Modifiers == ModifierKeys.Control && e.Key is Key.Z or Key.Y)
-            { ink.History(e.Key == Key.Y); e.Handled = true; return; }
-            if (export == null && e.Key == Key.Delete) { ink.DeleteSelection(); e.Handled = true; return; }
+            {
+                if (!TryUndoRedoStudio(e.Key == Key.Y)) ink.History(e.Key == Key.Y);
+                e.Handled = true; return;
+            }
+            if (export == null && e.Key is Key.Delete or Key.Back)
+            {
+                if (ink.Selection >= 0) ink.DeleteSelection();
+                else DeleteSelectedZooms();
+                e.Handled = true; return;
+            }
             if (e.Key is Key.Left or Key.Right) { Step(e.Key == Key.Left ? -1 : 1); e.Handled = true; return; }
             if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control && Keyboard.FocusedElement is not TextBox)
             { if (!e.IsRepeat) StartExport(".mp4", true); e.Handled = true; }

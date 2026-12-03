@@ -75,8 +75,11 @@ internal sealed partial class RecordingPreview
             using (var writer = new BinaryWriter(output))
             {
                 RecordingGifWriter? animation = null;
+                RecordingStudioRenderSession? studioSession = null;
                 byte[]? pixels = null, annotated = null, studioBuf = null;
                 int previousIndex = -1, srcW = 0, srcH = 0, stride = 0, outW = 0, outH = 0, outStride = 0, lastReported = -1;
+                try
+                {
                 for (int i = 0; i < samples.Count; i++)
                 {
                     cancellation.ThrowIfCancellationRequested();
@@ -97,6 +100,7 @@ internal sealed partial class RecordingPreview
                                 (outW, outH) = RecordingStudioMath.OutputSize(studio!.Aspect, srcW, srcH, longestEdge > 0 ? longestEdge : 1280);
                                 outStride = checked(outW * 4);
                                 studioBuf = new byte[checked(outStride * outH)];
+                                studioSession = new RecordingStudioRenderSession(srcW, srcH, outW, outH, studio!);
                                 animation = new RecordingGifWriter(writer, outW, outH);
                             }
                             else
@@ -120,7 +124,7 @@ internal sealed partial class RecordingPreview
                     }
                     if (useStudio)
                     {
-                        RecordingStudioRenderer.RenderFrame(outputPixels, srcW, srcH, stride, sample.Time, studio!, studioBuf!, outW, outH, outStride);
+                        studioSession!.RenderFrame(outputPixels, stride, sample.Time, studioBuf!, outStride);
                         animation!.Append(studioBuf!, sample.Delay);
                     }
                     else
@@ -135,6 +139,8 @@ internal sealed partial class RecordingPreview
                 }
                 if (animation == null) throw new InvalidDataException("没有可导出的 GIF 帧。");
                 animation.Finish();
+                }
+                finally { studioSession?.Dispose(); }
             }
             cancellation.ThrowIfCancellationRequested();
             File.Move(temporary, path, true);
@@ -233,6 +239,7 @@ internal sealed partial class RecordingPreview
         byte[]? currentPixels = null;
         byte[]? annotated = null;
         byte[]? studioPixels = useStudioVideo ? new byte[frameBytes] : null;
+        using var mp4StudioSession = useStudioVideo ? new RecordingStudioRenderSession(srcW, srcH, w, h, studio!) : null;
         long audioOffset = 0;
         int lastReportedPct = -1;
         const int sampleRate = RecordingAudio.SampleRate, soundFrameBytes = RecordingAudio.FrameBytes;
@@ -316,7 +323,7 @@ internal sealed partial class RecordingPreview
                 byte[] finalPixels = outputPixels;
                 if (useStudioVideo)
                 {
-                    RecordingStudioRenderer.RenderFrame(outputPixels, srcW, srcH, srcStride, sourceTime, studio!, studioPixels!, w, h, stride);
+                    mp4StudioSession!.RenderFrame(outputPixels, srcStride, sourceTime, studioPixels!, stride);
                     finalPixels = studioPixels!;
                 }
                 var sample = MediaStreamSample.CreateFromBuffer(CryptographicBuffer.CreateFromByteArray(finalPixels), TimeSpan.FromSeconds(offsetSeconds));

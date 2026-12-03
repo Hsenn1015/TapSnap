@@ -99,6 +99,8 @@ internal sealed record RecordingStudioSettings(
     bool AutoZoomEnabled = false,
     bool MotionBlurEnabled = true,
     RecordingZoomEasing ZoomEasing = RecordingZoomEasing.Cinema,
+    double DefaultZoomScale = 1.5,
+    double ZoomRampDuration = 0.38,
     RecordingZoomSegment[]? ZoomSegments = null,
     RecordingAudioEdits? Audio = null)
 {
@@ -169,7 +171,7 @@ internal sealed record RecordingStudioSettings(
         if (IsIdentity) return "raw";
         var segStr = string.Join(",", Segments.Select(s => $"{s.Start:F2}-{s.End:F2}@{s.Scale:F2}({s.FocusX:F2},{s.FocusY:F2})"));
         var a = AudioEdits;
-        return $"{(int)Aspect}|{(int)Backdrop}|{Padding:F3}|{CornerRadius:F1}|{ShadowIntensity:F2}|{AutoZoomEnabled}|{MotionBlurEnabled}|{(int)ZoomEasing}|{segStr}|{a.IsMuted}:{a.VolumePercent}:{a.ConvertToMono}";
+        return $"{(int)Aspect}|{(int)Backdrop}|{Padding:F3}|{CornerRadius:F1}|{ShadowIntensity:F2}|{AutoZoomEnabled}|{MotionBlurEnabled}|{(int)ZoomEasing}|{ZoomRampDuration:F2}|{segStr}|{a.IsMuted}:{a.VolumePercent}:{a.ConvertToMono}";
     }
 }
 
@@ -289,7 +291,7 @@ internal static class RecordingStudioMath
     }
 
     public static RecordingZoomSegment[] GenerateZoomSegments(
-        IReadOnlyList<RecordingClickSample> clicks, double duration, double defaultScale = 1.8)
+        IReadOnlyList<RecordingClickSample> clicks, double duration, double defaultScale = 1.5)
     {
         if (duration < 0.6 || clicks.Count == 0) return [];
         var sorted = clicks
@@ -368,7 +370,7 @@ internal static class RecordingStudioMath
 
     public static RecordingZoomSegment? InsertNonOverlappingZoom(
         double time, double duration, IReadOnlyList<RecordingZoomSegment> existing,
-        double scale = 1.8, double focusX = 0.5, double focusY = 0.5)
+        double scale = 1.5, double focusX = 0.5, double focusY = 0.5)
     {
         if (duration < 0.5) return null;
         var sorted = existing.OrderBy(s => s.Start).ToList();
@@ -399,16 +401,18 @@ internal static class RecordingStudioMath
     }
 
     public static RecordingStudioCameraState EvaluateCamera(
-        double time, IReadOnlyList<RecordingZoomSegment> segments, bool enabled, RecordingZoomEasing easing)
+        double time, IReadOnlyList<RecordingZoomSegment> segments, bool enabled, RecordingZoomEasing easing,
+        double rampDuration = 0.38)
     {
         if (!enabled || segments.Count == 0 || !double.IsFinite(time))
             return RecordingStudioCameraState.Identity;
 
+        double clampedRamp = Math.Clamp(rampDuration, 0.10, 0.85);
         foreach (var seg in segments)
         {
             if (time < seg.Start || time > seg.End) continue;
             double segDur = Math.Max(0.001, seg.End - seg.Start);
-            double ramp = Math.Min(0.38, segDur * 0.28);
+            double ramp = Math.Min(clampedRamp, segDur * 0.32);
             double weight;
             double slope = 0;
             if (time < seg.Start + ramp)

@@ -39,7 +39,8 @@ public enum VideoTrimmer {
     /// 保留选区内的音视频，重新编码以避免非关键帧起点产生多余画面。
     public static func export(videoURL: URL, to outputURL: URL, range: RecordingTimeRange,
                               annotations: [RecordingAnnotation] = [],
-                              studio: RecordingStudioSettings = .raw) async throws {
+                              studio: RecordingStudioSettings = .raw,
+                              progress: (@Sendable (Double) -> Void)? = nil) async throws {
         guard videoURL.standardizedFileURL != outputURL.standardizedFileURL else { throw VideoTrimError.invalidRange }
         try Task.checkCancellation()
         let asset = AVURLAsset(url: videoURL)
@@ -132,11 +133,23 @@ public enum VideoTrimmer {
         }
         try Task.checkCancellation()
         let cancellation = Cancellation(exporter)
+        progress?(0)
+        let progressTask: Task<Void, Never>? = progress.map { callback in
+            Task.detached(priority: .utility) {
+                while !Task.isCancelled {
+                    let current = Double(cancellation.session.progress)
+                    callback(min(0.99, max(0, current)))
+                    try? await Task.sleep(nanoseconds: 60_000_000)
+                }
+            }
+        }
+        defer { progressTask?.cancel() }
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 exporter.exportAsynchronously { continuation.resume() }
             }
         } onCancel: { cancellation.cancel() }
+        progressTask?.cancel()
         try Task.checkCancellation()
         guard exporter.status == .completed else {
             throw VideoTrimError.failed(exporter.error?.localizedDescription ?? "编码器未完成")
@@ -146,5 +159,6 @@ public enum VideoTrimmer {
         } else {
             try FileManager.default.moveItem(at: temporary, to: outputURL)
         }
+        progress?(1)
     }
 }

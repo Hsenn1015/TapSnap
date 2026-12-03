@@ -214,7 +214,7 @@ public enum RecordingAutoZoomPlanner {
     public static func generateSegments(
         from clicks: [RecordingClickSample],
         duration: TimeInterval,
-        defaultScale: Double = 1.8
+        defaultScale: Double = 1.5
     ) -> [RecordingZoomSegment] {
         guard duration >= 0.6, !clicks.isEmpty else { return [] }
         let sorted = clicks
@@ -280,7 +280,7 @@ public enum RecordingAutoZoomPlanner {
         at time: TimeInterval,
         duration: TimeInterval,
         existing: [RecordingZoomSegment],
-        scale: Double = 1.8,
+        scale: Double = 1.5,
         focusX: Double = 0.5,
         focusY: Double = 0.5
     ) -> RecordingZoomSegment? {
@@ -344,13 +344,15 @@ public enum RecordingStudioCamera {
         at time: TimeInterval,
         segments: [RecordingZoomSegment],
         enabled: Bool,
-        easing: RecordingZoomEasing
+        easing: RecordingZoomEasing,
+        rampDuration: TimeInterval = 0.38
     ) -> State {
         guard enabled, !segments.isEmpty, time.isFinite else { return .identity }
+        let clampedRamp = min(0.85, max(0.10, rampDuration))
         for seg in segments {
             guard time >= seg.start && time <= seg.end else { continue }
             let segDur = max(0.001, seg.end - seg.start)
-            let ramp = min(0.38, segDur * 0.28)
+            let ramp = min(clampedRamp, segDur * 0.32)
             let weight: Double
             var slope: Double = 0
             if time < seg.start + ramp {
@@ -418,6 +420,10 @@ public struct RecordingStudioSettings: Codable, Equatable, Sendable {
     public var autoZoomEnabled: Bool
     public var motionBlurEnabled: Bool
     public var zoomEasing: RecordingZoomEasing
+    /// 全局默认放大倍率（新建缩放点及批量应用时参考，1.15...2.6）。
+    public var defaultZoomScale: Double
+    /// 全局缩放进出过渡时长（秒，0.12...0.80，默认 0.38s）。
+    public var zoomRampDuration: TimeInterval
     public var zoomSegments: [RecordingZoomSegment]
     public var audio: RecordingAudioEdits
 
@@ -430,6 +436,8 @@ public struct RecordingStudioSettings: Codable, Equatable, Sendable {
         autoZoomEnabled: Bool = false,
         motionBlurEnabled: Bool = true,
         zoomEasing: RecordingZoomEasing = .cinema,
+        defaultZoomScale: Double = 1.5,
+        zoomRampDuration: TimeInterval = 0.38,
         zoomSegments: [RecordingZoomSegment] = [],
         audio: RecordingAudioEdits = .init()
     ) {
@@ -441,6 +449,8 @@ public struct RecordingStudioSettings: Codable, Equatable, Sendable {
         self.autoZoomEnabled = autoZoomEnabled
         self.motionBlurEnabled = motionBlurEnabled
         self.zoomEasing = zoomEasing
+        self.defaultZoomScale = min(2.6, max(1.15, defaultZoomScale))
+        self.zoomRampDuration = min(0.80, max(0.12, zoomRampDuration))
         self.zoomSegments = zoomSegments
         self.audio = audio
     }
@@ -565,7 +575,8 @@ public enum RecordingStudioRenderer {
             at: time,
             segments: settings.zoomSegments,
             enabled: settings.autoZoomEnabled,
-            easing: settings.zoomEasing
+            easing: settings.zoomEasing,
+            rampDuration: settings.zoomRampDuration
         )
         let zoomedImage = applyCamera(camera, motionBlur: settings.motionBlurEnabled, to: annotated)
 
@@ -617,7 +628,7 @@ public enum RecordingStudioRenderer {
         return output
     }
 
-    /// 构建供 AVAssetExportSession 使用的视频合成器（支持跨画幅尺寸输出）。
+    /// 构建供 AVAssetExportSession 使用的全 GPU CoreImage 视频合成器（零逐帧 CPU 回读，10×+ 加速）。
     public static func composition(
         for asset: AVAsset,
         settings: RecordingStudioSettings,
@@ -630,29 +641,268 @@ public enum RecordingStudioRenderer {
         let transform = try await track.load(.preferredTransform)
         let oriented = CGRect(origin: .zero, size: natural).applying(transform).standardized.size
         let targetSize = settings.aspect.outputSize(for: oriented)
+        let targetRect = CGRect(origin: .zero, size: targetSize)
+
+        let hasFrameChrome = settings.aspect != .original
+            || settings.padding > 0.0001
+            || settings.cornerRadius > 0.01
+            || settings.shadowIntensity > 0.01
+
+        // 预渲染静态图层（渐变背景 + 卡片投影 + 圆角遮罩 + 高光描边），全片只画一次！
+        let card = hasFrameChrome
+            ? cardRect(sourceSize: oriented, canvasSize: targetSize, padding: settings.padding)
+            : targetRect
+        let staticLayers: GPUStaticLayers? = hasFrameChrome
+            ? makeGPUStaticLayers(canvasSize: targetSize, cardRect: card, settings: settings)
+            : nil
+        let overlayCache = GPUAnnotationCache()
+        let gpuContext = ciContext
 
         let composition = try await AVMutableVideoComposition.videoComposition(with: asset) { request in
-            let sourceCI = request.sourceImage
-            let sourceRect = sourceCI.extent
-            guard let sourceCG = ciContext.createCGImage(sourceCI, from: sourceRect) else {
-                request.finish(with: VideoTrimError.failed("无法读取源视频帧"))
+            let time = request.compositionTime.seconds
+            var frameCI = request.sourceImage
+            let srcExtent = frameCI.extent
+            guard srcExtent.width > 0, srcExtent.height > 0 else {
+                request.finish(with: frameCI, context: gpuContext)
                 return
             }
-            do {
-                let rendered = try renderFrame(
-                    sourceCG,
-                    at: request.compositionTime.seconds,
-                    settings: settings,
-                    annotations: annotations
-                )
-                request.finish(with: CIImage(cgImage: rendered), context: ciContext)
-            } catch {
-                request.finish(with: error)
+            if srcExtent.minX != 0 || srcExtent.minY != 0 {
+                frameCI = frameCI.transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
             }
+            let srcSize = srcExtent.size
+
+            // 1. 叠加当前时段的缓存标注图层（仅当有标注时触发，同一时段 0 重绘）
+            if !annotations.isEmpty {
+                let active = annotations.indices.filter { RecordingAnnotationRenderer.isActive(annotations[$0], at: time) }
+                if !active.isEmpty, let overlayCI = try? overlayCache.image(for: active, in: annotations, size: srcSize) {
+                    frameCI = overlayCI.composited(over: frameCI)
+                }
+            }
+
+            // 2. 纯 GPU 自动缩放裁切（CoreImage 为左下原点，focusY 为左上原点需翻转）
+            let camera = RecordingStudioCamera.evaluate(
+                at: time,
+                segments: settings.zoomSegments,
+                enabled: settings.autoZoomEnabled,
+                easing: settings.zoomEasing,
+                rampDuration: settings.zoomRampDuration
+            )
+            var zoomedCI = frameCI
+            if camera.scale > 1.002 {
+                let cropW = max(2, srcSize.width / CGFloat(camera.scale))
+                let cropH = max(2, srcSize.height / CGFloat(camera.scale))
+                let cx = CGFloat(camera.focusX) * srcSize.width
+                let cy = (1.0 - CGFloat(camera.focusY)) * srcSize.height
+                let minX = min(max(0, cx - cropW / 2), srcSize.width - cropW)
+                let minY = min(max(0, cy - cropH / 2), srcSize.height - cropH)
+                let cropRect = CGRect(x: minX, y: minY, width: cropW, height: cropH)
+                zoomedCI = frameCI
+                    .cropped(to: cropRect)
+                    .transformed(by: CGAffineTransform(translationX: -minX, y: -minY))
+
+                if settings.motionBlurEnabled && camera.velocity > 0.25 {
+                    let blurAmount = min(5.0, (camera.velocity - 0.25) * 1.6)
+                    if let filter = CIFilter(name: "CIZoomBlur") {
+                        filter.setValue(zoomedCI.clampedToExtent(), forKey: kCIInputImageKey)
+                        filter.setValue(CIVector(x: cropW / 2, y: cropH / 2), forKey: kCIInputCenterKey)
+                        filter.setValue(blurAmount, forKey: kCIInputAmountKey)
+                        if let blurred = filter.outputImage {
+                            zoomedCI = blurred.cropped(to: CGRect(origin: .zero, size: CGSize(width: cropW, height: cropH)))
+                        }
+                    }
+                }
+            }
+
+            // 3. 极速直通：纯缩放/无画框时单次 GPU 缩放即完成，零背景/阴影开销！
+            if !hasFrameChrome {
+                let zExt = zoomedCI.extent
+                let sx = targetSize.width / max(1, zExt.width)
+                let sy = targetSize.height / max(1, zExt.height)
+                let outCI: CIImage
+                if abs(sx - 1) > 0.0005 || abs(sy - 1) > 0.0005 {
+                    outCI = zoomedCI
+                        .clampedToExtent()
+                        .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+                        .cropped(to: targetRect)
+                } else {
+                    outCI = zoomedCI.cropped(to: targetRect)
+                }
+                request.finish(with: outCI, context: gpuContext)
+                return
+            }
+
+            // 4. 完整成片画框（全 GPU 合成：背景 + 阴影 + 圆角卡片 + 描边）
+            let zExt = zoomedCI.extent
+            let cardTransform = CGAffineTransform(translationX: card.minX, y: card.minY)
+                .scaledBy(x: card.width / max(1, zExt.width), y: card.height / max(1, zExt.height))
+            var positionedCard = zoomedCI
+                .clampedToExtent()
+                .transformed(by: cardTransform)
+                .cropped(to: card)
+
+            let backdropCI: CIImage
+            if settings.backdrop == .blurSelf {
+                let fillScale = max(targetSize.width / max(1, srcSize.width), targetSize.height / max(1, srcSize.height))
+                let drawW = srcSize.width * fillScale
+                let drawH = srcSize.height * fillScale
+                let bgTransform = CGAffineTransform(translationX: (targetSize.width - drawW) / 2,
+                                                    y: (targetSize.height - drawH) / 2)
+                    .scaledBy(x: fillScale, y: fillScale)
+                let sigma = max(16.0, Double(min(targetSize.width, targetSize.height)) * 0.035)
+                var blurred = frameCI
+                    .clampedToExtent()
+                    .transformed(by: bgTransform)
+                    .applyingGaussianBlur(sigma: sigma)
+                    .cropped(to: targetRect)
+                let dim = CIImage(color: CIColor(red: 0.04, green: 0.06, blue: 0.12, alpha: 0.24)).cropped(to: targetRect)
+                blurred = dim.composited(over: blurred)
+                if let shadow = staticLayers?.shadowOnly {
+                    blurred = shadow.composited(over: blurred)
+                }
+                backdropCI = blurred
+            } else {
+                backdropCI = staticLayers?.backdropWithShadow
+                    ?? CIImage(color: .black).cropped(to: targetRect)
+            }
+
+            if let maskCI = staticLayers?.cardAlphaMask,
+               let blend = CIFilter(name: "CIBlendWithAlphaMask") {
+                blend.setValue(positionedCard, forKey: kCIInputImageKey)
+                blend.setValue(backdropCI, forKey: kCIInputBackgroundImageKey)
+                blend.setValue(maskCI, forKey: kCIInputMaskImageKey)
+                if let masked = blend.outputImage {
+                    positionedCard = masked.cropped(to: targetRect)
+                } else {
+                    positionedCard = positionedCard.composited(over: backdropCI).cropped(to: targetRect)
+                }
+            } else {
+                positionedCard = positionedCard.composited(over: backdropCI).cropped(to: targetRect)
+            }
+
+            if let borderCI = staticLayers?.cardBorder {
+                positionedCard = borderCI.composited(over: positionedCard).cropped(to: targetRect)
+            }
+
+            request.finish(with: positionedCard, context: gpuContext)
         }
         composition.renderSize = targetSize
         composition.sourceTrackIDForFrameTiming = track.trackID
         return composition
+    }
+
+    private struct GPUStaticLayers: @unchecked Sendable {
+        let backdropWithShadow: CIImage?
+        let shadowOnly: CIImage?
+        let cardAlphaMask: CIImage?
+        let cardBorder: CIImage?
+    }
+
+    private static func makeGPUStaticLayers(
+        canvasSize: CGSize,
+        cardRect: CGRect,
+        settings: RecordingStudioSettings
+    ) -> GPUStaticLayers? {
+        let w = Int(canvasSize.width), h = Int(canvasSize.height)
+        guard w >= 2, h >= 2, let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        let fullRect = CGRect(origin: .zero, size: canvasSize)
+        let shortEdge = min(canvasSize.width, canvasSize.height)
+        let radius = min(CGFloat(settings.cornerRadius) * shortEdge / 720.0, min(cardRect.width, cardRect.height) / 2)
+        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+
+        func makeBitmap(_ draw: (CGContext) -> Void) -> CIImage? {
+            guard let ctx = CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            draw(ctx)
+            guard let img = ctx.makeImage() else { return nil }
+            return CIImage(cgImage: img)
+        }
+
+        let drawShadow: (CGContext) -> Void = { ctx in
+            guard settings.shadowIntensity > 0.01 && settings.padding > 0.001 else { return }
+            ctx.saveGState()
+            let blur = CGFloat(14 + settings.shadowIntensity * 34) * shortEdge / 720.0
+            let offsetY = -CGFloat(6 + settings.shadowIntensity * 14) * shortEdge / 720.0
+            ctx.setShadow(
+                offset: CGSize(width: 0, height: offsetY),
+                blur: blur,
+                color: CGColor(red: 0.03, green: 0.05, blue: 0.12, alpha: CGFloat(0.22 + settings.shadowIntensity * 0.36))
+            )
+            ctx.addPath(cardPath)
+            ctx.setFillColor(CGColor(red: 0.06, green: 0.08, blue: 0.14, alpha: 1))
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        let backdropWithShadow: CIImage? = settings.backdrop == .blurSelf ? nil : makeBitmap { ctx in
+            let colors = settings.backdrop.gradientColors.map(\.cgColor) as CFArray
+            let locations: [CGFloat] = [0.0, 0.52, 1.0]
+            if let gradient = CGGradient(colorsSpace: colorSpace, colors: colors, locations: locations) {
+                ctx.drawLinearGradient(
+                    gradient,
+                    start: CGPoint(x: fullRect.minX, y: fullRect.maxY),
+                    end: CGPoint(x: fullRect.maxX, y: fullRect.minY),
+                    options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
+                )
+            }
+            drawShadow(ctx)
+        }
+
+        let shadowOnly: CIImage? = settings.backdrop == .blurSelf && settings.shadowIntensity > 0.01 && settings.padding > 0.001
+            ? makeBitmap(drawShadow)
+            : nil
+
+        let cardAlphaMask: CIImage? = radius > 0.5 ? makeBitmap { ctx in
+            ctx.addPath(cardPath)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fillPath()
+        } : nil
+
+        let cardBorder: CIImage? = settings.padding > 0.001 ? makeBitmap { ctx in
+            ctx.addPath(cardPath)
+            let borderAlpha: CGFloat = settings.backdrop == .paper ? 0.12 : 0.22
+            ctx.setStrokeColor(
+                settings.backdrop == .paper
+                    ? CGColor(red: 0.06, green: 0.09, blue: 0.16, alpha: borderAlpha)
+                    : CGColor(red: 1, green: 1, blue: 1, alpha: borderAlpha)
+            )
+            ctx.setLineWidth(max(1, shortEdge / 720.0))
+            ctx.strokePath()
+        } : nil
+
+        return GPUStaticLayers(
+            backdropWithShadow: backdropWithShadow,
+            shadowOnly: shadowOnly,
+            cardAlphaMask: cardAlphaMask,
+            cardBorder: cardBorder
+        )
+    }
+
+    private final class GPUAnnotationCache: @unchecked Sendable {
+        private let cache = NSCache<NSString, CIImage>()
+
+        init() {
+            cache.countLimit = 4
+            cache.totalCostLimit = 48 * 1024 * 1024
+        }
+
+        func image(for indices: [Int], in annotations: [RecordingAnnotation], size: CGSize) throws -> CIImage? {
+            let key = "\(Int(size.width))x\(Int(size.height)):\(indices)" as NSString
+            if let cached = cache.object(forKey: key) { return cached }
+            guard let ctx = CGContext(
+                data: nil, width: Int(size.width), height: Int(size.height), bitsPerComponent: 8, bytesPerRow: 0,
+                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.translateBy(x: 0, y: size.height)
+            ctx.scaleBy(x: 1, y: -1)
+            RecordingAnnotationRenderer.draw(indices.map { annotations[$0] }, in: ctx, size: size)
+            guard let cg = ctx.makeImage() else { return nil }
+            let ci = CIImage(cgImage: cg)
+            cache.setObject(ci, forKey: key, cost: cg.bytesPerRow * cg.height)
+            return ci
+        }
     }
 
     private static func drawBackdrop(

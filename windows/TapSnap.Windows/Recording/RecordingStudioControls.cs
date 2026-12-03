@@ -22,6 +22,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
     private readonly bool isDark;
     private RecordingZoomSegment[] segments = [];
     private Guid? selectedId;
+    private HashSet<Guid> selectedIds = [];
     private double trimStart, trimEnd, playhead;
     private enum DragMode { None, Start, End, Body, Scrub }
     private DragMode mode;
@@ -29,10 +30,14 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
     private RecordingZoomSegment? dragCurrent;
     private double dragOriginX;
 
-    internal event Action<Guid>? SelectSegment;
+    internal event Action<Guid, bool, bool>? SelectSegment;
     internal event Action<RecordingZoomSegment>? ChangeSegment;
     internal event Action<double>? Seek;
     internal event Action? ActivateTrack;
+    internal event Action? SelectAllRequested;
+    internal event Action? DeleteSelectedRequested;
+    internal event Action? ClearAllRequested;
+    internal event Action<Guid>? ApplyScaleToAllRequested;
 
     public RecordingZoomTrackControl(double duration, bool isDark)
     {
@@ -42,13 +47,14 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         Height = 26;
         Cursor = Cursors.Hand;
         AutomationProperties.SetName(this, "缩放关键帧轨道");
-        ToolTip = "点按缩放段跳转并编辑焦点，拖动左右两端调节时长";
+        ToolTip = "点按缩放段编辑（Ctrl/Shift 多选，Delete/Backspace 删除，右键更多操作）";
     }
 
-    internal void Update(RecordingZoomSegment[] items, Guid? selection, double from, double to, double head)
+    internal void Update(RecordingZoomSegment[] items, Guid? selection, HashSet<Guid> multiSelection, double from, double to, double head)
     {
         segments = items;
         selectedId = selection;
+        selectedIds = [.. multiSelection];
         trimStart = from;
         trimEnd = to;
         playhead = head;
@@ -97,7 +103,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
             foreach (var seg in segments)
             {
                 var eff = (dragOriginal != null && dragOriginal.Id == seg.Id && dragCurrent != null) ? dragCurrent : seg;
-                bool sel = seg.Id == selectedId;
+                bool sel = selectedIds.Contains(seg.Id) || seg.Id == selectedId;
                 var rect = SegmentRect(eff);
                 var fill = new SolidColorBrush(Color.FromArgb(sel ? (byte)(isDark ? 128 : 88) : (byte)(isDark ? 76 : 48), indigo.R, indigo.G, indigo.B));
                 var stroke = new Pen(new SolidColorBrush(Color.FromArgb(sel ? (byte)255 : (byte)155, indigo.R, indigo.G, indigo.B)), sel ? 1.4 : 1.0);
@@ -147,6 +153,14 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         });
         if (hit != null)
         {
+            bool additive = (Keyboard.Modifiers & ModifierKeys.Control) != 0;
+            bool rangeExtend = (Keyboard.Modifiers & ModifierKeys.Shift) != 0;
+            if (additive || rangeExtend)
+            {
+                SelectSegment?.Invoke(hit.Id, additive, rangeExtend);
+                e.Handled = true;
+                return;
+            }
             var r = SegmentRect(hit);
             double edge = Math.Min(7, r.Width / 3);
             if (Math.Abs(pt.X - r.Left) <= edge) mode = DragMode.Start;
@@ -154,7 +168,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
             else mode = DragMode.Body;
             dragOriginal = dragCurrent = hit;
             dragOriginX = pt.X;
-            SelectSegment?.Invoke(hit.Id);
+            SelectSegment?.Invoke(hit.Id, false, false);
             CaptureMouse();
             e.Handled = true;
             return;
@@ -162,6 +176,47 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         mode = DragMode.Scrub;
         CaptureMouse();
         Seek?.Invoke(Time(pt.X));
+        e.Handled = true;
+    }
+
+    protected override void OnMouseRightButtonUp(MouseButtonEventArgs e)
+    {
+        if (segments.Length == 0) return;
+        ActivateTrack?.Invoke();
+        var pt = e.GetPosition(this);
+        var hit = segments.LastOrDefault(s =>
+        {
+            var r = SegmentRect(s);
+            return pt.X >= r.Left - 3 && pt.X <= r.Right + 3;
+        });
+        if (hit != null && !selectedIds.Contains(hit.Id))
+            SelectSegment?.Invoke(hit.Id, false, false);
+
+        var menu = new ContextMenu();
+        var selAll = new MenuItem { Header = "全选全部缩放段 (Ctrl+A)" };
+        selAll.Click += (_, _) => SelectAllRequested?.Invoke();
+        menu.Items.Add(selAll);
+
+        var target = hit ?? segments.FirstOrDefault(s => s.Id == selectedId);
+        if (target != null)
+        {
+            var applyAll = new MenuItem { Header = $"将 {target.Scale:0.00}× 倍率应用到全部" };
+            applyAll.Click += (_, _) => ApplyScaleToAllRequested?.Invoke(target.Id);
+            menu.Items.Add(applyAll);
+        }
+        menu.Items.Add(new Separator());
+        int delCount = Math.Max(selectedIds.Count, hit != null ? 1 : 0);
+        if (delCount > 0)
+        {
+            var del = new MenuItem { Header = delCount > 1 ? $"删除所选 {delCount} 个缩放段 (Delete)" : "删除该缩放段 (Delete)" };
+            del.Click += (_, _) => DeleteSelectedRequested?.Invoke();
+            menu.Items.Add(del);
+        }
+        var clear = new MenuItem { Header = "清空全部缩放段" };
+        clear.Click += (_, _) => ClearAllRequested?.Invoke();
+        menu.Items.Add(clear);
+        ContextMenu = menu;
+        menu.IsOpen = true;
         e.Handled = true;
     }
 
@@ -468,6 +523,7 @@ internal sealed class RecordingStudioInspectorPanel : UserControl
     private int activeTab;
     private RecordingStudioSettings currentSettings = RecordingStudioSettings.Raw;
     private Guid? selectedZoomId;
+    private HashSet<Guid> selectedZoomIds = [];
     private RecordingMark[] currentMarks = [];
     private int selectedMarkIndex = -1;
     private bool scanningPrivacy;
@@ -478,8 +534,14 @@ internal sealed class RecordingStudioInspectorPanel : UserControl
     internal event Action<int>? TabChanged;
     internal event Action<RecordingStudioSettings>? SettingsChanged;
     internal event Action? AddZoomRequested;
-    internal event Action<Guid>? SelectZoomRequested;
+    internal event Action<Guid, bool, bool>? SelectZoomRequested;
+    internal event Action? SelectAllZoomsRequested;
+    internal event Action? ClearZoomSelectionRequested;
     internal event Action<Guid>? DeleteZoomRequested;
+    internal event Action? DeleteSelectedZoomsRequested;
+    internal event Action? ClearAllZoomsRequested;
+    internal event Action<double>? ApplyScaleToAllZoomsRequested;
+    internal event Action<double>? ApplyScaleToSelectedZoomsRequested;
     internal event Action? SmartPrivacyRequested;
     internal event Action<int>? SelectMarkRequested;
     internal event Action<int>? DeleteMarkRequested;
@@ -552,11 +614,12 @@ internal sealed class RecordingStudioInspectorPanel : UserControl
         TabChanged?.Invoke(activeTab);
     }
 
-    internal void Sync(RecordingStudioSettings settings, Guid? zoomId, RecordingMark[] marks, int markIndex,
+    internal void Sync(RecordingStudioSettings settings, Guid? zoomId, HashSet<Guid> zoomIds, RecordingMark[] marks, int markIndex,
         bool isScanning = false, string? scanStatus = null)
     {
         currentSettings = settings;
         selectedZoomId = zoomId;
+        selectedZoomIds = [.. zoomIds];
         currentMarks = marks;
         selectedMarkIndex = markIndex;
         scanningPrivacy = isScanning;
@@ -668,13 +731,46 @@ internal sealed class RecordingStudioInspectorPanel : UserControl
     private UIElement BuildZoomTab()
     {
         var stack = new StackPanel();
+        bool allSelected = currentSettings.Segments.Length > 0 && selectedZoomIds.Count == currentSettings.Segments.Length;
+        var selectedSegs = currentSettings.Segments.Where(s => selectedZoomIds.Contains(s.Id)).ToArray();
+
         stack.Children.Add(ToggleRow("自动缩放镜头", "跟随点击关键帧平滑推拉", currentSettings.AutoZoomEnabled, true,
             v => Mutate(s => s with { AutoZoomEnabled = v })));
         stack.Children.Add(ToggleRow("过渡动态模糊", "推镜过程叠加轻度动感模糊", currentSettings.MotionBlurEnabled, true,
             v => Mutate(s => s with { MotionBlurEnabled = v })));
 
-        stack.Children.Add(SectionLabel("推镜风格"));
-        var easingGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 10) };
+        // 全局缩放样式卡片
+        var globalCard = new StackPanel();
+        var globalHdr = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        if (currentSettings.Segments.Length > 0)
+        {
+            var applyAllBtn = new Button
+            {
+                Content = "应用到全部", Height = 20, Padding = new Thickness(7, 0, 7, 0),
+                FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White,
+                Background = SnapTheme.Brush(0x6366f1u), BorderThickness = new Thickness(0), Cursor = Cursors.Hand,
+                ToolTip = $"将全局倍率一次性应用到全部 {currentSettings.Segments.Length} 个缩放段"
+            };
+            applyAllBtn.Click += (_, _) => ApplyScaleToAllZoomsRequested?.Invoke(currentSettings.DefaultZoomScale);
+            DockPanel.SetDock(applyAllBtn, Dock.Right);
+            globalHdr.Children.Add(applyAllBtn);
+        }
+        globalHdr.Children.Add(new TextBlock { Text = "全局缩放样式", FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = palette.Muted, VerticalAlignment = VerticalAlignment.Center });
+        globalCard.Children.Add(globalHdr);
+
+        globalCard.Children.Add(SliderRow("全局倍率", v => $"{v:0.00}×", currentSettings.DefaultZoomScale, 1.2, 2.6, v =>
+        {
+            Mutate(s =>
+            {
+                var updated = s with { DefaultZoomScale = v };
+                if (s.Segments.Length > 0 && selectedZoomIds.Count == s.Segments.Length)
+                    updated = updated with { AutoZoomEnabled = true, ZoomSegments = s.Segments.Select(seg => seg with { Scale = v }).ToArray() };
+                return updated;
+            });
+        }));
+
+        globalCard.Children.Add(new TextBlock { Text = "推镜风格", FontSize = 10, Foreground = palette.Muted, Margin = new Thickness(0, 0, 0, 4) });
+        var easingGrid = new UniformGrid { Columns = 3, Margin = new Thickness(0, 0, 0, 7) };
         foreach (RecordingZoomEasing easing in Enum.GetValues<RecordingZoomEasing>())
         {
             var eVal = easing;
@@ -683,77 +779,166 @@ internal sealed class RecordingStudioInspectorPanel : UserControl
             btn.Click += (_, _) => Mutate(s => s with { ZoomEasing = eVal });
             easingGrid.Children.Add(btn);
         }
-        stack.Children.Add(easingGrid);
+        globalCard.Children.Add(easingGrid);
+
+        globalCard.Children.Add(new TextBlock { Text = "过渡速度", FontSize = 10, Foreground = palette.Muted, Margin = new Thickness(0, 0, 0, 4) });
+        var speedGrid = new UniformGrid { Columns = 3 };
+        foreach (var (lbl, dur) in new[] { ("干脆", 0.22), ("标准", 0.38), ("电影", 0.56) })
+        {
+            double d = dur;
+            var btn = FlatChipButton(lbl, active: Math.Abs(currentSettings.ZoomRampDuration - d) < 0.05, accentRgb: 0x6366f1u);
+            btn.Margin = new Thickness(0, 0, 4, 0);
+            btn.Click += (_, _) => Mutate(s => s with { ZoomRampDuration = d });
+            speedGrid.Children.Add(btn);
+        }
+        globalCard.Children.Add(speedGrid);
+
+        stack.Children.Add(new Border
+        {
+            Background = isDark ? SnapTheme.Brush(0xffffffu, 12) : SnapTheme.Brush(0x0f172au, 10),
+            CornerRadius = new CornerRadius(9), Padding = new Thickness(8), Margin = new Thickness(0, 0, 0, 9),
+            Child = globalCard
+        });
 
         var addBtn = PrimaryActionButton("在当前时刻加缩放点", "zoom", 0x6366f1u);
         addBtn.Click += (_, _) => AddZoomRequested?.Invoke();
         stack.Children.Add(addBtn);
 
-        var selected = selectedZoomId != null ? currentSettings.Segments.FirstOrDefault(s => s.Id == selectedZoomId) : null;
-        if (selected != null)
+        if (selectedSegs.Length > 1)
         {
+            double avg = selectedSegs.Average(s => s.Scale);
             var cardStack = new StackPanel();
             var header = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
             var del = new Button
             {
-                Content = StudioGlyph.Make("trash", 12, SnapTheme.Brush(0xef4444u)),
-                Width = 24, Height = 24, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
-                Cursor = Cursors.Hand, ToolTip = "删除该缩放段"
+                Content = "删除所选", Height = 20, Padding = new Thickness(6, 0, 6, 0),
+                Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                Foreground = SnapTheme.Brush(0xef4444u), FontSize = 10.5, FontWeight = FontWeights.SemiBold,
+                Cursor = Cursors.Hand, ToolTip = "删除所选缩放段 (Delete / Backspace)"
             };
-            del.Click += (_, _) => DeleteZoomRequested?.Invoke(selected.Id);
+            del.Click += (_, _) => DeleteSelectedZoomsRequested?.Invoke();
             DockPanel.SetDock(del, Dock.Right);
             header.Children.Add(del);
-            header.Children.Add(new TextBlock { Text = "当前选中镜头", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = palette.Foreground, VerticalAlignment = VerticalAlignment.Center });
+            header.Children.Add(new TextBlock { Text = $"已选中 {selectedSegs.Length} 个镜头", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = palette.Foreground, VerticalAlignment = VerticalAlignment.Center });
             cardStack.Children.Add(header);
 
-            cardStack.Children.Add(SliderRow("放大倍率", v => $"{v:0.00}×", selected.Scale, 1.2, 2.6, v =>
-                Mutate(s => s with
-                {
-                    AutoZoomEnabled = true,
-                    ZoomSegments = s.Segments.Select(seg => seg.Id == selected.Id ? seg with { Scale = v } : seg).ToArray()
-                })));
+            cardStack.Children.Add(SliderRow("批量放大倍率", v => $"{v:0.00}×", avg, 1.2, 2.6,
+                v => ApplyScaleToSelectedZoomsRequested?.Invoke(v)));
             cardStack.Children.Add(new TextBlock
             {
-                Text = $"焦点 {selected.FocusX * 100:0}%, {selected.FocusY * 100:0}%  ·  {selected.Start:0.0}s–{selected.End:0.0}s",
-                FontSize = 10, Foreground = palette.Muted, Margin = new Thickness(0, 2, 0, 2)
-            });
-            cardStack.Children.Add(new TextBlock
-            {
-                Text = "提示：直接点击左侧画面可实时重设放大中心",
+                Text = "按 Delete / Backspace 直接删除所选 · Ctrl+Z 撤销",
                 FontSize = 9.5, Foreground = palette.Muted, TextWrapping = TextWrapping.Wrap
             });
             stack.Children.Add(new Border
             {
-                Background = SnapTheme.Brush(0x6366f1u, isDark ? (byte)42 : (byte)24),
+                Background = SnapTheme.Brush(0x6366f1u, isDark ? (byte)46 : (byte)28),
                 CornerRadius = new CornerRadius(9), Padding = new Thickness(8), Margin = new Thickness(0, 0, 0, 10),
                 Child = cardStack
             });
         }
+        else
+        {
+            var selected = selectedSegs.FirstOrDefault() ?? (selectedZoomId != null ? currentSettings.Segments.FirstOrDefault(s => s.Id == selectedZoomId) : null);
+            if (selected != null)
+            {
+                var cardStack = new StackPanel();
+                var header = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+                var del = new Button
+                {
+                    Content = StudioGlyph.Make("trash", 12, SnapTheme.Brush(0xef4444u)),
+                    Width = 24, Height = 24, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                    Cursor = Cursors.Hand, ToolTip = "删除该缩放段 (Delete / Backspace)"
+                };
+                del.Click += (_, _) => DeleteZoomRequested?.Invoke(selected.Id);
+                DockPanel.SetDock(del, Dock.Right);
+                header.Children.Add(del);
+                header.Children.Add(new TextBlock { Text = "当前选中镜头", FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = palette.Foreground, VerticalAlignment = VerticalAlignment.Center });
+                cardStack.Children.Add(header);
+
+                cardStack.Children.Add(SliderRow("放大倍率", v => $"{v:0.00}×", selected.Scale, 1.2, 2.6, v =>
+                    Mutate(s => s with
+                    {
+                        AutoZoomEnabled = true,
+                        ZoomSegments = s.Segments.Select(seg => seg.Id == selected.Id ? seg with { Scale = v } : seg).ToArray()
+                    })));
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = $"焦点 {selected.FocusX * 100:0}%, {selected.FocusY * 100:0}%  ·  {selected.Start:0.0}s–{selected.End:0.0}s",
+                    FontSize = 10, Foreground = palette.Muted, Margin = new Thickness(0, 2, 0, 2)
+                });
+                cardStack.Children.Add(new TextBlock
+                {
+                    Text = "点击画面重设焦点 · Delete 删除 · Ctrl+A 全选",
+                    FontSize = 9.5, Foreground = palette.Muted, TextWrapping = TextWrapping.Wrap
+                });
+                stack.Children.Add(new Border
+                {
+                    Background = SnapTheme.Brush(0x6366f1u, isDark ? (byte)42 : (byte)24),
+                    CornerRadius = new CornerRadius(9), Padding = new Thickness(8), Margin = new Thickness(0, 0, 0, 10),
+                    Child = cardStack
+                });
+            }
+        }
 
         if (currentSettings.Segments.Length > 0)
         {
-            stack.Children.Add(SectionLabel($"镜头关键帧 ({currentSettings.Segments.Length})"));
+            var listHdr = new DockPanel { Margin = new Thickness(0, 2, 0, 6) };
+            var clearBtn = new Button
+            {
+                Content = "清空", Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                Foreground = SnapTheme.Brush(0xef4444u), FontSize = 10.5, Cursor = Cursors.Hand, Margin = new Thickness(6, 0, 0, 0)
+            };
+            clearBtn.Click += (_, _) => ClearAllZoomsRequested?.Invoke();
+            var selectAllBtn = new Button
+            {
+                Content = allSelected ? "取消全选" : "全选", Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                Foreground = SnapTheme.Brush(0x6366f1u), FontSize = 10.5, FontWeight = FontWeights.Medium, Cursor = Cursors.Hand
+            };
+            selectAllBtn.Click += (_, _) =>
+            {
+                if (allSelected) ClearZoomSelectionRequested?.Invoke();
+                else SelectAllZoomsRequested?.Invoke();
+            };
+            DockPanel.SetDock(clearBtn, Dock.Right);
+            DockPanel.SetDock(selectAllBtn, Dock.Right);
+            listHdr.Children.Add(clearBtn);
+            listHdr.Children.Add(selectAllBtn);
+            listHdr.Children.Add(new TextBlock { Text = $"镜头关键帧 ({currentSettings.Segments.Length})", FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = palette.Muted, VerticalAlignment = VerticalAlignment.Center });
+            stack.Children.Add(listHdr);
+
             foreach (var seg in currentSettings.Segments)
             {
                 var item = seg;
-                bool active = selectedZoomId == item.Id;
+                bool active = selectedZoomIds.Contains(item.Id) || selectedZoomId == item.Id;
                 var row = new DockPanel();
-                var timeTxt = new TextBlock { Text = $"{item.Start:0.0}s", FontSize = 10, Foreground = palette.Muted, VerticalAlignment = VerticalAlignment.Center };
+                var delItem = new Button
+                {
+                    Content = StudioGlyph.Make("trash", 10.5, palette.Muted),
+                    Width = 18, Height = 18, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+                    Cursor = Cursors.Hand, ToolTip = "删除该缩放段"
+                };
+                delItem.Click += (_, e) => { e.Handled = true; DeleteZoomRequested?.Invoke(item.Id); };
+                var timeTxt = new TextBlock { Text = $"{item.Start:0.0}s", FontSize = 10, Foreground = palette.Muted, Margin = new Thickness(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center };
+                DockPanel.SetDock(delItem, Dock.Right);
                 DockPanel.SetDock(timeTxt, Dock.Right);
+                row.Children.Add(delItem);
                 row.Children.Add(timeTxt);
                 row.Children.Add(new TextBlock
                 {
                     Text = $"{item.Scale:0.0}× · {item.Label}", FontSize = 11,
                     FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
-                    Foreground = palette.Foreground, TextTrimming = TextTrimming.CharacterEllipsis
+                    Foreground = palette.Foreground, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center
                 });
                 var pill = new Border
                 {
                     Background = active ? SnapTheme.Brush(0x6366f1u, 58) : (isDark ? SnapTheme.Brush(0xffffffu, 12) : SnapTheme.Brush(0x0f172au, 10)),
-                    CornerRadius = new CornerRadius(7), Padding = new Thickness(8, 5, 8, 5), Margin = new Thickness(0, 0, 0, 4),
+                    CornerRadius = new CornerRadius(7), Padding = new Thickness(8, 5, 5, 5), Margin = new Thickness(0, 0, 0, 4),
                     Cursor = Cursors.Hand, Child = row
                 };
-                pill.MouseLeftButtonUp += (_, _) => SelectZoomRequested?.Invoke(item.Id);
+                pill.MouseLeftButtonUp += (_, _) => SelectZoomRequested?.Invoke(
+                    item.Id,
+                    (Keyboard.Modifiers & ModifierKeys.Control) != 0,
+                    (Keyboard.Modifiers & ModifierKeys.Shift) != 0);
                 stack.Children.Add(pill);
             }
         }

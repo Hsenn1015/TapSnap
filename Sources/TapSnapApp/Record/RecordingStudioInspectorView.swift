@@ -35,6 +35,7 @@ final class RecordingStudioInspectorModel: ObservableObject {
     @Published var selectedTab: RecordingStudioInspectorTab = .frame
     @Published var settings: RecordingStudioSettings = .raw
     @Published var selectedZoomID: UUID?
+    @Published var selectedZoomIDs: Set<UUID> = []
     @Published var annotations: [RecordingAnnotation] = []
     @Published var selectedAnnotationID: UUID?
     @Published var hasAudioTrack: Bool = false
@@ -44,8 +45,14 @@ final class RecordingStudioInspectorModel: ObservableObject {
 
     var onSettingsChanged: ((RecordingStudioSettings) -> Void)?
     var onAddZoomAtPlayhead: (() -> Void)?
-    var onSelectZoom: ((UUID) -> Void)?
+    var onSelectZoom: ((UUID, Bool, Bool) -> Void)?
+    var onSelectAllZooms: (() -> Void)?
+    var onClearZoomSelection: (() -> Void)?
     var onDeleteZoom: ((UUID) -> Void)?
+    var onDeleteSelectedZooms: (() -> Void)?
+    var onClearAllZooms: (() -> Void)?
+    var onApplyScaleToAllZooms: ((Double) -> Void)?
+    var onApplyScaleToSelectedZooms: ((Double) -> Void)?
     var onRunSmartPrivacy: (() -> Void)?
     var onSelectAnnotation: ((UUID) -> Void)?
     var onDeleteAnnotation: ((UUID) -> Void)?
@@ -225,7 +232,12 @@ struct RecordingStudioInspectorView: View {
     // MARK: - Tab 2: 缩放
 
     private var zoomSection: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        let allSelected = !model.settings.zoomSegments.isEmpty
+            && model.selectedZoomIDs.count == model.settings.zoomSegments.count
+        let selectedSegments = model.settings.zoomSegments.filter { model.selectedZoomIDs.contains($0.id) }
+        let indigo = Color(red: 0.39, green: 0.40, blue: 0.95)
+
+        return VStack(alignment: .leading, spacing: 11) {
             toggleCard(
                 title: "自动缩放镜头",
                 subtitle: "跟随点击关键帧平滑推拉",
@@ -243,26 +255,106 @@ struct RecordingStudioInspectorView: View {
                 )
             )
 
-            sectionHeader("推镜风格")
-            HStack(spacing: 4) {
-                ForEach(RecordingZoomEasing.allCases, id: \.self) { style in
-                    let active = model.settings.zoomEasing == style
-                    Button {
-                        model.mutateSettings { $0.zoomEasing = style }
-                    } label: {
-                        Text(style.title)
-                            .font(.system(size: 11, weight: active ? .semibold : .medium))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .foregroundColor(active ? .white : .primary)
-                            .background(
-                                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                    .fill(active ? Color(red: 0.39, green: 0.40, blue: 0.95) : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)))
-                            )
+            // 全局缩放样式卡片（一键调整全部镜头倍率、推镜风格与过渡速度）
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Text("全局缩放样式")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.secondary)
+                    Spacer()
+                    if !model.settings.zoomSegments.isEmpty {
+                        Button {
+                            model.onApplyScaleToAllZooms?(model.settings.defaultZoomScale)
+                        } label: {
+                            Text("应用到全部")
+                                .font(.system(size: 10, weight: .semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .foregroundColor(.white)
+                                .background(Capsule().fill(indigo))
+                        }
+                        .buttonStyle(.plain)
+                        .help("将当前全局倍率一次性应用到全部 \(model.settings.zoomSegments.count) 个缩放段")
                     }
-                    .buttonStyle(.plain)
+                }
+
+                sliderRow(
+                    title: "全局倍率",
+                    valueText: String(format: "%.2f×", model.settings.defaultZoomScale),
+                    value: Binding(
+                        get: { model.settings.defaultZoomScale },
+                        set: { val in
+                            model.mutateSettings { s in
+                                s.defaultZoomScale = val
+                                // 若已全选，拖动全局倍率同步实时更新全部镜头
+                                if !s.zoomSegments.isEmpty && model.selectedZoomIDs.count == s.zoomSegments.count {
+                                    for i in s.zoomSegments.indices {
+                                        s.zoomSegments[i].scale = val
+                                    }
+                                    s.autoZoomEnabled = true
+                                }
+                            }
+                        }
+                    ),
+                    range: 1.2...2.6
+                )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("推镜风格")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 4) {
+                        ForEach(RecordingZoomEasing.allCases, id: \.self) { style in
+                            let active = model.settings.zoomEasing == style
+                            Button {
+                                model.mutateSettings { $0.zoomEasing = style }
+                            } label: {
+                                Text(style.title)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .foregroundColor(active ? .white : .primary)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(active ? indigo : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("过渡速度")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundColor(.secondary)
+                    let speeds: [(String, TimeInterval)] = [("干脆", 0.22), ("标准", 0.38), ("电影", 0.56)]
+                    HStack(spacing: 4) {
+                        ForEach(speeds, id: \.0) { label, dur in
+                            let active = abs(model.settings.zoomRampDuration - dur) < 0.05
+                            Button {
+                                model.mutateSettings { $0.zoomRampDuration = dur }
+                            } label: {
+                                Text(label)
+                                    .font(.system(size: 10.5, weight: active ? .semibold : .medium))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 5)
+                                    .foregroundColor(active ? .white : .primary)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                            .fill(active ? indigo : (isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
                 }
             }
+            .padding(9)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.035))
+            )
 
             Button {
                 model.onAddZoomAtPlayhead?()
@@ -274,14 +366,54 @@ struct RecordingStudioInspectorView: View {
                     .foregroundColor(.white)
                     .background(
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color(red: 0.39, green: 0.40, blue: 0.95))
+                            .fill(indigo)
                     )
             }
             .buttonStyle(.plain)
 
-            if let selectedID = model.selectedZoomID,
-               let idx = model.settings.zoomSegments.firstIndex(where: { $0.id == selectedID }) {
-                let seg = model.settings.zoomSegments[idx]
+            // 批量选中（>=2 段）或单选详情卡片
+            if selectedSegments.count > 1 {
+                let avgScale = selectedSegments.map(\.scale).reduce(0, +) / Double(selectedSegments.count)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("已选中 \(selectedSegments.count) 个镜头")
+                            .font(.system(size: 11, weight: .semibold))
+                        Spacer()
+                        Button {
+                            model.onDeleteSelectedZooms?()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "trash")
+                                    .font(.system(size: 10))
+                                Text("删除所选")
+                                    .font(.system(size: 10.5, weight: .semibold))
+                            }
+                            .foregroundColor(.red)
+                        }
+                        .buttonStyle(.plain)
+                        .help("删除全部所选缩放段（⌫）")
+                    }
+
+                    sliderRow(
+                        title: "批量放大倍率",
+                        valueText: String(format: "%.2f×", avgScale),
+                        value: Binding(
+                            get: { avgScale },
+                            set: { val in model.onApplyScaleToSelectedZooms?(val) }
+                        ),
+                        range: 1.2...2.6
+                    )
+
+                    Text("按 ⌫ / Delete 可直接删除所选缩放段，⌘Z 撤销")
+                        .font(.system(size: 10))
+                        .foregroundColor(.secondary.opacity(0.85))
+                }
+                .padding(9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(indigo.opacity(isDark ? 0.18 : 0.10))
+                )
+            } else if let seg = selectedSegments.first ?? model.selectedZoomID.flatMap({ id in model.settings.zoomSegments.first(where: { $0.id == id }) }) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack {
                         Text("当前选中镜头")
@@ -295,7 +427,7 @@ struct RecordingStudioInspectorView: View {
                                 .foregroundColor(.red)
                         }
                         .buttonStyle(.plain)
-                        .help("删除该缩放段")
+                        .help("删除该缩放段（⌫）")
                     }
 
                     sliderRow(
@@ -327,26 +459,48 @@ struct RecordingStudioInspectorView: View {
                             .font(.system(size: 10.5).monospacedDigit())
                             .foregroundColor(.secondary)
                     }
-                    Text("提示：直接点击左侧画面可实时重设放大中心")
+                    Text("点击画面重设焦点 · ⌫ 删除 · ⌘A 全选")
                         .font(.system(size: 10))
                         .foregroundColor(.secondary.opacity(0.85))
                 }
                 .padding(9)
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color(red: 0.39, green: 0.40, blue: 0.95).opacity(isDark ? 0.16 : 0.09))
+                        .fill(indigo.opacity(isDark ? 0.16 : 0.09))
                 )
             }
 
             if !model.settings.zoomSegments.isEmpty {
-                sectionHeader("镜头关键帧 (\(model.settings.zoomSegments.count))")
+                HStack(spacing: 6) {
+                    sectionHeader("镜头关键帧 (\(model.settings.zoomSegments.count))")
+                    Spacer()
+                    Button {
+                        if allSelected { model.onClearZoomSelection?() }
+                        else { model.onSelectAllZooms?() }
+                    } label: {
+                        Text(allSelected ? "取消全选" : "全选")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(indigo)
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        model.onClearAllZooms?()
+                    } label: {
+                        Text("清空")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(.red.opacity(0.85))
+                    }
+                    .buttonStyle(.plain)
+                }
+
                 VStack(spacing: 5) {
                     ForEach(model.settings.zoomSegments) { seg in
-                        let active = model.selectedZoomID == seg.id
+                        let active = model.selectedZoomIDs.contains(seg.id) || model.selectedZoomID == seg.id
                         HStack(spacing: 6) {
-                            Image(systemName: "viewfinder")
+                            Image(systemName: active ? "checkmark.circle.fill" : "viewfinder")
                                 .font(.system(size: 10.5))
-                                .foregroundColor(Color(red: 0.39, green: 0.40, blue: 0.95))
+                                .foregroundColor(indigo)
                             Text(String(format: "%.1f× · %@", seg.scale, seg.label))
                                 .font(.system(size: 11, weight: active ? .semibold : .regular))
                                 .lineLimit(1)
@@ -354,17 +508,28 @@ struct RecordingStudioInspectorView: View {
                             Text(String(format: "%.1fs", seg.start))
                                 .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(.secondary)
+                            Button {
+                                model.onDeleteZoom?(seg.id)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.secondary.opacity(0.75))
+                            }
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(active
-                                      ? Color(red: 0.39, green: 0.40, blue: 0.95).opacity(0.22)
+                                      ? indigo.opacity(0.22)
                                       : (isDark ? Color.white.opacity(0.05) : Color.black.opacity(0.035)))
                         )
                         .contentShape(Rectangle())
-                        .onTapGesture { model.onSelectZoom?(seg.id) }
+                        .onTapGesture {
+                            let flags = NSEvent.modifierFlags
+                            model.onSelectZoom?(seg.id, flags.contains(.command), flags.contains(.shift))
+                        }
                     }
                 }
             }

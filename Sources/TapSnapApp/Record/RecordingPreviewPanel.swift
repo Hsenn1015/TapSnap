@@ -64,6 +64,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private var privacyScanTask: Task<Void, Never>?
     private var waveformTask: Task<Void, Never>?
     private var selectedZoomID: UUID?
+    private var selectedZoomIDs: Set<UUID> = []
     private let annotationInspector = NSStackView()
     private lazy var annotationInspectorIsland = LiquidGlassIslandView(isDark: theme.isDark, cornerRadius: nil)
     private let annotationTitle = NSTextField(labelWithString: "")
@@ -186,6 +187,12 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             if redo { self?.redoAnnotation() }
             else { self?.undoAnnotation() }
         }
+        window.onDeleteSelection = { [weak self] in
+            self?.deleteCurrentSelection()
+        }
+        window.onSelectAll = { [weak self] in
+            self?.selectAllZoomSegments()
+        }
         window.onCancelTool = { [weak self] in
             guard let self else { return false }
             if stylePopover != nil {
@@ -236,11 +243,16 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 audioTimeline.duration = length
                 inspectorModel.duration = length
                 if self.edits.studio.zoomSegments.isEmpty, !self.edits.clickSamples.isEmpty {
-                    let generated = RecordingAutoZoomPlanner.generateSegments(from: self.edits.clickSamples, duration: length)
+                    let generated = RecordingAutoZoomPlanner.generateSegments(
+                        from: self.edits.clickSamples,
+                        duration: length,
+                        defaultScale: self.edits.studio.defaultZoomScale
+                    )
                     if !generated.isEmpty {
                         self.edits.studio.zoomSegments = generated
                         self.edits.studio.autoZoomEnabled = true
                         self.selectedZoomID = generated.first?.id
+                        self.selectedZoomIDs = self.selectedZoomID.map { [$0] } ?? []
                     }
                 }
                 syncStudioUI(invalidateCache: false)
@@ -784,11 +796,32 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         inspectorModel.onAddZoomAtPlayhead = { [weak self] in
             self?.addZoomAtPlayhead()
         }
-        inspectorModel.onSelectZoom = { [weak self] id in
-            self?.selectZoomSegment(id, seekToSegment: true)
+        inspectorModel.onSelectZoom = { [weak self] id, additive, rangeExtend in
+            self?.selectZoomSegment(id, additive: additive, rangeExtend: rangeExtend, seekToSegment: !additive && !rangeExtend)
+        }
+        inspectorModel.onSelectAllZooms = { [weak self] in
+            self?.selectAllZoomSegments()
+        }
+        inspectorModel.onClearZoomSelection = { [weak self] in
+            guard let self else { return }
+            selectedZoomID = nil
+            selectedZoomIDs.removeAll()
+            syncStudioUI(invalidateCache: false)
         }
         inspectorModel.onDeleteZoom = { [weak self] id in
-            self?.deleteZoomSegment(id)
+            self?.deleteZoomSegments([id])
+        }
+        inspectorModel.onDeleteSelectedZooms = { [weak self] in
+            self?.deleteSelectedZoomSegments()
+        }
+        inspectorModel.onClearAllZooms = { [weak self] in
+            self?.clearAllZoomSegments()
+        }
+        inspectorModel.onApplyScaleToAllZooms = { [weak self] scale in
+            self?.applyScaleToAllZoomSegments(scale)
+        }
+        inspectorModel.onApplyScaleToSelectedZooms = { [weak self] scale in
+            self?.applyScaleToSelectedZoomSegments(scale)
         }
         inspectorModel.onRunSmartPrivacy = { [weak self] in
             self?.triggerSmartPrivacy()
@@ -805,8 +838,21 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             self?.inspectorModel.selectedTab = .zoom
             self?.updateFocusReticleVisibility()
         }
-        zoomTimeline.onSelect = { [weak self] id in
-            self?.selectZoomSegment(id, seekToSegment: true)
+        zoomTimeline.onSelect = { [weak self] id, additive, rangeExtend in
+            self?.selectZoomSegment(id, additive: additive, rangeExtend: rangeExtend, seekToSegment: !additive && !rangeExtend)
+        }
+        zoomTimeline.onSelectAll = { [weak self] in
+            self?.selectAllZoomSegments()
+        }
+        zoomTimeline.onDeleteSelected = { [weak self] in
+            self?.deleteSelectedZoomSegments()
+        }
+        zoomTimeline.onClearAll = { [weak self] in
+            self?.clearAllZoomSegments()
+        }
+        zoomTimeline.onApplySelectedScaleToAll = { [weak self] id in
+            guard let self, let seg = edits.studio.zoomSegments.first(where: { $0.id == id }) else { return }
+            applyScaleToAllZoomSegments(seg.scale)
         }
         zoomTimeline.onSeek = { [weak self] time, interactive in
             self?.scrub(.playhead, to: time, interactive: interactive)
@@ -817,7 +863,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             if let idx = next.zoomSegments.firstIndex(where: { $0.id == updated.id }) {
                 next.zoomSegments[idx] = updated
                 next.zoomSegments.sort { $0.start < $1.start }
-                applyStudioSettings(next)
+                applyStudioSettings(next, recordUndo: true)
             }
         }
 
@@ -846,13 +892,34 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             at: timeline.playhead,
             segments: edits.studio.zoomSegments,
             enabled: edits.studio.autoZoomEnabled,
-            easing: edits.studio.zoomEasing
+            easing: edits.studio.zoomEasing,
+            rampDuration: edits.studio.zoomRampDuration
         ).activeSegmentID
     }
 
-    private func applyStudioSettings(_ settings: RecordingStudioSettings) {
+    private func applyStudioSettings(_ settings: RecordingStudioSettings, recordUndo: Bool = false) {
+        guard settings != edits.studio else { return }
+        if recordUndo {
+            let before = edits.studio
+            let beforeID = selectedZoomID
+            let beforeIDs = selectedZoomIDs
+            let startsGroup = !annotationUndo.isUndoing && !annotationUndo.isRedoing
+            if startsGroup { annotationUndo.beginUndoGrouping() }
+            annotationUndo.registerUndo(withTarget: self) { target in
+                target.selectedZoomID = beforeID
+                target.selectedZoomIDs = beforeIDs
+                target.applyStudioSettings(before, recordUndo: true)
+            }
+            if startsGroup { annotationUndo.endUndoGrouping() }
+        }
         edits.studio = settings
+        let validIDs = Set(settings.zoomSegments.map(\.id))
+        selectedZoomIDs = selectedZoomIDs.intersection(validIDs)
+        if let id = selectedZoomID, !validIDs.contains(id) {
+            selectedZoomID = selectedZoomIDs.first ?? settings.zoomSegments.first?.id
+        }
         syncStudioUI(invalidateCache: true)
+        updateAnnotationAvailability(enabled: annotationEditingAvailable)
     }
 
     private func syncStudioUI(invalidateCache: Bool) {
@@ -862,6 +929,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         }
         inspectorModel.settings = edits.studio
         inspectorModel.selectedZoomID = selectedZoomID
+        inspectorModel.selectedZoomIDs = selectedZoomIDs
         if let aspectIdx = RecordingStudioAspect.allCases.firstIndex(of: edits.studio.aspect),
            aspectPill.selectedIndex != aspectIdx {
             aspectPill.selectedIndex = aspectIdx
@@ -869,6 +937,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         stageView.settings = edits.studio
         zoomTimeline.segments = edits.studio.zoomSegments
         zoomTimeline.selectedID = selectedZoomID
+        zoomTimeline.selectedIDs = selectedZoomIDs
         audioTimeline.audioEdits = edits.studio.audio
         compareButton.isHidden = edits.studio.isVideoIdentity
         player.isMuted = edits.studio.audio.isMuted
@@ -887,7 +956,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             at: time,
             segments: edits.studio.zoomSegments,
             enabled: edits.studio.autoZoomEnabled,
-            easing: edits.studio.zoomEasing
+            easing: edits.studio.zoomEasing,
+            rampDuration: edits.studio.zoomRampDuration
         )
         stageView.cameraState = cam
         let showHud = edits.studio.autoZoomEnabled && !edits.studio.zoomSegments.isEmpty && !stageView.compareOriginal
@@ -903,6 +973,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         let selectedSeg = activeID.flatMap { id in edits.studio.zoomSegments.first(where: { $0.id == id }) }
         let shouldShow = activeTool == nil
             && inspectorModel.selectedTab == .zoom
+            && selectedZoomIDs.count <= 1
             && selectedSeg != nil
             && !stageView.compareOriginal
             && player.timeControlStatus == .paused
@@ -921,7 +992,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         guard audioTimeline.hasAudioTrack else { return }
         var next = edits.studio
         next.audio.isMuted.toggle()
-        applyStudioSettings(next)
+        applyStudioSettings(next, recordUndo: true)
     }
 
     @objc private func addZoomAtPlayhead() {
@@ -930,7 +1001,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         guard let created = RecordingAutoZoomPlanner.insertNonOverlapping(
             at: timeline.playhead,
             duration: duration,
-            existing: edits.studio.zoomSegments
+            existing: edits.studio.zoomSegments,
+            scale: edits.studio.defaultZoomScale
         ) else {
             status.stringValue = "当前时间轴已满，请先调整或删除现有缩放段"
             return
@@ -940,28 +1012,122 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         next.zoomSegments.sort { $0.start < $1.start }
         next.autoZoomEnabled = true
         selectedZoomID = created.id
+        selectedZoomIDs = [created.id]
         inspectorModel.selectedTab = .zoom
-        applyStudioSettings(next)
+        applyStudioSettings(next, recordUndo: true)
         seek(to: min(duration, created.start + min(0.35, created.duration / 2)))
     }
 
-    private func selectZoomSegment(_ id: UUID, seekToSegment: Bool) {
-        selectedZoomID = id
-        inspectorModel.selectedZoomID = id
+    private func selectZoomSegment(_ id: UUID, additive: Bool = false, rangeExtend: Bool = false, seekToSegment: Bool = true) {
+        selectedAnnotationID = nil
+        refreshAnnotations()
+        let segments = edits.studio.zoomSegments
+        if rangeExtend, let anchorID = selectedZoomID,
+           let a = segments.firstIndex(where: { $0.id == anchorID }),
+           let b = segments.firstIndex(where: { $0.id == id }) {
+            let range = min(a, b)...max(a, b)
+            selectedZoomIDs.formUnion(segments[range].map(\.id))
+            selectedZoomID = id
+        } else if additive {
+            if selectedZoomIDs.contains(id) {
+                selectedZoomIDs.remove(id)
+                if selectedZoomID == id { selectedZoomID = selectedZoomIDs.first }
+            } else {
+                selectedZoomIDs.insert(id)
+                selectedZoomID = id
+            }
+        } else {
+            selectedZoomID = id
+            selectedZoomIDs = [id]
+        }
+        inspectorModel.selectedZoomID = selectedZoomID
+        inspectorModel.selectedZoomIDs = selectedZoomIDs
         inspectorModel.selectedTab = .zoom
-        zoomTimeline.selectedID = id
-        if seekToSegment, let seg = edits.studio.zoomSegments.first(where: { $0.id == id }) {
+        zoomTimeline.selectedID = selectedZoomID
+        zoomTimeline.selectedIDs = selectedZoomIDs
+        if seekToSegment, let seg = segments.first(where: { $0.id == id }) {
             pausePlayback()
             seek(to: min(duration, seg.start + min(0.35, seg.duration / 2)))
         }
         updateFocusReticleVisibility()
     }
 
-    private func deleteZoomSegment(_ id: UUID) {
+    private func selectAllZoomSegments() {
+        guard canEditAnnotations, !edits.studio.zoomSegments.isEmpty else { return }
+        selectedAnnotationID = nil
+        refreshAnnotations()
+        selectedZoomIDs = Set(edits.studio.zoomSegments.map(\.id))
+        selectedZoomID = edits.studio.zoomSegments.first?.id
+        inspectorModel.selectedTab = .zoom
+        syncStudioUI(invalidateCache: false)
+        status.stringValue = "已全选 \(selectedZoomIDs.count) 个缩放段（可批量调倍率或按 ⌫ 删除）"
+    }
+
+    private func deleteZoomSegments(_ ids: Set<UUID>) {
+        guard canEditAnnotations, !ids.isEmpty else { return }
         var next = edits.studio
-        next.zoomSegments.removeAll { $0.id == id }
-        if selectedZoomID == id { selectedZoomID = next.zoomSegments.first?.id }
+        let countBefore = next.zoomSegments.count
+        next.zoomSegments.removeAll { ids.contains($0.id) }
+        guard next.zoomSegments.count != countBefore else { return }
+        selectedZoomIDs.subtract(ids)
+        if let cur = selectedZoomID, ids.contains(cur) {
+            selectedZoomID = next.zoomSegments.first?.id
+        }
+        if let cur = selectedZoomID, selectedZoomIDs.isEmpty {
+            selectedZoomIDs = [cur]
+        }
+        applyStudioSettings(next, recordUndo: true)
+        status.stringValue = "已删除 \(countBefore - next.zoomSegments.count) 个缩放段（⌘Z 可撤销）"
+    }
+
+    private func deleteSelectedZoomSegments() {
+        var targets = selectedZoomIDs
+        if targets.isEmpty, let id = selectedZoomID { targets.insert(id) }
+        deleteZoomSegments(targets)
+    }
+
+    private func clearAllZoomSegments() {
+        guard canEditAnnotations, !edits.studio.zoomSegments.isEmpty else { return }
+        deleteZoomSegments(Set(edits.studio.zoomSegments.map(\.id)))
+    }
+
+    private func applyScaleToAllZoomSegments(_ scale: Double) {
+        guard canEditAnnotations, !edits.studio.zoomSegments.isEmpty else { return }
+        var next = edits.studio
+        next.defaultZoomScale = min(2.6, max(1.15, scale))
+        for i in next.zoomSegments.indices {
+            next.zoomSegments[i].scale = next.defaultZoomScale
+        }
+        next.autoZoomEnabled = true
+        applyStudioSettings(next, recordUndo: true)
+        status.stringValue = String(format: "已将全部 %d 个缩放段统一调整为 %.2f×", next.zoomSegments.count, next.defaultZoomScale)
+    }
+
+    private func applyScaleToSelectedZoomSegments(_ scale: Double) {
+        guard canEditAnnotations else { return }
+        var targets = selectedZoomIDs
+        if targets.isEmpty, let id = selectedZoomID { targets.insert(id) }
+        guard !targets.isEmpty else { return }
+        let clamped = min(2.6, max(1.15, scale))
+        var next = edits.studio
+        for i in next.zoomSegments.indices where targets.contains(next.zoomSegments[i].id) {
+            next.zoomSegments[i].scale = clamped
+        }
+        next.autoZoomEnabled = true
         applyStudioSettings(next)
+    }
+
+    private func deleteCurrentSelection() {
+        guard canEditAnnotations else { return }
+        if selectedAnnotationID != nil {
+            deleteAnnotation()
+            return
+        }
+        var targets = selectedZoomIDs
+        if targets.isEmpty, let id = selectedZoomID { targets.insert(id) }
+        if !targets.isEmpty {
+            deleteZoomSegments(targets)
+        }
     }
 
     @objc private func triggerSmartPrivacy() {
@@ -1920,12 +2086,26 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         let destination = exportURL(extension: "mp4")
         let current = UUID()
         exportID = current
-        setExporting(true, indeterminate: true)
-        status.stringValue = studio.isIdentity ? "正在生成视频片段…" : "正在渲染成片视频…"
+        setExporting(true, indeterminate: false)
+        let prefix = studio.isIdentity ? "正在生成视频片段…" : "正在硬件渲染视频…"
+        status.stringValue = prefix
         exportTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await VideoTrimmer.export(videoURL: videoURL, to: destination, range: range, annotations: annotations, studio: studio)
+                try await VideoTrimmer.export(
+                    videoURL: videoURL,
+                    to: destination,
+                    range: range,
+                    annotations: annotations,
+                    studio: studio,
+                    progress: { [weak self] value in
+                        Task { @MainActor in
+                            guard let self, self.exportID == current, !self.closed else { return }
+                            self.progress.doubleValue = value
+                            self.status.stringValue = "\(prefix) \(Int((value * 100).rounded()))%"
+                        }
+                    }
+                )
                 try Task.checkCancellation()
                 guard !closed, exportID == current else { return }
                 trimmedURL = destination
@@ -2068,6 +2248,8 @@ private final class RecordingPreviewWindow: NSPanel {
     var onStepFrame: ((Int) -> Void)?
     var onUndoEdit: ((Bool) -> Void)?
     var onCancelTool: (() -> Bool)?
+    var onDeleteSelection: (() -> Void)?
+    var onSelectAll: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
@@ -2085,6 +2267,18 @@ private final class RecordingPreviewWindow: NSPanel {
                 return true
             }
         }
+        if attachedSheet == nil, modifiers.isEmpty, event.keyCode == 51 || event.keyCode == 117 {
+            if !(firstResponder is NSTextView) {
+                if !event.isARepeat { onDeleteSelection?() }
+                return true
+            }
+        }
+        if attachedSheet == nil, modifiers == .command, event.charactersIgnoringModifiers?.lowercased() == "a" {
+            if !(firstResponder is NSTextView), !event.isARepeat {
+                onSelectAll?()
+                return true
+            }
+        }
         if attachedSheet == nil, (modifiers == .command || modifiers == [.command, .shift]),
            event.charactersIgnoringModifiers?.lowercased() == "z", !(firstResponder is NSTextView) {
             if !event.isARepeat { onUndoEdit?(modifiers.contains(.shift)) }
@@ -2096,6 +2290,10 @@ private final class RecordingPreviewWindow: NSPanel {
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         if attachedSheet == nil, modifiers.isEmpty {
+            if !(firstResponder is NSTextView), event.keyCode == 51 || event.keyCode == 117 {
+                if !event.isARepeat { onDeleteSelection?() }
+                return
+            }
             if !(firstResponder is NSTextView), event.keyCode == 123 || event.keyCode == 124 {
                 onStepFrame?(event.keyCode == 123 ? -1 : 1)
                 return
