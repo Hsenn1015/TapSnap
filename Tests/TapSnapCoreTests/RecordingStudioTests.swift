@@ -218,4 +218,24 @@ final class RecordingStudioTests: XCTestCase {
         XCTAssertTrue(stage.hitTest(stagePoint) === canvas,
                       "Zoomed annotation must be hit-testable at its visually zoomed stage coordinates even with reticle active")
     }
+
+    @MainActor
+    func testAnnotationTimelineShowsThreeRowsWithoutScrollingAndCompactsEmptyRows() throws {
+        let timeline = RecordingAnnotationTimeline(frame: CGRect(x: 0, y: 0, width: 600, height: 72))
+        timeline.duration = 50
+        let a1 = RecordingAnnotation(kind: .text, startPoint: .zero, endPoint: .zero, range: try .init(start: 2, end: 5))
+        let a2 = RecordingAnnotation(kind: .text, startPoint: .zero, endPoint: .zero, range: try .init(start: 7, end: 10))
+        let a3 = RecordingAnnotation(kind: .text, startPoint: .zero, endPoint: .zero, range: try .init(start: 20, end: 25))
+        let a4 = RecordingAnnotation(kind: .rectangle, startPoint: .zero, endPoint: .init(x: 0.2, y: 0.2), range: try .init(start: 21, end: 24))
+        let a5 = RecordingAnnotation(kind: .arrow, startPoint: .zero, endPoint: .init(x: 0.2, y: 0.2), range: try .init(start: 22, end: 23))
+        timeline.annotations = [a1, a2, a3, a4, a5]
+        timeline.selectedID = a5.id
+        XCTAssertEqual(timeline.debugRowCount, 3)
+        XCTAssertEqual(timeline.debugRowOffset, 0, "All 3 rows should fit inside 72pt lane without scrolling Row 0 out of view")
+
+        // 删除第 0 行所有标注后，剩余行必须上移收拢，不能保留空白第 0 行
+        timeline.annotations = [a4, a5]
+        XCTAssertEqual(timeline.debugRowCount, 2)
+        XCTAssertEqual(timeline.debugRowOffset, 0)
+    }
 }

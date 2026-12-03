@@ -570,7 +570,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         zoomTimeline.heightAnchor.constraint(equalToConstant: 26).isActive = true
 
         annotationTimeline.accentColor = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1)
-        annotationTimeline.heightAnchor.constraint(equalToConstant: 50).isActive = true
+        annotationTimeline.heightAnchor.constraint(equalToConstant: 72).isActive = true
 
         audioTimeline.isDark = theme.isDark
         audioTimeline.heightAnchor.constraint(equalToConstant: 24).isActive = true
@@ -594,9 +594,9 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         statusBar.addArrangedSubview(NSView())
         statusBar.addArrangedSubview(cancelButton)
 
-        // 标注轨与状态提示共享同一槽位：无标注时显示提示或导出进度，有 2 行重叠标注时也都能完整可见。
+        // 标注轨与状态提示共享同一槽位：无标注时显示提示或导出进度，高度匹配 3 行重叠标注（3 * 22 + 6 = 72pt）完整可见。
         let annotationLane = NSView()
-        annotationLane.heightAnchor.constraint(equalToConstant: 50).isActive = true
+        annotationLane.heightAnchor.constraint(equalToConstant: 72).isActive = true
         annotationTimeline.translatesAutoresizingMaskIntoConstraints = false
         statusBar.translatesAutoresizingMaskIntoConstraints = false
         annotationLane.addSubview(statusBar)

@@ -71,6 +71,8 @@ final class RecordingAnnotationTimeline: NSView {
     private var visibleRowCount: Int { min(maxVisibleRows, rowCount) }
     private var maxRowOffset: CGFloat { max(0, CGFloat(rowCount) * rowHeight - max(0, track.height)) }
     private var selection: Clip? { clips.first { $0.annotation.id == selectedID } }
+    var debugRowCount: Int { rowCount }
+    var debugRowOffset: CGFloat { rowOffset }
 
     override var isFlipped: Bool { true }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -105,9 +107,9 @@ final class RecordingAnnotationTimeline: NSView {
         let previous = Dictionary(uniqueKeysWithValues: clips.map { ($0.annotation.id, $0) })
         var rows = [[Clip]](repeating: [], count: rowCount)
         var changed: [RecordingAnnotation] = []
-        // 先让时间未变的标注留在原行，再给改动或新增的标注排位置。
+        // 先让时间未变的标注留在原行（编辑拖拽时避免抖动），再给改动或新增的标注排位置。
         for annotation in sorted {
-            if let clip = previous[annotation.id], clip.annotation.range == annotation.range {
+            if let clip = previous[annotation.id], clip.annotation.range == annotation.range, clip.row < rows.count {
                 rows[clip.row].append(Clip(annotation: annotation, row: clip.row))
             } else {
                 changed.append(annotation)
@@ -119,13 +121,17 @@ final class RecordingAnnotationTimeline: NSView {
                 row.allSatisfy { $0.annotation.range.end <= range.start || range.end <= $0.annotation.range.start }
             }
             let preferred = previous[annotation.id]?.row
-            let row = preferred.flatMap { fits(rows[$0]) ? $0 : nil } ?? rows.firstIndex(where: fits) ?? rows.count
+            let row = preferred.flatMap { $0 < rows.count && fits(rows[$0]) ? $0 : nil } ?? rows.firstIndex(where: fits) ?? rows.count
             if row == rows.count { rows.append([]) }
             rows[row].append(Clip(annotation: annotation, row: row))
         }
-        while rows.last?.isEmpty == true { rows.removeLast() }
-        clips = rows.flatMap { $0.sorted { $0.annotation.range.start < $1.annotation.range.start } }
-        rowCount = max(1, rows.count)
+        // 移除删除后留下的任意空行（包括第 0 行或中间行），避免空行把有效标注推到可视区外。
+        let compacted = rows.filter { !$0.isEmpty }.enumerated().map { newRow, items in
+            items.sorted { $0.annotation.range.start < $1.annotation.range.start }
+                .map { Clip(annotation: $0.annotation, row: newRow) }
+        }
+        clips = compacted.flatMap { $0 }
+        rowCount = max(1, compacted.count)
         rowOffset = min(rowOffset, maxRowOffset)
         revealSelection()
         invalidateIntrinsicContentSize()
@@ -139,6 +145,9 @@ final class RecordingAnnotationTimeline: NSView {
     }
 
     private func refresh() {
+        toolTip = maxRowOffset > 0
+            ? "点按标注跳转，拖动中间移动整段，拖动两端调整时长（上下滚动或点击右侧箭头查看隐藏行）"
+            : "点按标注跳转，拖动中间移动整段，拖动两端调整时长"
         needsDisplay = true
         window?.invalidateCursorRects(for: self)
     }
@@ -172,13 +181,34 @@ final class RecordingAnnotationTimeline: NSView {
             NSColor.labelColor.withAlphaComponent(0.8).setFill()
             CGRect(x: position - 0.5, y: track.minY, width: 1, height: track.height).fill()
         }
+        if maxRowOffset > 0 {
+            // 上方/下方存在滚出可视区的行时，在轨道边缘绘制醒目色带，避免误以为标注消失。
+            accentColor.withAlphaComponent(0.65).setFill()
+            if rowOffset > 1 {
+                CGRect(x: track.minX, y: track.minY, width: track.width, height: 1.5).fill()
+            }
+            if rowOffset < maxRowOffset - 1 {
+                CGRect(x: track.minX, y: track.maxY - 1.5, width: track.width, height: 1.5).fill()
+            }
+        }
         context.restoreGState()
         if maxRowOffset > 0 {
-            let height = track.height * track.height / (CGFloat(rowCount) * rowHeight)
+            let height = max(12, track.height * track.height / (CGFloat(rowCount) * rowHeight))
             let y = track.minY + (track.height - height) * rowOffset / maxRowOffset
-            NSColor.secondaryLabelColor.setFill()
-            NSBezierPath(roundedRect: CGRect(x: track.maxX + 4, y: y, width: 3, height: height),
-                         xRadius: 1.5, yRadius: 1.5).fill()
+            accentColor.withAlphaComponent(0.75).setFill()
+            NSBezierPath(roundedRect: CGRect(x: track.maxX + 4, y: y, width: 3.5, height: height),
+                         xRadius: 1.75, yRadius: 1.75).fill()
+            // 有上方/下方隐藏行时在轨道边缘给出极简提示，防止误以为标注消失。
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 9, weight: .semibold),
+                .foregroundColor: accentColor,
+            ]
+            if rowOffset > 1 {
+                ("↑" as NSString).draw(at: CGPoint(x: track.maxX + 2.5, y: track.minY - 1), withAttributes: attrs)
+            }
+            if rowOffset < maxRowOffset - 1 {
+                ("↓" as NSString).draw(at: CGPoint(x: track.maxX + 2.5, y: track.maxY - 10), withAttributes: attrs)
+            }
         }
     }
 
@@ -224,6 +254,10 @@ final class RecordingAnnotationTimeline: NSView {
     override func resetCursorRects() {
         guard isEnabled, duration > 0, track.width > 0 else { return }
         addCursorRect(track, cursor: .crosshair)
+        if maxRowOffset > 0 {
+            let gutter = CGRect(x: track.maxX + 1, y: track.minY, width: max(0, bounds.maxX - track.maxX - 1), height: track.height)
+            if !gutter.isEmpty { addCursorRect(gutter, cursor: .pointingHand) }
+        }
         for clip in clips {
             let rect = frame(for: clip).intersection(track)
             guard !rect.isEmpty else { continue }
@@ -244,6 +278,10 @@ final class RecordingAnnotationTimeline: NSView {
             beginDrag(clip, target: target, at: point.x)
         } else if let selection, let handle = handles(for: selection).first(where: { $0.hit.contains(point) }) {
             beginDrag(selection, target: handle.target, at: point.x)
+        } else if maxRowOffset > 0, point.x > track.maxX {
+            let delta = point.y < bounds.midY ? -rowHeight : rowHeight
+            rowOffset = min(maxRowOffset, max(0, rowOffset + delta))
+            refresh()
         } else if track.contains(point) {
             isScrubbing = true
             onSeek?(time(at: point.x), true)
