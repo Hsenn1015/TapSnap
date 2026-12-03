@@ -1,8 +1,10 @@
 import AppKit
+import QuartzCore
 import TapSnapActionsBar
 import TapSnapCore
 import TapSnapConfig
 import TapSnapPalette
+import TapSnapPrivacy
 import TapSnapTheme
 import TapSnapUI
 import SwiftUI
@@ -308,10 +310,34 @@ final class EditItemLayerView: NSView {
         case cropping(start: CGPoint)
         case erasing
         case polygon
+        case peekingMask
+    }
+
+    private enum BadgeAction {
+        case peekMask(UUID)
+        case releaseMask(UUID)
+        case approveSuggestion(UUID)
+        case ignoreSuggestion(UUID)
+    }
+
+    private struct BadgeHitTarget {
+        let pillRect: CGRect
+        let maskID: UUID?
+        let primaryRect: CGRect
+        let primaryAction: BadgeAction
+        let secondaryRect: CGRect
+        let secondaryAction: BadgeAction
     }
 
     private var mode: Mode = .idle
     private var hoverPoint: CGPoint?
+    private var hoveredMaskID: UUID?
+    private var peekingMaskID: UUID?
+    private var badgeRevealUntil: Date?
+    private var badgeRevealTimer: Timer?
+    private var activeBadgeTargets: [BadgeHitTarget] = []
+    private var scanBeamView: PrivacyScanBeamView?
+    private var isShowingScanBeam = false
     private var sketchPoints: [CGPoint] = []
     private var polygonPoints: [CGPoint] = []
     private var creatingEnd: CGPoint = .zero
@@ -363,6 +389,7 @@ final class EditItemLayerView: NSView {
     func updateInteractionState() {
         guard let controller else { return }
         synchronizeTextEditor()
+        synchronizeScanBeam(scanning: controller.privacy.phase == .scanning)
         let state = CursorState(tool: controller.selectedTool, cropping: controller.isCropping,
                                 style: controller.style, scale: displayScale,
                                 serialIndex: controller.nextSerialIndex, serialFormat: controller.toolOptions.serialFormat)
@@ -450,11 +477,56 @@ final class EditItemLayerView: NSView {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
             removeTextEditor()
+            badgeRevealTimer?.invalidate()
+            badgeRevealTimer = nil
+            scanBeamView?.stop()
         }
         super.viewWillMove(toWindow: newWindow)
     }
 
-    deinit { if let textClickMonitor { NSEvent.removeMonitor(textClickMonitor) } }
+    override func layout() {
+        super.layout()
+        scanBeamView?.frame = bounds
+    }
+
+    func revealPrivacyBadgesBriefly(duration: TimeInterval = 2.8) {
+        badgeRevealTimer?.invalidate()
+        badgeRevealUntil = Date().addingTimeInterval(duration)
+        needsDisplay = true
+        badgeRevealTimer = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.badgeRevealUntil = nil
+            self.badgeRevealTimer = nil
+            self.needsDisplay = true
+        }
+    }
+
+    private func synchronizeScanBeam(scanning: Bool) {
+        guard scanning != isShowingScanBeam else {
+            if scanning { scanBeamView?.frame = bounds }
+            return
+        }
+        isShowingScanBeam = scanning
+        if scanning {
+            let beam = scanBeamView ?? PrivacyScanBeamView(frame: bounds)
+            beam.frame = bounds
+            beam.autoresizingMask = [.width, .height]
+            if beam.superview == nil { addSubview(beam) }
+            scanBeamView = beam
+            beam.start()
+        } else {
+            scanBeamView?.stopAndFadeOut { [weak self] in
+                guard let self, !self.isShowingScanBeam else { return }
+                self.scanBeamView?.removeFromSuperview()
+                self.scanBeamView = nil
+            }
+        }
+    }
+
+    deinit {
+        if let textClickMonitor { NSEvent.removeMonitor(textClickMonitor) }
+        badgeRevealTimer?.invalidate()
+    }
 
     private func cancelDraft() {
         if case .creating = mode { mode = .idle }
@@ -476,6 +548,31 @@ final class EditItemLayerView: NSView {
         window?.makeFirstResponder(self)
         let point = docPoint(event)
         hoverPoint = point
+
+        if let action = badgeAction(at: point) {
+            switch action {
+            case .peekMask(let id):
+                peekingMaskID = id
+                mode = .peekingMask
+                needsDisplay = true
+                return
+            case .releaseMask(let id):
+                if let item = controller.document.items.first(where: { $0.id == id }) {
+                    controller.remove(item)
+                }
+                hoveredMaskID = nil
+                needsDisplay = true
+                return
+            case .approveSuggestion(let id):
+                controller.applyPrivacySuggestion(id)
+                needsDisplay = true
+                return
+            case .ignoreSuggestion(let id):
+                controller.ignorePrivacySuggestion(id)
+                needsDisplay = true
+                return
+            }
+        }
 
         if controller.isCropping {
             mode = .cropping(start: point)
@@ -577,7 +674,7 @@ final class EditItemLayerView: NSView {
             controller.updateCropRect(rect.width > 4 && rect.height > 4 ? rect : nil)
         case .erasing:
             erase(at: point)
-        case .polygon:
+        case .polygon, .peekingMask:
             break
         case .idle:
             return
@@ -589,6 +686,7 @@ final class EditItemLayerView: NSView {
         guard let controller else { return }
         defer {
             mode = .idle
+            peekingMaskID = nil
             sketchPoints = []
             needsDisplay = true
             updateInteractionState()
@@ -617,7 +715,7 @@ final class EditItemLayerView: NSView {
             controller.registerBoundsUndo(for: item, original: original)
         case .resizing(let item, _, let original, let originalTextWidth):
             controller.registerBoundsUndo(for: item, original: original, originalTextWidth: originalTextWidth)
-        case .cropping, .erasing, .polygon, .idle:
+        case .cropping, .erasing, .polygon, .peekingMask, .idle:
             break
         }
     }
@@ -627,12 +725,46 @@ final class EditItemLayerView: NSView {
     override func mouseMoved(with event: NSEvent) {
         let point = docPoint(event)
         hoverPoint = point
+        updateHoveredPrivacyMask(at: point)
         updateHoverCursor(at: point)
         if !polygonPoints.isEmpty { needsDisplay = true }
     }
 
+    private func updateHoveredPrivacyMask(at point: CGPoint) {
+        guard let controller else {
+            if hoveredMaskID != nil {
+                hoveredMaskID = nil
+                needsDisplay = true
+            }
+            return
+        }
+        var nextID: UUID?
+        if let badgeTarget = activeBadgeTargets.last(where: { $0.pillRect.insetBy(dx: -3 / max(displayScale, 0.1), dy: -3 / max(displayScale, 0.1)).contains(point) }),
+           let maskID = badgeTarget.maskID {
+            nextID = maskID
+        } else if let hit = controller.document.items.reversed().first(where: { item in
+            guard let mask = item as? PrivacyMaskItem else { return false }
+            return mask.bounds.insetBy(dx: -4 / max(displayScale, 0.1), dy: -4 / max(displayScale, 0.1)).contains(point)
+        }) {
+            nextID = hit.id
+        }
+        if nextID != hoveredMaskID {
+            hoveredMaskID = nextID
+            needsDisplay = true
+        }
+    }
+
+    private func badgeAction(at point: CGPoint) -> BadgeAction? {
+        for target in activeBadgeTargets.reversed() {
+            if target.primaryRect.contains(point) { return target.primaryAction }
+            if target.secondaryRect.contains(point) { return target.secondaryAction }
+        }
+        return nil
+    }
+
     private func updateHoverCursor(at point: CGPoint) {
         guard let controller else { NSCursor.arrow.set(); return }
+        if badgeAction(at: point) != nil { NSCursor.pointingHand.set(); return }
         if case .moving = mode { NSCursor.closedHand.set(); return }
         if case .resizing(_, let handle, _, _) = mode { cursor(for: handle).set(); return }
         if let selected = controller.document.selectedItem,
@@ -666,6 +798,10 @@ final class EditItemLayerView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         hoverPoint = nil
+        if hoveredMaskID != nil {
+            hoveredMaskID = nil
+            needsDisplay = true
+        }
         if !polygonPoints.isEmpty { needsDisplay = true }
     }
 
@@ -777,8 +913,17 @@ final class EditItemLayerView: NSView {
         context.scaleBy(x: displayScale, y: displayScale)
 
         let dirty = dirtyRect.applying(CGAffineTransform(scaleX: 1 / displayScale, y: 1 / displayScale))
-        document.drawItems(in: context, excluding: controller.textEditingItem?.id, dirtyRect: dirty)
+        document.drawItems(in: context, excluding: peekingMaskID ?? controller.textEditingItem?.id, dirtyRect: dirty)
+        if let peekingMaskID, let peeked = document.items.first(where: { $0.id == peekingMaskID }) {
+            context.saveGState()
+            context.setStrokeColor(NSColor.systemBlue.withAlphaComponent(0.85).cgColor)
+            context.setLineWidth(1.5 / displayScale)
+            context.stroke(peeked.bounds)
+            context.restoreGState()
+        }
+        activeBadgeTargets = []
         drawPrivacySuggestions(controller, context: context, dirtyRect: dirty)
+        drawPrivacyMaskBadges(controller, context: context, dirtyRect: dirty)
 
         if let selected = document.selectedItem, selected.id != controller.textEditingItem?.id {
             drawSelection(selected, context: context, resizable: document.canResizeSelectedItem)
@@ -796,11 +941,155 @@ final class EditItemLayerView: NSView {
         context.setLineDash(phase: 0, lengths: [4 / displayScale, 3 / displayScale])
         for finding in controller.privacySuggestions {
             let rect = controller.documentRect(for: finding)
-            guard rect.intersects(dirtyRect) else { continue }
             let focused = controller.privacy.focusedID == finding.id
-            context.stroke(rect, width: (focused ? 2.5 : 1) / displayScale)
+            if rect.intersects(dirtyRect) {
+                context.stroke(rect, width: (focused ? 2.5 : 1.2) / displayScale)
+            }
+            drawFloatingBadge(
+                anchor: rect,
+                label: PrivacyMask.shortLabel(for: finding.label),
+                accent: NSColor.systemOrange,
+                pillFill: NSColor(srgbRed: 1.0, green: 0.98, blue: 0.92, alpha: 0.96),
+                textColor: NSColor(srgbRed: 0.58, green: 0.25, blue: 0.05, alpha: 1),
+                primaryText: "✓",
+                primaryAction: .approveSuggestion(finding.id),
+                secondaryText: "×",
+                secondaryAction: .ignoreSuggestion(finding.id),
+                maskID: nil,
+                canvasSize: controller.document.canvasSize,
+                context: context
+            )
         }
         context.restoreGState()
+    }
+
+    private func drawPrivacyMaskBadges(_ controller: EditController, context: CGContext, dirtyRect: CGRect) {
+        let isRevealing = badgeRevealUntil.map { $0 > Date() } ?? false
+        let selectedID = controller.document.selectedItemID
+        for item in controller.document.items {
+            guard let mask = item as? PrivacyMaskItem else { continue }
+            let isActive = mask.id == hoveredMaskID || mask.id == selectedID || mask.id == peekingMaskID
+            let shouldShow = isActive || (isRevealing && mask.label != nil)
+            guard shouldShow else { continue }
+            let short = PrivacyMask.shortLabel(for: mask.label)
+            let (accent, fill, fg) = Self.badgeColors(for: short)
+            drawFloatingBadge(
+                anchor: mask.bounds,
+                label: short,
+                accent: accent,
+                pillFill: fill,
+                textColor: fg,
+                primaryText: "👁",
+                primaryAction: .peekMask(mask.id),
+                secondaryText: "×",
+                secondaryAction: .releaseMask(mask.id),
+                maskID: mask.id,
+                canvasSize: controller.document.canvasSize,
+                context: context
+            )
+        }
+    }
+
+    private static func badgeColors(for shortLabel: String) -> (accent: NSColor, fill: NSColor, text: NSColor) {
+        switch shortLabel {
+        case "密钥", "密码", "Cookie", "验证码":
+            return (
+                NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1),
+                NSColor(srgbRed: 1.0, green: 0.985, blue: 0.93, alpha: 0.96),
+                NSColor(srgbRed: 0.68, green: 0.32, blue: 0.04, alpha: 1)
+            )
+        case "手机号", "座机", "身份证", "银行卡":
+            return (
+                NSColor(srgbRed: 0.95, green: 0.25, blue: 0.37, alpha: 1),
+                NSColor(srgbRed: 1.0, green: 0.945, blue: 0.95, alpha: 0.96),
+                NSColor(srgbRed: 0.72, green: 0.08, blue: 0.23, alpha: 1)
+            )
+        default:
+            return (
+                NSColor(srgbRed: 0.39, green: 0.40, blue: 0.95, alpha: 1),
+                NSColor(srgbRed: 0.94, green: 0.95, blue: 1.0, alpha: 0.96),
+                NSColor(srgbRed: 0.25, green: 0.22, blue: 0.78, alpha: 1)
+            )
+        }
+    }
+
+    private func drawFloatingBadge(
+        anchor: CGRect,
+        label: String,
+        accent: NSColor,
+        pillFill: NSColor,
+        textColor: NSColor,
+        primaryText: String,
+        primaryAction: BadgeAction,
+        secondaryText: String,
+        secondaryAction: BadgeAction,
+        maskID: UUID?,
+        canvasSize: CGSize,
+        context: CGContext
+    ) {
+        let inv = 1 / max(displayScale, 0.25)
+        let fontSize = 10.5 * inv
+        let pillHeight = 20 * inv
+        let padX = 6 * inv
+        let dotSize = 5.5 * inv
+        let gap = 4 * inv
+        let btnW = 16 * inv
+        let labelAttr = AnnotateDrawing.attributedText(label, fontSize: fontSize, color: textColor.cgColor)
+        let labelW = ceil(labelAttr.size().width)
+        let pillWidth = padX + dotSize + gap + labelW + gap * 1.6 + btnW * 2 + padX * 0.6
+
+        let margin = 4 * inv
+        let aboveY = anchor.minY - pillHeight - margin
+        let y = aboveY >= 2 * inv ? aboveY : min(canvasSize.height - pillHeight - 2 * inv, anchor.maxY + margin)
+        let x = min(max(2 * inv, anchor.minX), max(2 * inv, canvasSize.width - pillWidth - 2 * inv))
+        let pillRect = CGRect(x: x, y: y, width: pillWidth, height: pillHeight)
+
+        context.saveGState()
+        context.setLineDash(phase: 0, lengths: [])
+        context.setShadow(offset: CGSize(width: 0, height: 2 * inv), blur: 6 * inv,
+                          color: NSColor.black.withAlphaComponent(0.16).cgColor)
+        let path = CGPath(roundedRect: pillRect, cornerWidth: pillHeight / 2, cornerHeight: pillHeight / 2, transform: nil)
+        context.setFillColor(pillFill.cgColor)
+        context.addPath(path)
+        context.fillPath()
+        context.setShadow(offset: .zero, blur: 0, color: nil)
+
+        context.setStrokeColor(accent.withAlphaComponent(0.45).cgColor)
+        context.setLineWidth(1 * inv)
+        context.addPath(path)
+        context.strokePath()
+
+        let dotRect = CGRect(x: pillRect.minX + padX, y: pillRect.midY - dotSize / 2, width: dotSize, height: dotSize)
+        context.setFillColor(accent.cgColor)
+        context.fillEllipse(in: dotRect)
+
+        let labelRect = CGRect(x: dotRect.maxX + gap, y: pillRect.minY, width: labelW + 2 * inv, height: pillHeight)
+        AnnotateDrawing.drawCentered(labelAttr, in: labelRect, context: context)
+
+        let sepX = labelRect.maxX + gap * 0.5
+        context.setStrokeColor(accent.withAlphaComponent(0.25).cgColor)
+        context.setLineWidth(1 * inv)
+        context.move(to: CGPoint(x: sepX, y: pillRect.minY + 4 * inv))
+        context.addLine(to: CGPoint(x: sepX, y: pillRect.maxY - 4 * inv))
+        context.strokePath()
+
+        let primaryRect = CGRect(x: sepX + 2 * inv, y: pillRect.minY, width: btnW, height: pillHeight)
+        let secondaryRect = CGRect(x: primaryRect.maxX, y: pillRect.minY, width: btnW, height: pillHeight)
+
+        let primaryAttr = AnnotateDrawing.attributedText(primaryText, fontSize: 10.5 * inv, color: textColor.cgColor)
+        let secondaryAttr = AnnotateDrawing.attributedText(secondaryText, fontSize: 11.5 * inv, color: textColor.withAlphaComponent(0.85).cgColor)
+        AnnotateDrawing.drawCentered(primaryAttr, in: primaryRect, context: context)
+        AnnotateDrawing.drawCentered(secondaryAttr, in: secondaryRect, context: context)
+        context.restoreGState()
+
+        activeBadgeTargets.append(BadgeHitTarget(
+            pillRect: pillRect,
+            maskID: maskID,
+            primaryRect: primaryRect,
+            primaryAction: primaryAction,
+            secondaryRect: secondaryRect,
+            secondaryAction: secondaryAction
+        ))
     }
 
     private func drawSelection(_ item: any EditItem, context: CGContext, resizable: Bool) {
@@ -984,5 +1273,96 @@ final class EditItemLayerView: NSView {
             width: abs(maxX - minX),
             height: abs(maxY - minY)
         )
+    }
+}
+
+/// 方案 A · 液态玻璃棱镜光幕扫描动效（纯 GPU CoreAnimation，不拦截鼠标事件，不参与导出）。
+final class PrivacyScanBeamView: NSView {
+    private let beamLayer = CAGradientLayer()
+    private let edgeLayer = CALayer()
+    private var isAnimating = false
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = true
+
+        beamLayer.colors = [
+            NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.0).cgColor,
+            NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.09).cgColor,
+            NSColor(srgbRed: 0.39, green: 0.40, blue: 0.95, alpha: 0.18).cgColor,
+            NSColor(srgbRed: 0.05, green: 0.65, blue: 0.91, alpha: 0.40).cgColor,
+            NSColor.white.withAlphaComponent(0.92).cgColor
+        ]
+        beamLayer.locations = [0, 0.46, 0.84, 0.97, 1.0]
+        beamLayer.startPoint = CGPoint(x: 0.5, y: 0)
+        beamLayer.endPoint = CGPoint(x: 0.5, y: 1)
+
+        edgeLayer.backgroundColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.92).cgColor
+        edgeLayer.shadowColor = NSColor(srgbRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.75).cgColor
+        edgeLayer.shadowOffset = CGSize(width: 0, height: 4)
+        edgeLayer.shadowRadius = 10
+        edgeLayer.shadowOpacity = 1.0
+        beamLayer.addSublayer(edgeLayer)
+        layer?.addSublayer(beamLayer)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layout() {
+        super.layout()
+        updateBeamGeometry()
+    }
+
+    private func updateBeamGeometry() {
+        let beamHeight = min(120, max(56, bounds.height * 0.22))
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        beamLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: beamHeight)
+        edgeLayer.frame = CGRect(x: 0, y: beamHeight - 2, width: bounds.width, height: 2)
+        if !isAnimating {
+            beamLayer.position = CGPoint(x: bounds.midX, y: -beamHeight / 2)
+        }
+        CATransaction.commit()
+        if isAnimating { startSweepAnimation() }
+    }
+
+    func start() {
+        isAnimating = true
+        alphaValue = 1
+        updateBeamGeometry()
+        startSweepAnimation()
+    }
+
+    private func startSweepAnimation() {
+        beamLayer.removeAnimation(forKey: "privacySweep")
+        let beamHeight = beamLayer.bounds.height
+        let anim = CABasicAnimation(keyPath: "position.y")
+        anim.fromValue = -beamHeight * 0.5
+        anim.toValue = bounds.height + beamHeight * 0.5
+        anim.duration = 1.18
+        anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.32, 0.05, 0.22, 1.0)
+        anim.repeatCount = .infinity
+        beamLayer.position = CGPoint(x: bounds.midX, y: -beamHeight * 0.5)
+        beamLayer.add(anim, forKey: "privacySweep")
+    }
+
+    func stop() {
+        isAnimating = false
+        beamLayer.removeAllAnimations()
+    }
+
+    func stopAndFadeOut(completion: @escaping () -> Void) {
+        isAnimating = false
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.24
+            animator().alphaValue = 0
+        }, completionHandler: { [weak self] in
+            self?.beamLayer.removeAllAnimations()
+            completion()
+        })
     }
 }

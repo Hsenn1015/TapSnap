@@ -988,9 +988,10 @@ public sealed partial class EditorWindow
         var tiles = new UniformGrid { Columns = 3, Margin = new Thickness(0, 1, 0, 4) };
         List<(MaskStyle? Mask, bool Blur, string Label)> options =
         [
-            (MaskStyle.Frosted, false, "羽化柔焦"), (MaskStyle.Erase, false, "同色擦除"),
-            (MaskStyle.Mosaic, false, "低对比马赛克"), (MaskStyle.Graphite, false, "石墨"),
-            (MaskStyle.Mist, false, "雾白"), (MaskStyle.Stripes, false, "斜纹"), (MaskStyle.Solid, false, "自选色")
+            (MaskStyle.Frosted, false, "液态磨砂"), (MaskStyle.Mosaic, false, "极光像素砖"),
+            (MaskStyle.Halftone, false, "半调波点"), (MaskStyle.Stripes, false, "编织斜纹"),
+            (MaskStyle.Wave, false, "丝绒波纹"), (MaskStyle.Graphite, false, "胶囊黑曜"),
+            (MaskStyle.Erase, false, "同色擦除"), (MaskStyle.Mist, false, "雾白"), (MaskStyle.Solid, false, "自选色")
         ];
         if (kind == AnnotationTool.Mosaic)
         {
@@ -1054,10 +1055,17 @@ public sealed partial class EditorWindow
                     DrawSamples();
                 }, target, preserveFavoriteOpacity: false, supportsOpacity: false, showFavorites: false);
             }
-            else if (value.Mask is null or MaskStyle.Mosaic or MaskStyle.Stripes)
+            else if (value.Mask is null or MaskStyle.Mosaic or MaskStyle.Halftone or MaskStyle.Stripes or MaskStyle.Wave)
             {
                 bool classic = value.Mask is null;
-                string title = value.Mask switch { MaskStyle.Mosaic => "色块大小", MaskStyle.Stripes => "斜纹间距", _ => "强度" };
+                string title = value.Mask switch
+                {
+                    MaskStyle.Mosaic => "砖块大小",
+                    MaskStyle.Halftone => "波点间距",
+                    MaskStyle.Stripes => "斜纹间距",
+                    MaskStyle.Wave => "波纹密度",
+                    _ => "强度"
+                };
                 var slider = new Slider { Minimum = classic ? 2 : 3, Maximum = classic ? 64 : 24,
                     TickFrequency = classic ? 2 : 1, IsSnapToTickEnabled = true, Value = value.BlockSize };
                 bool dragging = false;
@@ -1086,6 +1094,34 @@ public sealed partial class EditorWindow
                     DrawSamples();
                 };
                 config.Children.Add(Labeled(title, control));
+            }
+            if (value.Mask is not null)
+            {
+                var stampToggle = new CheckBox
+                {
+                    Content = "导出保留脱敏印章",
+                    IsChecked = value.ShowMaskLabel,
+                    Foreground = palette.Foreground,
+                    FontSize = 11.5,
+                    Margin = new Thickness(2, 6, 2, 2),
+                    ToolTip = "开启后在导出图片中也保留极简类型印章（如 🔒 密钥）；默认仅在编辑时悬浮提示"
+                };
+                void OnStampToggled(object? _, RoutedEventArgs __)
+                {
+                    bool show = stampToggle.IsChecked == true;
+                    SetStyle(kind, target, last => last with { ShowMaskLabel = show });
+                    if (target < 0)
+                    {
+                        for (int i = 0; i < items.Count; i++)
+                            if (items[i].IsPrivacyMask)
+                                items[i] = items[i] with { Style = items[i].Style with { ShowMaskLabel = show } };
+                        RefreshSurface();
+                    }
+                    DrawSamples();
+                }
+                stampToggle.Checked += OnStampToggled;
+                stampToggle.Unchecked += OnStampToggled;
+                config.Children.Add(stampToggle);
             }
         }
 

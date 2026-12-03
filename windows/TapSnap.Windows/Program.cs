@@ -731,12 +731,14 @@ internal sealed class TapSnapHost : IDisposable
             (i, crop) => ScanAi(editor, i, crop, true));
         editor.RegisterMosaicDetection(RecognitionService.DetectMosaicAsync);
         editor.RegisterPrivacyControls(() => StopPrivacyScan(editor), () => RecognitionService.IsAiConfigured);
-        editor.ConfigurePrivacyAppearance(settings.PrivacyMaskStyle, settings.PrivacyMaskPatternSize, settings.PrivacyMaskRgb,
-            (style, size, rgb) =>
+        editor.ConfigurePrivacyAppearance(settings.PrivacyMaskStyle, settings.PrivacyMaskPatternSize,
+            settings.PrivacyMaskRgb, settings.PrivacyMaskShowsLabel,
+            (style, size, rgb, showsLabel) =>
             {
                 settings.PrivacyMaskStyle = style;
                 settings.PrivacyMaskPatternSize = size;
                 settings.PrivacyMaskRgb = rgb;
+                settings.PrivacyMaskShowsLabel = showsLabel;
                 settings.Save();
             });
         editor.ConfigureToolStyles(settings.ToolStyles, saved =>
@@ -833,7 +835,7 @@ internal sealed class TapSnapHost : IDisposable
         {
             if (!editor.IsLoaded) return;
             Rect Translate(Rect rect) => new(rect.X + x, rect.Y + y, rect.Width, rect.Height);
-            editor.AddPrivacyMasks(matches.Where(m => m.ApplyAutomatically).Select(m => Translate(m.Bounds)));
+            editor.AddPrivacyMasks(matches.Where(m => m.ApplyAutomatically).Select(m => (m.Label, Translate(m.Bounds))));
             editor.AddPrivacyCandidates(matches.Where(m => !m.ApplyAutomatically).Select(m => (m.Label, Translate(m.Bounds))));
         }
 

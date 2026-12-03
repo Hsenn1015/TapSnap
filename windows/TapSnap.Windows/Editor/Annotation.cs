@@ -11,7 +11,7 @@ namespace TapSnap.Windows;
 internal enum StrokePattern { Solid, Dash, Dot }
 internal enum ShapeFill { Outline, Fill, Both }
 internal enum ArrowHead { Solid, Hollow, Open }
-internal enum MaskStyle { Frosted, Erase, Mosaic, Graphite, Mist, Stripes, Solid }
+internal enum MaskStyle { Frosted, Mosaic, Halftone, Stripes, Wave, Graphite, Erase, Mist, Solid }
 internal enum NumberStyle { Arabic, Circled, Uppercase, Lowercase }
 internal enum WatermarkContent { Text, Date, DateTime, Image }
 
@@ -37,6 +37,7 @@ internal sealed record AnnotationStyle
     public double Zoom { get; init; } = 2;
     public int BlockSize { get; init; } = 12;
     public MaskStyle? Mask { get; init; }
+    public bool ShowMaskLabel { get; init; }
     public bool MosaicBlur { get; init; }
     public bool DetectFaces { get; init; }
     public bool DetectText { get; init; }

@@ -63,6 +63,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private lazy var quickZoomTrackAddButton = iconPillButton("plus", title: "在当前播放位置添加缩放段",
                                                               action: #selector(addZoomAtPlayhead), tone: .ghost, size: 20)
     private var privacyScanTask: Task<Void, Never>?
+    private var privacyScanBeam: PrivacyScanBeamView?
     private var waveformTask: Task<Void, Never>?
     private var selectedZoomID: UUID?
     private var selectedZoomIDs: Set<UUID> = []
@@ -1154,6 +1155,12 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         inspectorModel.isScanningPrivacy = true
         inspectorModel.privacyScanStatus = "正在抽帧本地扫描敏感信息…"
         status.stringValue = "正在本地扫描敏感信息…"
+        let beam = privacyScanBeam ?? PrivacyScanBeamView(frame: stageView.bounds)
+        beam.frame = stageView.bounds
+        beam.autoresizingMask = [.width, .height]
+        if beam.superview == nil { stageView.addSubview(beam) }
+        privacyScanBeam = beam
+        beam.start()
 
         let asset = self.asset
         privacyScanTask = Task { @MainActor [weak self] in
@@ -1161,6 +1168,11 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 if let self {
                     self.privacyScanTask = nil
                     self.inspectorModel.isScanningPrivacy = false
+                    self.privacyScanBeam?.stopAndFadeOut { [weak self] in
+                        guard let self, self.privacyScanTask == nil else { return }
+                        self.privacyScanBeam?.removeFromSuperview()
+                        self.privacyScanBeam = nil
+                    }
                 }
             }
             let sampleCount = min(16, max(2, Int(ceil(trim.duration / 1.0))))

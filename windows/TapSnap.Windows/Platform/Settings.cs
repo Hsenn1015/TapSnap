@@ -66,6 +66,7 @@ internal sealed class Settings
     public string PrivacyMaskStyle { get; set; } = "Frosted";
     public int PrivacyMaskPatternSize { get; set; } = 8;
     public int PrivacyMaskRgb { get; set; } = 0x46566c;
+    public bool PrivacyMaskShowsLabel { get; set; }
     public bool HideDesktopIcons { get; set; }
     public bool ShowMagnifier { get; set; } = true;
     public bool ShowSelectionSize { get; set; } = true;

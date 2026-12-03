@@ -127,12 +127,14 @@ final class PrivacyMaskItem: EditItem {
     var bounds: CGRect
     var style = EditItemStyle()
     var appearance: PrivacyMaskAppearance
+    var label: String?
     private var backgroundPatch: (source: CGImage, rect: CGRect, excluded: [CGRect],
                                   appearance: PrivacyMaskAppearance, image: CGImage?)?
 
-    init(bounds: CGRect, appearance: PrivacyMaskAppearance) {
+    init(bounds: CGRect, appearance: PrivacyMaskAppearance, label: String? = nil) {
         self.bounds = bounds
         self.appearance = appearance
+        self.label = label
     }
 
     func pixelBounds(scale: CGFloat) -> CGRect {
@@ -158,7 +160,7 @@ final class PrivacyMaskItem: EditItem {
     func draw(in context: CGContext, scale: CGFloat) {
         let pixels = pixelBounds(scale: scale)
         let rect = pixels.applying(CGAffineTransform(scaleX: 1 / scale, y: 1 / scale))
-        PrivacyMask.draw(rect, appearance: appearance, in: context, patch: backgroundPatch?.image)
+        PrivacyMask.draw(rect, appearance: appearance, in: context, patch: backgroundPatch?.image, label: label)
     }
 }
 

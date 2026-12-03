@@ -14,6 +14,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -371,8 +372,33 @@ internal sealed partial class RecordingPreview : IDisposable
         inspectorIsland.Visibility = ink.Inspector.Visibility;
         Panel.SetZIndex(inspectorIsland, 15);
 
+        var scanBeamTransform = new TranslateTransform();
+        var scanBeam = new Border
+        {
+            Height = 104,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(235, 56, 189, 248)),
+            BorderThickness = new Thickness(0, 0, 0, 2),
+            Background = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(0, 56, 189, 248), 0),
+                    new(Color.FromArgb(24, 56, 189, 248), 0.46),
+                    new(Color.FromArgb(46, 99, 102, 241), 0.84),
+                    new(Color.FromArgb(105, 14, 165, 233), 0.97),
+                    new(Color.FromArgb(235, 255, 255, 255), 1.0)
+                },
+                new Point(0.5, 0),
+                new Point(0.5, 1)),
+            RenderTransform = scanBeamTransform
+        };
+        var scanBeamOverlay = new Grid { IsHitTestVisible = false, ClipToBounds = true, Visibility = Visibility.Collapsed };
+        scanBeamOverlay.Children.Add(scanBeam);
+
         var stageCanvasHost = new Grid();
         stageCanvasHost.Children.Add(studioBackdrop);
+        stageCanvasHost.Children.Add(scanBeamOverlay);
         stageCanvasHost.Children.Add(zoomHud);
         stageCanvasHost.Children.Add(comparePill);
         stageCanvasHost.Children.Add(inspectorIsland);
@@ -1078,6 +1104,16 @@ internal sealed partial class RecordingPreview : IDisposable
             studioInspector.SetTab(2);
             SyncStudioUi();
             status.Text = "正在本地扫描敏感信息…";
+            scanBeamOverlay.Visibility = Visibility.Visible;
+            double scanHeight = Math.Max(160, stageCanvasHost.ActualHeight);
+            double beamH = Math.Clamp(scanHeight * 0.22, 56, 120);
+            scanBeam.Height = beamH;
+            scanBeamTransform.BeginAnimation(TranslateTransform.YProperty,
+                new DoubleAnimation(-beamH, scanHeight + 16, new Duration(TimeSpan.FromSeconds(1.18)))
+                {
+                    RepeatBehavior = RepeatBehavior.Forever,
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
+                });
             try
             {
                 double span = Math.Max(0.1, to - from);
@@ -1143,6 +1179,8 @@ internal sealed partial class RecordingPreview : IDisposable
             finally
             {
                 scanningPrivacy = false;
+                scanBeamTransform.BeginAnimation(TranslateTransform.YProperty, null);
+                scanBeamOverlay.Visibility = Visibility.Collapsed;
                 if (!closed) SyncStudioUi();
             }
         }

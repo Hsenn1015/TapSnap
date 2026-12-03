@@ -960,6 +960,10 @@ final class LongShotPreviewView: NSView {
         scrollToVisible(scaled.insetBy(dx: -14, dy: -14))
     }
 
+    func revealPrivacyBadgesBriefly() {
+        editLayer?.revealPrivacyBadgesBriefly()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         guard let image else { return }

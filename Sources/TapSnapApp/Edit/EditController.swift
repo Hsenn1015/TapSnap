@@ -1001,9 +1001,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func applyPrivacySuggestion(_ id: UUID) {
         guard let finding = privacySuggestions.first(where: { $0.id == id }) else { return }
         privacy.markHandled([finding])
-        let mask = PrivacyMaskItem(bounds: documentRect(for: finding), appearance: toolOptions.privacyAppearance)
+        let mask = PrivacyMaskItem(bounds: documentRect(for: finding), appearance: toolOptions.privacyAppearance, label: finding.label)
         add(mask)
         select(mask)
+    }
+
+    func ignorePrivacySuggestion(_ id: UUID) {
+        guard let finding = privacySuggestions.first(where: { $0.id == id }) else { return }
+        privacy.markHandled([finding], ignoring: true)
+        noteDocumentChanged()
     }
 
     func applyAllPrivacySuggestions() {
@@ -1016,16 +1022,28 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         guard !findings.isEmpty else { return }
         let previousSelection = document.selectedItemID
         let appearance = environment.config.settings.privacy.appearance
-        let items = findings.map { PrivacyMaskItem(bounds: documentRect(for: $0), appearance: appearance) }
+        let items = findings.map { PrivacyMaskItem(bounds: documentRect(for: $0), appearance: appearance, label: $0.label) }
         items.forEach { document.append($0) }
         document.selectedItemID = previousSelection
         registerBatchUndo(items)
+        canvasViewport?.canvas.revealPrivacyBadgesBriefly()
     }
 
     func updatePrivacyAppearance(_ appearance: PrivacyMaskAppearance) {
+        let previous = toolOptions.privacyAppearance
         toolOptions.privacyAppearance = appearance
         if document.selectedItem?.kind != .privacy {
             environment.config.update { $0.privacy.appearance = appearance }
+            if previous.showsLabel != appearance.showsLabel {
+                var changed = false
+                for item in document.items {
+                    if let mask = item as? PrivacyMaskItem, mask.appearance.showsLabel != appearance.showsLabel {
+                        mask.appearance.showsLabel = appearance.showsLabel
+                        changed = true
+                    }
+                }
+                if changed { noteDocumentChanged() }
+            }
         }
     }
 

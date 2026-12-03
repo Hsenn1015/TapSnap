@@ -9,8 +9,10 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using ScreenRect = System.Drawing.Rectangle;
 
 namespace TapSnap.Windows;
@@ -48,7 +50,14 @@ public sealed partial class EditorWindow : Window
     private readonly SnapPalette palette;
     private readonly AnnotationStyle defaults;
     private AnnotationStyle privacyAppearance = new() { Mask = MaskStyle.Frosted, BlockSize = 8, Color = Color.FromRgb(70, 86, 108) };
-    private Action<string, int, int>? savePrivacyAppearance;
+    private Action<string, int, int, bool>? savePrivacyAppearance;
+    private readonly Grid scanBeamOverlay = new() { IsHitTestVisible = false, ClipToBounds = true, Visibility = Visibility.Collapsed };
+    private readonly Border scanBeam;
+    private readonly TranslateTransform scanBeamTransform = new();
+    private DispatcherTimer? badgeRevealTimer;
+    private DateTime? badgeRevealUntil;
+    private int hoveredMaskIndex = -1;
+    private int peekingMaskIndex = -1;
     private Action<Dictionary<string, SavedToolStyle>>? saveToolStyles;
     private bool toolStylesDirty;
     private readonly Dictionary<AnnotationTool, AnnotationStyle> styles = new();
@@ -198,7 +207,29 @@ public sealed partial class EditorWindow : Window
         toolbarDock.SizeChanged += (_, _) => LayoutToolbar();
 
         canvas = new AnnotationSurface(image, palette.Canvas);
+        scanBeam = new Border
+        {
+            Height = 104,
+            VerticalAlignment = VerticalAlignment.Top,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            BorderBrush = new SolidColorBrush(Color.FromArgb(235, 56, 189, 248)),
+            BorderThickness = new Thickness(0, 0, 0, 2),
+            Background = new LinearGradientBrush(
+                new GradientStopCollection
+                {
+                    new(Color.FromArgb(0, 56, 189, 248), 0),
+                    new(Color.FromArgb(24, 56, 189, 248), 0.46),
+                    new(Color.FromArgb(46, 99, 102, 241), 0.84),
+                    new(Color.FromArgb(105, 14, 165, 233), 0.97),
+                    new(Color.FromArgb(235, 255, 255, 255), 1.0)
+                },
+                new Point(0.5, 0),
+                new Point(0.5, 1)),
+            RenderTransform = scanBeamTransform
+        };
+        scanBeamOverlay.Children.Add(scanBeam);
         body.Children.Add(canvas);
+        body.Children.Add(scanBeamOverlay);
         body.Children.Add(textLayer);
         canvasViewport = new ScrollViewer
         {
@@ -217,17 +248,25 @@ public sealed partial class EditorWindow : Window
         canvas.MouseMove += CanvasMove;
         canvas.MouseLeave += (_, _) =>
         {
-            if (start is null && polygon.Count == 0) { draft = null; RefreshSurface(); }
+            bool changed = hoveredMaskIndex != -1;
+            hoveredMaskIndex = -1;
+            if (start is null && polygon.Count == 0) { draft = null; changed = true; }
+            if (changed) RefreshSurface();
         };
         canvas.LostMouseCapture += (_, _) =>
         {
+            if (peekingMaskIndex >= 0)
+            {
+                peekingMaskIndex = -1;
+                RefreshSurface();
+            }
             if (start is not null)
             {
                 CancelDrag();
                 RefreshSurface();
             }
         };
-        canvas.SizeChanged += (_, _) => { PositionTextBox(); UpdateZoomLabel(); };
+        canvas.SizeChanged += (_, _) => { PositionTextBox(); UpdateZoomLabel(); if (scanning) StartScanBeamAnimation(); };
         canvasViewport.PreviewMouseWheel += (_, e) =>
         {
             if (longShotLayout || Keyboard.Modifiers != ModifierKeys.Control) return;
@@ -240,6 +279,8 @@ public sealed partial class EditorWindow : Window
         Closed += (_, _) =>
         {
             noticeTimer?.Stop();
+            badgeRevealTimer?.Stop();
+            StopScanBeamAnimation();
             CloseStylePopup();
             FlushToolStyles();
         };
@@ -493,13 +534,19 @@ public sealed partial class EditorWindow : Window
         this.isAiConfigured = isAiConfigured;
     }
 
-    public void ConfigurePrivacyAppearance(string style, int patternSize, int rgb, Action<string, int, int> saveAppearance)
+    public void ConfigurePrivacyAppearance(string style, int patternSize, int rgb, Action<string, int, int> saveAppearance) =>
+        ConfigurePrivacyAppearance(style, patternSize, rgb, showsLabel: false,
+            (s, size, color, _) => saveAppearance(s, size, color));
+
+    public void ConfigurePrivacyAppearance(string style, int patternSize, int rgb, bool showsLabel,
+        Action<string, int, int, bool> saveAppearance)
     {
         privacyAppearance = defaults with
         {
             Mask = Enum.TryParse(style, ignoreCase: true, out MaskStyle mask) && Enum.IsDefined(mask) ? mask : MaskStyle.Frosted,
             BlockSize = Math.Clamp(patternSize, 3, 24),
-            Color = Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb)
+            Color = Color.FromRgb((byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb),
+            ShowMaskLabel = showsLabel
         };
         savePrivacyAppearance = saveAppearance;
     }
@@ -508,7 +555,8 @@ public sealed partial class EditorWindow : Window
     {
         privacyAppearance = style;
         savePrivacyAppearance?.Invoke((style.Mask ?? MaskStyle.Frosted).ToString(),
-            Math.Clamp(style.BlockSize, 3, 24), style.Color.R << 16 | style.Color.G << 8 | style.Color.B);
+            Math.Clamp(style.BlockSize, 3, 24), style.Color.R << 16 | style.Color.G << 8 | style.Color.B,
+            style.ShowMaskLabel);
     }
 
     internal void ConfigureToolStyles(IReadOnlyDictionary<string, SavedToolStyle>? saved,
@@ -626,29 +674,73 @@ public sealed partial class EditorWindow : Window
 
     public void SetPrivacyScanning(bool active, string? progress = null)
     {
+        bool wasScanning = scanning;
         scanning = active;
         scanProgress = progress;
         showStatus = true;
+        if (active && !wasScanning) StartScanBeamAnimation();
+        else if (!active && wasScanning) StopScanBeamAnimation();
         RefreshSurface();
     }
 
-    public void AddPrivacyMasks(IEnumerable<Rect> pixelRects)
+    private void StartScanBeamAnimation()
     {
-        var added = new List<Rect>();
-        foreach (Rect rectangle in pixelRects.Select(r => Rect.Intersect(r, canvas.ImageRect)).Where(IsArea))
+        scanBeamOverlay.Visibility = Visibility.Visible;
+        scanBeamOverlay.Opacity = 1;
+        double height = Math.Max(160, canvas.ActualHeight > 0 ? canvas.ActualHeight : body.ActualHeight);
+        double beamH = Math.Clamp(height * 0.22, 56, 120);
+        scanBeam.Height = beamH;
+        var sweep = new DoubleAnimation(-beamH, height + 16, new Duration(TimeSpan.FromSeconds(1.18)))
         {
+            RepeatBehavior = RepeatBehavior.Forever,
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseInOut }
+        };
+        scanBeamTransform.BeginAnimation(TranslateTransform.YProperty, sweep);
+    }
+
+    private void StopScanBeamAnimation()
+    {
+        scanBeamTransform.BeginAnimation(TranslateTransform.YProperty, null);
+        scanBeamOverlay.Visibility = Visibility.Collapsed;
+    }
+
+    private void RevealPrivacyBadgesBriefly()
+    {
+        badgeRevealTimer?.Stop();
+        badgeRevealUntil = DateTime.UtcNow.AddSeconds(2.8);
+        badgeRevealTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.85) };
+        badgeRevealTimer.Tick += (_, _) =>
+        {
+            badgeRevealTimer?.Stop();
+            badgeRevealUntil = null;
+            RefreshSurface();
+        };
+        badgeRevealTimer.Start();
+    }
+
+    public void AddPrivacyMasks(IEnumerable<Rect> pixelRects) =>
+        AddPrivacyMasks(pixelRects.Select(rect => ("", rect)));
+
+    public void AddPrivacyMasks(IEnumerable<(string Label, Rect Bounds)> pixelItems)
+    {
+        var added = new List<(string Label, Rect Bounds)>();
+        foreach (var (label, raw) in pixelItems)
+        {
+            Rect rectangle = Rect.Intersect(raw, canvas.ImageRect);
+            if (!IsArea(rectangle)) continue;
             if (knownPrivacyBounds.Any(old => SamePrivacyRegion(old, rectangle))) continue;
             knownPrivacyBounds.Add(rectangle);
-            if (!items.Any(item => item.IsPrivacyMask && SamePrivacyRegion(item.Bounds, rectangle))) added.Add(rectangle);
+            if (!items.Any(item => item.IsPrivacyMask && SamePrivacyRegion(item.Bounds, rectangle))) added.Add((label, rectangle));
         }
         if (added.Count > 0)
         {
             Remember();
-            foreach (Rect rectangle in added)
+            foreach (var (label, rectangle) in added)
             {
-                items.Add(FromRect(AnnotationTool.Privacy, rectangle, CurrentStyle(AnnotationTool.Privacy)));
+                items.Add(FromRect(AnnotationTool.Privacy, rectangle, CurrentStyle(AnnotationTool.Privacy)) with { Text = label });
                 candidates.RemoveAll(old => SamePrivacyRegion(old.Bounds, rectangle));
             }
+            RevealPrivacyBadgesBriefly();
         }
         showStatus = true;
         RefreshSurface();
@@ -826,6 +918,43 @@ public sealed partial class EditorWindow : Window
         FinishText(save: true);
         canvas.Focus();
 
+        if (canvas.HitBadgeAction(point) is PrivacyBadgeAction badgeAction)
+        {
+            switch (badgeAction.Kind)
+            {
+                case PrivacyBadgeActionKind.PeekMask when badgeAction.MaskIndex >= 0 && badgeAction.MaskIndex < items.Count:
+                    peekingMaskIndex = badgeAction.MaskIndex;
+                    canvas.CaptureMouse();
+                    RefreshSurface();
+                    args.Handled = true;
+                    return;
+                case PrivacyBadgeActionKind.ReleaseMask when badgeAction.MaskIndex >= 0 && badgeAction.MaskIndex < items.Count:
+                    Remember();
+                    items.RemoveAt(badgeAction.MaskIndex);
+                    if (selected == badgeAction.MaskIndex) selected = -1;
+                    else if (selected > badgeAction.MaskIndex) selected--;
+                    hoveredMaskIndex = -1;
+                    RefreshSurface();
+                    args.Handled = true;
+                    return;
+                case PrivacyBadgeActionKind.ApproveCandidate when badgeAction.CandidateId is Guid cid &&
+                    candidates.FirstOrDefault(c => c.Id == cid) is PendingRedaction approveTarget:
+                    ApplyCandidate(approveTarget);
+                    args.Handled = true;
+                    return;
+                case PrivacyBadgeActionKind.IgnoreCandidate when badgeAction.CandidateId is Guid iid &&
+                    candidates.FirstOrDefault(c => c.Id == iid) is PendingRedaction ignoreTarget:
+                    Remember();
+                    candidates.Remove(ignoreTarget);
+                    knownPrivacyBounds.Add(ignoreTarget.Bounds);
+                    ignoredPrivacyBounds.Add(ignoreTarget.Bounds);
+                    if (focusedCandidate == ignoreTarget.Id) focusedCandidate = null;
+                    RefreshSurface();
+                    args.Handled = true;
+                    return;
+            }
+        }
+
         if (tool == AnnotationTool.Privacy)
         {
             PendingRedaction? candidate = candidates.LastOrDefault(item => item.Bounds.Contains(point));
@@ -923,8 +1052,20 @@ public sealed partial class EditorWindow : Window
         {
             draft = new Annotation(AnnotationTool.Polygon, polygon.Append(point).ToArray(), CurrentStyle(AnnotationTool.Polygon));
         }
+
+        if (start is null && peekingMaskIndex < 0)
+        {
+            int nextHovered = canvas.HitBadgeMaskIndex(point);
+            if (nextHovered < 0)
+            {
+                int hit = HitIndex(point);
+                if (hit >= 0 && items[hit].IsPrivacyMask) nextHovered = hit;
+            }
+            hoveredMaskIndex = nextHovered;
+        }
         RefreshSurface();
-        if (resizeHandle is AnnotationHandle dragging) canvas.Cursor = dragging.RotationFreeCursor;
+        if (canvas.HitBadgeAction(point) is not null) canvas.Cursor = Cursors.Hand;
+        else if (resizeHandle is AnnotationHandle dragging) canvas.Cursor = dragging.RotationFreeCursor;
         else if (dragOriginal is not null) canvas.Cursor = Cursors.SizeAll;
         else if (tool == AnnotationTool.Crop)
         {
@@ -946,6 +1087,13 @@ public sealed partial class EditorWindow : Window
 
     private void CanvasUp(object sender, MouseButtonEventArgs args)
     {
+        if (peekingMaskIndex >= 0)
+        {
+            peekingMaskIndex = -1;
+            canvas.ReleaseMouseCapture();
+            RefreshSurface();
+            return;
+        }
         if (start is not Point down) return;
         Point mouse = canvas.ToImage(args.GetPosition(canvas));
         Point point = Clamp(mouse);
@@ -1424,6 +1572,9 @@ public sealed partial class EditorWindow : Window
         canvas.IsCropping = tool == AnnotationTool.Crop;
         canvas.Selected = selected;
         canvas.Editing = textIndex;
+        canvas.HoveredMask = hoveredMaskIndex;
+        canvas.PeekingMask = peekingMaskIndex;
+        canvas.RevealBadgesUntil = badgeRevealUntil;
         canvas.Candidates = candidates;
         canvas.SelectedCandidate = focusedCandidate;
         canvas.InvalidateVisual();
@@ -1445,7 +1596,7 @@ public sealed partial class EditorWindow : Window
         candidates.Remove(candidate);
         knownPrivacyBounds.Add(candidate.Bounds);
         focusedCandidate = null;
-        items.Add(FromRect(AnnotationTool.Privacy, candidate.Bounds, CurrentStyle(AnnotationTool.Privacy)));
+        items.Add(FromRect(AnnotationTool.Privacy, candidate.Bounds, CurrentStyle(AnnotationTool.Privacy)) with { Text = candidate.Label });
         selected = items.Count - 1;
         RefreshSurface();
     }
@@ -1469,7 +1620,7 @@ public sealed partial class EditorWindow : Window
             foreach (PendingRedaction candidate in pending)
             {
                 knownPrivacyBounds.Add(candidate.Bounds);
-                items.Add(FromRect(AnnotationTool.Privacy, candidate.Bounds, CurrentStyle(AnnotationTool.Privacy)));
+                items.Add(FromRect(AnnotationTool.Privacy, candidate.Bounds, CurrentStyle(AnnotationTool.Privacy)) with { Text = candidate.Label });
             }
             RefreshSurface();
             popup.IsOpen = false;

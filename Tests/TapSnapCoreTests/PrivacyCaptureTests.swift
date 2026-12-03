@@ -368,6 +368,45 @@ final class PrivacyCaptureTests: XCTestCase {
         XCTAssertEqual(covered.filter { $0.label == PrivacyRule.email.title }.count, 1)
     }
 
+    func testNewPrivacyStylesAndOptionalStampPreserveSourceIndependence() throws {
+        XCTAssertEqual(PrivacyMask.shortLabel(for: PrivacyRule.privateIP.title), "内网 IP")
+        XCTAssertEqual(PrivacyMask.shortLabel(for: PrivacyRule.token.title), "密钥")
+        XCTAssertEqual(PrivacyMask.shortLabel(for: PrivacyRule.mobile.title), "手机号")
+        XCTAssertEqual(PrivacyMask.shortLabel(for: PrivacyRule.credentials.title), "密码")
+
+        let legacyData = Data(#"{"style":"mosaic","patternSize":10,"rgb":12345}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(PrivacyMaskAppearance.self, from: legacyData)
+        XCTAssertEqual(decodedLegacy.style, .mosaic)
+        XCTAssertFalse(decodedLegacy.showsLabel)
+
+        let source = try XCTUnwrap(CGContext(data: nil, width: 220, height: 100, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        source.setFillColor(CGColor(gray: 0.96, alpha: 1))
+        source.fill(CGRect(x: 0, y: 0, width: 220, height: 100))
+        let clear = try XCTUnwrap(source.makeImage())
+        source.setFillColor(CGColor(red: 1, green: 0, blue: 0.3, alpha: 1))
+        source.fill(CGRect(x: 30, y: 38, width: 140, height: 32))
+        let sensitive = try XCTUnwrap(source.makeImage())
+
+        let maskRect = CGRect(x: 15, y: 15, width: 70, height: 16)
+        for style in [PrivacyMaskStyle.frosted, .mosaic, .halftone, .stripes, .wave, .graphite] {
+            let plain = EditDocument(baseImage: clear, scale: 2)
+            plain.append(PrivacyMaskItem(bounds: maskRect, appearance: .init(style: style, showsLabel: false), label: PrivacyRule.token.title))
+            let stampedClear = EditDocument(baseImage: clear, scale: 2)
+            stampedClear.append(PrivacyMaskItem(bounds: maskRect, appearance: .init(style: style, showsLabel: true), label: PrivacyRule.token.title))
+            let stampedSensitive = EditDocument(baseImage: sensitive, scale: 2)
+            stampedSensitive.append(PrivacyMaskItem(bounds: maskRect, appearance: .init(style: style, showsLabel: true), label: PrivacyRule.token.title))
+
+            let plainImg = try plain.render()
+            let stampedClearImg = try stampedClear.render()
+            let stampedSensitiveImg = try stampedSensitive.render()
+            XCTAssertEqual(stampedClearImg.dataProvider?.data as Data?, stampedSensitiveImg.dataProvider?.data as Data?,
+                           "Stamped \(style.title) must remain independent of protected pixels")
+            XCTAssertNotEqual(plainImg.dataProvider?.data as Data?, stampedClearImg.dataProvider?.data as Data?,
+                              "Enabling showsLabel should visibly stamp \(style.title)")
+        }
+    }
+
     func testLegacyMosaicDefaultMigratesOnceAndCanBeSelectedAgain() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

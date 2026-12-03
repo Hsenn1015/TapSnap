@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Windows;
 using System.Windows.Input;
@@ -8,18 +9,27 @@ using System.Windows.Media.Imaging;
 
 namespace TapSnap.Windows;
 
+internal enum PrivacyBadgeActionKind { PeekMask, ReleaseMask, ApproveCandidate, IgnoreCandidate }
+internal sealed record PrivacyBadgeAction(PrivacyBadgeActionKind Kind, int MaskIndex, Guid? CandidateId);
+internal sealed record PrivacyBadgeHit(Rect PillRect, int MaskIndex, Rect PrimaryRect, PrivacyBadgeAction Primary,
+                                       Rect SecondaryRect, PrivacyBadgeAction Secondary);
+
 internal sealed class AnnotationSurface : FrameworkElement
 {
     private readonly BitmapSource image;
     private readonly PrivacyMaskDrawing privacyMasks;
     private readonly Rect imageRect;
     private readonly Brush backdrop;
+    private readonly List<PrivacyBadgeHit> activeBadges = new();
     internal const double Padding = 6;
     internal IReadOnlyList<Annotation> Items { get; set; } = Array.Empty<Annotation>();
     internal IReadOnlyList<PendingRedaction> Candidates { get; set; } = Array.Empty<PendingRedaction>();
     internal Annotation? Draft { get; set; }
     internal int Selected { get; set; } = -1;
     internal int Editing { get; set; } = -1;
+    internal int HoveredMask { get; set; } = -1;
+    internal int PeekingMask { get; set; } = -1;
+    internal DateTime? RevealBadgesUntil { get; set; }
     internal Rect? Crop { get; set; }
     internal Rect? DraftCrop { get; set; }
     internal bool IsCropping { get; set; }
@@ -28,6 +38,33 @@ internal sealed class AnnotationSurface : FrameworkElement
     internal double Scale { get; private set; } = 1;
     internal Point Origin { get; private set; }
     internal Rect ImageRect => imageRect;
+
+    internal PrivacyBadgeAction? HitBadgeAction(Point imagePoint)
+    {
+        for (int i = activeBadges.Count - 1; i >= 0; i--)
+        {
+            var badge = activeBadges[i];
+            if (badge.PrimaryRect.Contains(imagePoint)) return badge.Primary;
+            if (badge.SecondaryRect.Contains(imagePoint)) return badge.Secondary;
+        }
+        return null;
+    }
+
+    internal int HitBadgeMaskIndex(Point imagePoint)
+    {
+        double pad = 3 / Math.Max(Scale, 0.1);
+        for (int i = activeBadges.Count - 1; i >= 0; i--)
+        {
+            var badge = activeBadges[i];
+            if (badge.MaskIndex >= 0)
+            {
+                Rect expanded = badge.PillRect;
+                expanded.Inflate(pad, pad);
+                if (expanded.Contains(imagePoint)) return badge.MaskIndex;
+            }
+        }
+        return -1;
+    }
 
     public AnnotationSurface(BitmapSource image, Brush backdrop)
     {
@@ -92,16 +129,104 @@ internal sealed class AnnotationSurface : FrameworkElement
 
         if (Selected >= 0 && Selected != Editing && Selected < Items.Count && Items[Selected].Tool != AnnotationTool.Number)
             DrawHandles(context, SelectionBounds(Items[Selected]));
+
+        activeBadges.Clear();
+        if (PeekingMask >= 0 && PeekingMask < Items.Count && Items[PeekingMask].IsPrivacyMask)
+        {
+            var peekPen = new Pen(AnnotationDrawing.Brush(Color.FromRgb(14, 165, 233), 0.9), 1.5 / Scale);
+            context.DrawRectangle(null, peekPen, Items[PeekingMask].Bounds);
+        }
+
         foreach (PendingRedaction candidate in Candidates)
         {
             bool selected = candidate.Id == SelectedCandidate;
-            var pen = new Pen(Brushes.DarkOrange, (selected ? 2 : 1) / Scale) { DashStyle = DashStyles.Dash };
+            var pen = new Pen(Brushes.DarkOrange, (selected ? 2 : 1.2) / Scale) { DashStyle = DashStyles.Dash };
             context.DrawRectangle(AnnotationDrawing.Brush(Colors.Orange, 0.08), pen, candidate.Bounds);
+            DrawFloatingBadge(context, candidate.Bounds, PrivacyMaskDrawing.ShortLabel(candidate.Label),
+                Color.FromRgb(245, 158, 11), Color.FromRgb(255, 251, 235), Color.FromRgb(146, 64, 14),
+                "✓", new PrivacyBadgeAction(PrivacyBadgeActionKind.ApproveCandidate, -1, candidate.Id),
+                "×", new PrivacyBadgeAction(PrivacyBadgeActionKind.IgnoreCandidate, -1, candidate.Id),
+                maskIndex: -1);
+        }
+
+        bool revealing = RevealBadgesUntil is DateTime until && until > DateTime.UtcNow;
+        for (int i = 0; i < Items.Count; i++)
+        {
+            Annotation item = Items[i];
+            if (!item.IsPrivacyMask) continue;
+            bool isActive = i == HoveredMask || i == Selected || i == PeekingMask;
+            bool hasLabel = !string.IsNullOrWhiteSpace(item.Text);
+            if (!isActive && !(revealing && hasLabel)) continue;
+            string shortLabel = PrivacyMaskDrawing.ShortLabel(item.Text);
+            var (accent, fill, fg) = BadgeColors(shortLabel);
+            DrawFloatingBadge(context, item.Bounds, shortLabel, accent, fill, fg,
+                "👁", new PrivacyBadgeAction(PrivacyBadgeActionKind.PeekMask, i, null),
+                "×", new PrivacyBadgeAction(PrivacyBadgeActionKind.ReleaseMask, i, null),
+                maskIndex: i);
         }
 
         context.Pop();
         context.Pop();
         context.Pop();
+    }
+
+    private static (Color Accent, Color Fill, Color Text) BadgeColors(string shortLabel) => shortLabel switch
+    {
+        "密钥" or "密码" or "Cookie" or "验证码" =>
+            (Color.FromRgb(245, 158, 11), Color.FromRgb(255, 251, 235), Color.FromRgb(180, 83, 9)),
+        "手机号" or "座机" or "身份证" or "银行卡" =>
+            (Color.FromRgb(244, 63, 94), Color.FromRgb(255, 241, 242), Color.FromRgb(190, 18, 60)),
+        _ =>
+            (Color.FromRgb(99, 102, 241), Color.FromRgb(238, 242, 255), Color.FromRgb(67, 56, 202))
+    };
+
+    private void DrawFloatingBadge(DrawingContext context, Rect anchor, string label, Color accent, Color fill, Color textColor,
+        string primaryText, PrivacyBadgeAction primaryAction, string secondaryText, PrivacyBadgeAction secondaryAction, int maskIndex)
+    {
+        double inv = 1.0 / Math.Max(Scale, 0.25);
+        double fontSize = 10.5 * inv;
+        double pillH = 20 * inv;
+        double padX = 6 * inv;
+        double dotSize = 5.5 * inv;
+        double gap = 4 * inv;
+        double btnW = 16 * inv;
+        var typeface = new Typeface(new FontFamily("Microsoft YaHei UI"), FontStyles.Normal, FontWeights.SemiBold, FontStretches.Normal);
+        var fgBrush = AnnotationDrawing.Brush(textColor);
+        var labelFt = new FormattedText(label, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, fontSize, fgBrush, 1.0);
+        double labelW = Math.Ceiling(labelFt.Width);
+        double pillW = padX + dotSize + gap + labelW + gap * 1.6 + btnW * 2 + padX * 0.6;
+
+        double margin = 4 * inv;
+        double aboveY = anchor.Top - pillH - margin;
+        double y = aboveY >= 2 * inv ? aboveY : Math.Min(imageRect.Height - pillH - 2 * inv, anchor.Bottom + margin);
+        double x = Math.Min(Math.Max(2 * inv, anchor.Left), Math.Max(2 * inv, imageRect.Width - pillW - 2 * inv));
+        var pillRect = new Rect(x, y, pillW, pillH);
+
+        var borderPen = new Pen(AnnotationDrawing.Brush(accent, 0.48), 1 * inv);
+        context.DrawRoundedRectangle(AnnotationDrawing.Brush(fill, 0.96), borderPen, pillRect, pillH / 2, pillH / 2);
+
+        double dotCenterX = pillRect.Left + padX + dotSize / 2;
+        double dotCenterY = pillRect.Top + pillH / 2;
+        context.DrawEllipse(AnnotationDrawing.Brush(accent), null, new Point(dotCenterX, dotCenterY), dotSize / 2, dotSize / 2);
+
+        double labelX = pillRect.Left + padX + dotSize + gap;
+        context.DrawText(labelFt, new Point(labelX, pillRect.Top + (pillH - labelFt.Height) / 2));
+
+        double sepX = labelX + labelW + gap * 0.7;
+        context.DrawLine(new Pen(AnnotationDrawing.Brush(accent, 0.28), 1 * inv),
+            new Point(sepX, pillRect.Top + 4 * inv), new Point(sepX, pillRect.Bottom - 4 * inv));
+
+        var primaryRect = new Rect(sepX + 2 * inv, pillRect.Top, btnW, pillH);
+        var secondaryRect = new Rect(primaryRect.Right, pillRect.Top, btnW, pillH);
+        var primaryFt = new FormattedText(primaryText, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 10.5 * inv, fgBrush, 1.0);
+        var secondaryFt = new FormattedText(secondaryText, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 11.5 * inv,
+            AnnotationDrawing.Brush(textColor, 0.85), 1.0);
+        context.DrawText(primaryFt, new Point(primaryRect.X + (primaryRect.Width - primaryFt.Width) / 2,
+            primaryRect.Y + (primaryRect.Height - primaryFt.Height) / 2));
+        context.DrawText(secondaryFt, new Point(secondaryRect.X + (secondaryRect.Width - secondaryFt.Width) / 2,
+            secondaryRect.Y + (secondaryRect.Height - secondaryFt.Height) / 2));
+
+        activeBadges.Add(new PrivacyBadgeHit(pillRect, maskIndex, primaryRect, primaryAction, secondaryRect, secondaryAction));
     }
 
     internal BitmapSource Render(bool crop)
@@ -124,7 +249,7 @@ internal sealed class AnnotationSurface : FrameworkElement
 
     private void DrawDocument(DrawingContext context, bool preview)
     {
-        var visible = Items.Where((_, index) => !preview || index != Editing);
+        var visible = Items.Where((_, index) => !preview || (index != Editing && index != PeekingMask));
         if (preview && Draft is Annotation draft) visible = visible.Append(draft);
         Annotation[] annotations = visible.ToArray();
         Annotation[] masks = annotations.Where(item => item.IsPrivacyMask).ToArray();

@@ -108,7 +108,8 @@ struct PrivacyAppearanceControls: View {
                     }
                 }
                 ForEach(PrivacyMaskStyle.allCases, id: \.self) { style in
-                    let sample = PrivacyMaskAppearance(style: style, patternSize: appearance.patternSize, rgb: appearance.rgb)
+                    let sample = PrivacyMaskAppearance(style: style, patternSize: appearance.patternSize,
+                                                       rgb: appearance.rgb, showsLabel: appearance.showsLabel)
                     let selected = (mosaicOptions == nil || mosaicOptions?.mode.wrappedValue.redactionAppearance != nil)
                         && appearance.style == style
                     styleCard(.redaction(sample), selected: selected) {
@@ -118,19 +119,35 @@ struct PrivacyAppearanceControls: View {
             }
             if let mosaicOptions, mosaicOptions.mode.wrappedValue.redactionAppearance == nil {
                 Stepper("强度 \(mosaicOptions.blockSize.wrappedValue)", value: mosaicOptions.blockSize, in: 2...64, step: 2)
-            } else if appearance.style.usesPatternSize {
-                HStack(spacing: 10) {
-                    Text(appearance.style == .mosaic ? "色块大小" : "斜纹间距")
-                    Slider(value: $appearance.patternSize, in: 3...24, step: 1, onEditingChanged: onEditingChanged)
-                        .accessibilityLabel("图案大小")
-                    Text(appearance.patternSize.formatted(.number.precision(.fractionLength(0))))
-                        .monospacedDigit()
-                        .frame(width: 22, alignment: .trailing)
+            } else {
+                if appearance.style.usesPatternSize {
+                    HStack(spacing: 10) {
+                        Text(patternSizeTitle)
+                        Slider(value: $appearance.patternSize, in: 3...24, step: 1, onEditingChanged: onEditingChanged)
+                            .accessibilityLabel("图案大小")
+                        Text(appearance.patternSize.formatted(.number.precision(.fractionLength(0))))
+                            .monospacedDigit()
+                            .frame(width: 22, alignment: .trailing)
+                    }
+                    .font(.caption)
+                } else if appearance.style == .solid {
+                    ColorPicker("遮盖颜色", selection: color, supportsOpacity: false)
                 }
-                .font(.caption)
-            } else if appearance.style == .solid {
-                ColorPicker("遮盖颜色", selection: color, supportsOpacity: false)
+                Toggle("导出保留脱敏印章", isOn: $appearance.showsLabel)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .help("开启后在导出图片中也保留极简类型印章（如 🔒 密钥）；默认仅在编辑时悬浮提示")
             }
+        }
+    }
+
+    private var patternSizeTitle: String {
+        switch appearance.style {
+        case .mosaic: return "砖块大小"
+        case .halftone: return "波点间距"
+        case .stripes: return "斜纹间距"
+        case .wave: return "波纹密度"
+        default: return "图案大小"
         }
     }
 
