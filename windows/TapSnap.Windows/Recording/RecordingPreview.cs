@@ -36,18 +36,30 @@ internal sealed partial class RecordingPreview : IDisposable
     private Task? exporting;
     private Task<BitmapSource[]>? thumbnails;
     private RecordingMark[] marks = [];
+    private RecordingStudioSettings studio = RecordingStudioSettings.Raw;
+    private Guid? selectedZoomId;
     private double trimStart, trimEnd;
     private double exportSpeed = 1.0;
     private Action<double>? prepareProgressSink;
     private bool previewReady;
 
-    public RecordingPreview(RecordingFrames frames, TimeSpan duration, int videoRate, string? audio)
+    public RecordingPreview(RecordingFrames frames, TimeSpan duration, int videoRate, string? audio,
+        IReadOnlyList<RecordingClickSample>? clickSamples = null)
     {
         this.frames = frames;
         this.duration = duration;
         this.videoRate = videoRate;
         this.audio = audio;
         trimEnd = duration.TotalSeconds;
+        if (clickSamples != null && clickSamples.Count > 0)
+        {
+            var generated = RecordingStudioMath.GenerateZoomSegments(clickSamples, duration.TotalSeconds);
+            if (generated.Length > 0)
+            {
+                studio = studio with { ZoomSegments = generated, AutoZoomEnabled = true };
+                selectedZoomId = generated[0].Id;
+            }
+        }
     }
 
     public void Show()
@@ -87,8 +99,8 @@ internal sealed partial class RecordingPreview : IDisposable
 
         var panel = new Window
         {
-            Title = "录屏预览", Width = 840, Height = 660, WindowStartupLocation = WindowStartupLocation.CenterScreen,
-            MinWidth = 600, MinHeight = 540
+            Title = "录屏预览", Width = 1080, Height = 730, WindowStartupLocation = WindowStartupLocation.CenterScreen,
+            MinWidth = 640, MinHeight = 560
         };
         SnapTheme.StyleWindow(panel);
         panel.Background = new LinearGradientBrush(
@@ -187,9 +199,10 @@ internal sealed partial class RecordingPreview : IDisposable
         int posterIndex = 0;
         media.Visibility = Visibility.Hidden;
 
-        var topRow = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        var topRow = new Grid { Margin = new Thickness(0, 0, 0, 8) };
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var specDot = new System.Windows.Shapes.Ellipse { Width = 7, Height = 7, Fill = accent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 7, 0) };
         var specText = new TextBlock
@@ -200,67 +213,231 @@ internal sealed partial class RecordingPreview : IDisposable
         void UpdateSpecText()
         {
             string speedPart = Math.Abs(exportSpeed - 1.0) > 0.01 ? $" · {exportSpeed:0.##}×" : string.Empty;
-            string audioPart = audio != null ? " · 含音频" : string.Empty;
+            string audioPart = audio != null ? (studio.AudioEdits.IsMuted ? " · 静音" : " · 含音频") : string.Empty;
             specText.Text = $"{frames.Width} × {frames.Height} · {videoRate}fps{speedPart}{audioPart}";
         }
         UpdateSpecText();
         var specStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         specStack.Children.Add(specDot);
         specStack.Children.Add(specText);
-        var specBadge = MakeIsland(17, new Thickness(12, 0, 12, 0));
-        specBadge.Height = 34;
+        var specBadge = MakeIsland(17, new Thickness(11, 0, 11, 0));
+        specBadge.Height = 32;
         specBadge.Child = specStack;
         Grid.SetColumn(specBadge, 0);
         topRow.Children.Add(specBadge);
 
-        var annotationIsland = MakeIsland(18, new Thickness(8, 3, 8, 3));
-        annotationIsland.HorizontalAlignment = HorizontalAlignment.Right;
+        // 中央画幅切换胶囊（原始 / 16:9 / 1:1 / 9:16）
+        var aspectButtons = new Dictionary<RecordingStudioAspect, Button>();
+        var aspectStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        Action<RecordingStudioSettings>? applyStudioRef = null;
+        foreach (RecordingStudioAspect asp in Enum.GetValues<RecordingStudioAspect>())
+        {
+            var aVal = asp;
+            var btn = MakePillButton(RecordingStudioMath.AspectTitle(aVal), $"画幅 {RecordingStudioMath.AspectTitle(aVal)}",
+                primary: studio.Aspect == aVal, height: 24, horizontalPad: 9);
+            btn.FontSize = 11;
+            btn.Margin = new Thickness(1.5, 0, 1.5, 0);
+            btn.Click += (_, _) =>
+            {
+                var next = studio with { Aspect = aVal };
+                if (aVal != RecordingStudioAspect.Original && next.Padding < 0.01)
+                    next = next with { Padding = 0.075, CornerRadius = Math.Max(next.CornerRadius, 14), ShadowIntensity = Math.Max(next.ShadowIntensity, 0.55) };
+                applyStudioRef?.Invoke(next);
+            };
+            aspectButtons[aVal] = btn;
+            aspectStack.Children.Add(btn);
+        }
+        var aspectIsland = MakeIsland(16, new Thickness(4, 3, 4, 3));
+        aspectIsland.HorizontalAlignment = HorizontalAlignment.Center;
+        aspectIsland.VerticalAlignment = VerticalAlignment.Center;
+        aspectIsland.Child = aspectStack;
+        Grid.SetColumn(aspectIsland, 1);
+        topRow.Children.Add(aspectIsland);
+
+        var rightTopStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var annotationIsland = MakeIsland(18, new Thickness(6, 2, 6, 2));
         annotationIsland.VerticalAlignment = VerticalAlignment.Center;
         annotationIsland.Child = ink.Controls;
-        Grid.SetColumn(annotationIsland, 1);
-        topRow.Children.Add(annotationIsland);
+        rightTopStack.Children.Add(annotationIsland);
+
+        bool sidebarOpen = true;
+        var sidebarToggle = MakePillButton(string.Empty, "展开或收起右侧成片面板", primary: false, height: 32, horizontalPad: 8);
+        sidebarToggle.Content = StudioGlyph.Make("sidebar", 14, foreground);
+        sidebarToggle.Margin = new Thickness(6, 0, 0, 0);
+        sidebarToggle.ToolTip = "展开或收起右侧成片检查器";
+        rightTopStack.Children.Add(sidebarToggle);
+
+        Grid.SetColumn(rightTopStack, 2);
+        topRow.Children.Add(rightTopStack);
         Grid.SetRow(topRow, 0);
         root.Children.Add(topRow);
 
-        // ── 2. 柔和视频舞台（去掉大黑边，标注属性胶囊悬浮于画布下沿不挤动画面） ──
-        var scene = new Grid();
+        // ── 2. 中间工作区：成片舞台 + 右侧可折叠 4 标签液态玻璃检查器 ──
+        var sceneScale = new ScaleTransform(1, 1);
+        var sceneTranslate = new TranslateTransform(0, 0);
+        var sceneTransform = new TransformGroup();
+        sceneTransform.Children.Add(sceneScale);
+        sceneTransform.Children.Add(sceneTranslate);
+
+        var scene = new Grid { RenderTransform = sceneTransform, RenderTransformOrigin = new Point(0.5, 0.5) };
         scene.Children.Add(poster);
         scene.Children.Add(media);
         scene.Children.Add(ink);
 
+        var focusReticle = new RecordingFocusReticleOverlay();
+        var cardContent = new Grid();
+        cardContent.Children.Add(scene);
+        cardContent.Children.Add(focusReticle);
+
+        var cardShadow = new DropShadowEffect { Color = Colors.Black, BlurRadius = 0, ShadowDepth = 0, Direction = 270, Opacity = 0 };
         var stageFrame = new Border
         {
             CornerRadius = new CornerRadius(8),
             ClipToBounds = true,
             Background = isDark ? SnapTheme.Brush(0x0b0e14u) : SnapTheme.Brush(0xe2e8f0u, 96),
-            Child = scene
+            BorderThickness = new Thickness(0),
+            Effect = cardShadow,
+            Child = cardContent
         };
+
+        var blurBgImage = new Image
+        {
+            Source = reference, Stretch = Stretch.UniformToFill, Visibility = Visibility.Collapsed,
+            Effect = new BlurEffect { Radius = 36 }, Opacity = 0.85
+        };
+        var studioCanvasInner = new Grid();
+        studioCanvasInner.Children.Add(blurBgImage);
+        studioCanvasInner.Children.Add(stageFrame);
+
+        var studioBackdrop = new Border
+        {
+            CornerRadius = new CornerRadius(10),
+            ClipToBounds = true,
+            Background = Brushes.Transparent,
+            Child = studioCanvasInner
+        };
+
+        var zoomHudText = new TextBlock
+        {
+            Text = "1.00× · Auto Zoom", FontFamily = new FontFamily("Consolas"), FontSize = 10.5,
+            FontWeight = FontWeights.SemiBold, Foreground = Brushes.White
+        };
+        var zoomHud = new Border
+        {
+            Background = SnapTheme.Brush(0x0f172au, 200),
+            BorderBrush = SnapTheme.Brush(0xffffffu, 45),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(9, 3, 9, 3),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(8, 8, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = zoomHudText
+        };
+        Panel.SetZIndex(zoomHud, 12);
+
+        bool compareOriginal = false;
+        var compareStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        var compareIcon = StudioGlyph.Make("compare", 11, foreground);
+        if (compareIcon is FrameworkElement cfe) cfe.Margin = new Thickness(0, 0, 4, 0);
+        compareStack.Children.Add(compareIcon);
+        compareStack.Children.Add(new TextBlock { Text = "按住对比原片", FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = foreground });
+        var comparePill = new Border
+        {
+            Background = isDark ? SnapTheme.Brush(0x161a24u, 215) : SnapTheme.Brush(0xffffffu, 232),
+            BorderBrush = islandBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(9, 4, 9, 4),
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(0, 8, 8, 0),
+            Cursor = Cursors.Hand,
+            Visibility = Visibility.Collapsed,
+            Child = compareStack
+        };
+        Panel.SetZIndex(comparePill, 12);
 
         var inspectorIsland = MakeIsland(16, new Thickness(10, 4, 10, 4));
         inspectorIsland.HorizontalAlignment = HorizontalAlignment.Center;
         inspectorIsland.VerticalAlignment = VerticalAlignment.Bottom;
-        inspectorIsland.Margin = new Thickness(0, 0, 0, 10);
+        inspectorIsland.Margin = new Thickness(0, 0, 0, 8);
         inspectorIsland.Child = ink.Inspector;
         inspectorIsland.Visibility = ink.Inspector.Visibility;
-        Panel.SetZIndex(inspectorIsland, 10);
+        Panel.SetZIndex(inspectorIsland, 15);
 
-        var stageHost = new Grid();
-        stageHost.Children.Add(stageFrame);
-        stageHost.Children.Add(inspectorIsland);
+        var stageCanvasHost = new Grid();
+        stageCanvasHost.Children.Add(studioBackdrop);
+        stageCanvasHost.Children.Add(zoomHud);
+        stageCanvasHost.Children.Add(comparePill);
+        stageCanvasHost.Children.Add(inspectorIsland);
+
+        // 舞台下方单行快捷工具胶囊（加缩放点 + 智能脱敏，独立留白行绝不遮挡视频！）
+        Button MakeQuickStageButton(string label, string iconKind, uint? tintRgb = null)
+        {
+            var sp = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var fg = tintRgb.HasValue ? SnapTheme.Brush(tintRgb.Value) : foreground;
+            var glyph = StudioGlyph.Make(iconKind, 12, fg);
+            if (glyph is FrameworkElement gfe) gfe.Margin = new Thickness(0, 0, 5, 0);
+            sp.Children.Add(glyph);
+            sp.Children.Add(new TextBlock { Text = label, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = fg, VerticalAlignment = VerticalAlignment.Center });
+            var btn = MakePillButton(string.Empty, label, primary: false, height: 26, horizontalPad: 10);
+            btn.Content = sp;
+            return btn;
+        }
+        var quickAddZoomBtn = MakeQuickStageButton("加缩放点", "zoom", 0x6366f1u);
+        var quickPrivacyBtn = MakeQuickStageButton("智能脱敏", "shield", 0xf97316u);
+        var quickStageStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        quickStageStack.Children.Add(quickAddZoomBtn);
+        quickStageStack.Children.Add(MakeHairline(14));
+        quickStageStack.Children.Add(quickPrivacyBtn);
+        var quickStageDock = MakeIsland(16, new Thickness(6, 3, 6, 3));
+        quickStageDock.HorizontalAlignment = HorizontalAlignment.Center;
+        quickStageDock.Margin = new Thickness(0, 8, 0, 0);
+        quickStageDock.Child = quickStageStack;
+
+        var stageOuterGrid = new Grid();
+        stageOuterGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        stageOuterGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(stageCanvasHost, 0);
+        Grid.SetRow(quickStageDock, 1);
+        stageOuterGrid.Children.Add(stageCanvasHost);
+        stageOuterGrid.Children.Add(quickStageDock);
 
         var stageBorder = new Border
         {
             CornerRadius = new CornerRadius(12),
-            Padding = new Thickness(10),
-            Margin = new Thickness(0, 0, 0, 10),
+            Padding = new Thickness(10, 10, 10, 8),
             Background = isDark ? SnapTheme.Brush(0x0e1118u, 185) : SnapTheme.Brush(0xffffffu, 165),
             BorderBrush = islandBorder,
             BorderThickness = new Thickness(1),
-            MinHeight = 200,
-            Child = stageHost
+            MinHeight = 190,
+            Child = stageOuterGrid
         };
-        Grid.SetRow(stageBorder, 1);
-        root.Children.Add(stageBorder);
+
+        var studioInspector = new RecordingStudioInspectorPanel(isDark, palette, audio != null);
+        var rightInspectorIsland = MakeIsland(14, new Thickness(10, 10, 10, 8));
+        rightInspectorIsland.Margin = new Thickness(10, 0, 0, 0);
+        rightInspectorIsland.Child = studioInspector;
+
+        var workspaceGrid = new Grid { Margin = new Thickness(0, 0, 0, 9) };
+        workspaceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        workspaceGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(stageBorder, 0);
+        Grid.SetColumn(rightInspectorIsland, 1);
+        workspaceGrid.Children.Add(stageBorder);
+        workspaceGrid.Children.Add(rightInspectorIsland);
+        Grid.SetRow(workspaceGrid, 1);
+        root.Children.Add(workspaceGrid);
+
+        void UpdateSidebarVisibility()
+        {
+            bool show = sidebarOpen && (panel.ActualWidth <= 0 || panel.ActualWidth >= 820);
+            rightInspectorIsland.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        }
+        sidebarToggle.Click += (_, _) => { sidebarOpen = !sidebarOpen; UpdateSidebarVisibility(); };
+        panel.SizeChanged += (_, _) => UpdateSidebarVisibility();
 
         // ── 3. 统一时间轴浮岛（播放头 + 帧步进 + 条件音量条 + 裁剪起止 + 胶片轨 + 进度） ──
         var time = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(20) };
@@ -368,9 +545,51 @@ internal sealed partial class RecordingPreview : IDisposable
 
         var timelineScroll = new ScrollViewer
         {
-            Content = timeline, MaxHeight = 114, Margin = new Thickness(0, 7, 0, 5),
+            Content = timeline, MaxHeight = 96, Margin = new Thickness(0, 6, 0, 3),
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
+
+        var zoomTrack = new RecordingZoomTrackControl(full, isDark);
+        var audioTrack = new RecordingAudioWaveformControl(full, isDark, audio != null);
+        var quickTrackAddZoom = new Button
+        {
+            Width = 18, Height = 18, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand, ToolTip = "在当前时刻添加缩放段",
+            Content = StudioGlyph.Make("plus", 10, muted)
+        };
+        var quickTrackMute = new Button
+        {
+            Width = 18, Height = 18, Background = Brushes.Transparent, BorderThickness = new Thickness(0),
+            Cursor = Cursors.Hand, ToolTip = "快速静音或取消静音",
+            Content = StudioGlyph.Make("sound", 11, muted)
+        };
+
+        Grid MakeLaneRow(string label, string iconKind, UIElement trackControl, UIElement? actionBtn = null)
+        {
+            var g = new Grid { Margin = new Thickness(0, 1, 0, 1) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var hdr = new DockPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 4, 0) };
+            if (actionBtn != null)
+            {
+                DockPanel.SetDock(actionBtn, Dock.Right);
+                hdr.Children.Add(actionBtn);
+            }
+            var left = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            var ic = StudioGlyph.Make(iconKind, 10.5, muted);
+            if (ic is FrameworkElement ife) ife.Margin = new Thickness(0, 0, 4, 0);
+            left.Children.Add(ic);
+            left.Children.Add(new TextBlock { Text = label, FontSize = 10, FontWeight = FontWeights.SemiBold, Foreground = muted, VerticalAlignment = VerticalAlignment.Center });
+            hdr.Children.Add(left);
+            Grid.SetColumn(hdr, 0);
+            Grid.SetColumn(trackControl, 1);
+            g.Children.Add(hdr);
+            g.Children.Add(trackControl);
+            return g;
+        }
+
+        var zoomLaneRow = MakeLaneRow("缩放", "zoom", zoomTrack, quickTrackAddZoom);
+        var audioLaneRow = MakeLaneRow("音频", "audio", audioTrack, quickTrackMute);
 
         var readyDot = new System.Windows.Shapes.Ellipse
         {
@@ -397,7 +616,7 @@ internal sealed partial class RecordingPreview : IDisposable
             Width = 112, Height = 5, Minimum = 0, Maximum = 100, IsIndeterminate = true,
             VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0)
         };
-        var statusRow = new DockPanel { LastChildFill = true };
+        var statusRow = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 3, 0, 0) };
         DockPanel.SetDock(cancel, Dock.Right);
         DockPanel.SetDock(progress, Dock.Right);
         statusRow.Children.Add(cancel);
@@ -407,10 +626,12 @@ internal sealed partial class RecordingPreview : IDisposable
         var timelineStack = new StackPanel();
         timelineStack.Children.Add(tlHeader);
         timelineStack.Children.Add(timelineScroll);
+        timelineStack.Children.Add(zoomLaneRow);
+        timelineStack.Children.Add(audioLaneRow);
         timelineStack.Children.Add(statusRow);
 
-        var timelineIsland = MakeIsland(14, new Thickness(12, 9, 12, 8));
-        timelineIsland.Margin = new Thickness(0, 0, 0, 10);
+        var timelineIsland = MakeIsland(14, new Thickness(12, 8, 12, 7));
+        timelineIsland.Margin = new Thickness(0, 0, 0, 9);
         timelineIsland.Child = timelineStack;
         Grid.SetRow(timelineIsland, 2);
         root.Children.Add(timelineIsland);
@@ -528,6 +749,135 @@ internal sealed partial class RecordingPreview : IDisposable
         Grid.SetRow(footerGrid, 3);
         root.Children.Add(footerGrid);
 
+        // ── Studio 实时舞台预览、自动缩放、焦点靶心与智能脱敏联动 ──
+        bool scanningPrivacy = false;
+        string privacyScanMsg = "";
+
+        void UpdateCameraTransform(double seconds)
+        {
+            var eff = compareOriginal ? RecordingStudioSettings.Raw : studio;
+            var cam = RecordingStudioMath.EvaluateCamera(seconds, eff.Segments, eff.AutoZoomEnabled, eff.ZoomEasing);
+            if (!eff.AutoZoomEnabled || cam.Scale <= 1.002)
+            {
+                sceneScale.ScaleX = 1;
+                sceneScale.ScaleY = 1;
+                sceneTranslate.X = 0;
+                sceneTranslate.Y = 0;
+            }
+            else
+            {
+                double w = Math.Max(1, stageFrame.ActualWidth);
+                double h = Math.Max(1, stageFrame.ActualHeight);
+                double maxTx = (w * cam.Scale - w) / 2.0;
+                double maxTy = (h * cam.Scale - h) / 2.0;
+                sceneScale.ScaleX = cam.Scale;
+                sceneScale.ScaleY = cam.Scale;
+                sceneTranslate.X = Math.Clamp((0.5 - cam.FocusX) * w * cam.Scale, -maxTx, maxTx);
+                sceneTranslate.Y = Math.Clamp((0.5 - cam.FocusY) * h * cam.Scale, -maxTy, maxTy);
+            }
+            bool showHud = !compareOriginal && studio.AutoZoomEnabled && studio.Segments.Length > 0;
+            zoomHud.Visibility = showHud ? Visibility.Visible : Visibility.Collapsed;
+            if (showHud) zoomHudText.Text = $"{cam.Scale:0.00}× · Auto Zoom";
+
+            var activeSeg = (selectedZoomId != null ? studio.Segments.FirstOrDefault(s => s.Id == selectedZoomId) : null)
+                ?? (cam.ActiveSegmentId != null ? studio.Segments.FirstOrDefault(s => s.Id == cam.ActiveSegmentId) : null);
+            bool showReticle = !playing && !compareOriginal && studioInspector.ActiveTab == 1 && activeSeg != null;
+            focusReticle.Visibility = showReticle ? Visibility.Visible : Visibility.Collapsed;
+            if (activeSeg != null) focusReticle.SetFocus(activeSeg.FocusX, activeSeg.FocusY);
+        }
+
+        void UpdateStageVisuals()
+        {
+            var eff = compareOriginal ? RecordingStudioSettings.Raw : studio;
+            bool isRaw = eff.IsVideoIdentity;
+            if (isRaw)
+            {
+                studioBackdrop.Background = Brushes.Transparent;
+                studioBackdrop.Padding = new Thickness(0);
+                blurBgImage.Visibility = Visibility.Collapsed;
+                stageFrame.CornerRadius = new CornerRadius(8);
+                stageFrame.BorderThickness = new Thickness(0);
+                cardShadow.Opacity = 0;
+                cardShadow.BlurRadius = 0;
+                cardShadow.ShadowDepth = 0;
+            }
+            else
+            {
+                if (eff.Backdrop == RecordingStudioBackdrop.BlurSelf)
+                {
+                    studioBackdrop.Background = SnapTheme.Brush(0x0f172au);
+                    blurBgImage.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    blurBgImage.Visibility = Visibility.Collapsed;
+                    uint[] rgb = RecordingStudioMath.BackdropGradientRgb(eff.Backdrop);
+                    var grad = new LinearGradientBrush
+                    {
+                        StartPoint = new Point(0, 0),
+                        EndPoint = new Point(1, 1)
+                    };
+                    grad.GradientStops.Add(new GradientStop(Color.FromRgb((byte)((rgb[0] >> 16) & 255), (byte)((rgb[0] >> 8) & 255), (byte)(rgb[0] & 255)), 0));
+                    grad.GradientStops.Add(new GradientStop(Color.FromRgb((byte)((rgb[1] >> 16) & 255), (byte)((rgb[1] >> 8) & 255), (byte)(rgb[1] & 255)), 0.52));
+                    grad.GradientStops.Add(new GradientStop(Color.FromRgb((byte)((rgb[2] >> 16) & 255), (byte)((rgb[2] >> 8) & 255), (byte)(rgb[2] & 255)), 1));
+                    studioBackdrop.Background = grad;
+                }
+                double padPx = Math.Round(eff.Padding * 170);
+                studioBackdrop.Padding = new Thickness(padPx);
+                stageFrame.CornerRadius = new CornerRadius(Math.Min(26, eff.CornerRadius));
+                stageFrame.BorderThickness = eff.Padding > 0.001 ? new Thickness(1) : new Thickness(0);
+                stageFrame.BorderBrush = eff.Backdrop == RecordingStudioBackdrop.Paper
+                    ? SnapTheme.Brush(0x0f172au, 32)
+                    : SnapTheme.Brush(0xffffffu, 64);
+                if (eff.ShadowIntensity > 0.01 && eff.Padding > 0.001)
+                {
+                    cardShadow.Opacity = 0.22 + eff.ShadowIntensity * 0.34;
+                    cardShadow.BlurRadius = 10 + eff.ShadowIntensity * 22;
+                    cardShadow.ShadowDepth = 3 + eff.ShadowIntensity * 9;
+                }
+                else
+                {
+                    cardShadow.Opacity = 0;
+                    cardShadow.BlurRadius = 0;
+                    cardShadow.ShadowDepth = 0;
+                }
+            }
+            comparePill.Visibility = studio.IsVideoIdentity ? Visibility.Collapsed : Visibility.Visible;
+            UpdateCameraTransform(head);
+        }
+
+        void SyncStudioUi()
+        {
+            foreach (var pair in aspectButtons)
+            {
+                bool active = pair.Key == studio.Aspect;
+                pair.Value.Background = active ? accent : Brushes.Transparent;
+                pair.Value.Foreground = active ? Brushes.White : foreground;
+                pair.Value.BorderBrush = active ? accent : Brushes.Transparent;
+            }
+            media.IsMuted = studio.AudioEdits.IsMuted;
+            media.Volume = Math.Clamp(studio.AudioEdits.Gain, 0, 1);
+            quickTrackMute.Content = StudioGlyph.Make(studio.AudioEdits.IsMuted ? "mute" : "sound", 11,
+                studio.AudioEdits.IsMuted ? SnapTheme.Brush(0xef4444u) : muted);
+            zoomTrack.Update(studio.Segments, selectedZoomId, from, to, head);
+            audioTrack.Update(studio.AudioEdits, from, to, head);
+            studioInspector.Sync(studio, selectedZoomId, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
+            UpdateSpecText();
+            UpdateStageVisuals();
+        }
+
+        void ApplyStudio(RecordingStudioSettings next)
+        {
+            studio = next;
+            SyncStudioUi();
+        }
+        applyStudioRef = ApplyStudio;
+
+        comparePill.PreviewMouseLeftButtonDown += (_, _) => { compareOriginal = true; UpdateStageVisuals(); };
+        comparePill.PreviewMouseLeftButtonUp += (_, _) => { compareOriginal = false; UpdateStageVisuals(); };
+        comparePill.MouseLeave += (_, _) => { if (compareOriginal) { compareOriginal = false; UpdateStageVisuals(); } };
+        stageFrame.SizeChanged += (_, _) => UpdateCameraTransform(head);
+
         // ── 播放与时间轴联动 ──
         void SetHead(double value, bool showStill)
         {
@@ -535,6 +885,9 @@ internal sealed partial class RecordingPreview : IDisposable
             double visible = head >= to ? Math.Max(from, (Math.Ceiling(to * videoRate - 1e-7) - 1) / videoRate) : head;
             ink.SetTime(visible, to);
             timeline.Playhead(head);
+            zoomTrack.SetPlayhead(head);
+            audioTrack.SetPlayhead(head);
+            UpdateCameraTransform(head);
             clock.Text = $"{head:0.000} / {full:0.000} s";
             if (!showStill) return;
             int index = frames.IndexAt(Math.Floor(visible * videoRate + 1e-7) / videoRate);
@@ -572,6 +925,7 @@ internal sealed partial class RecordingPreview : IDisposable
                 media.Pause();
                 SetHead(media.Position.TotalSeconds, true);
             }
+            UpdateCameraTransform(head);
         }
         void Seek(double seconds)
         {
@@ -579,6 +933,146 @@ internal sealed partial class RecordingPreview : IDisposable
             SetHead(seconds, true);
             if (opened) media.Position = TimeSpan.FromSeconds(head);
         }
+
+        void AddZoomAtHead()
+        {
+            SetPlaying(false);
+            var created = RecordingStudioMath.InsertNonOverlappingZoom(head, full, studio.Segments);
+            if (created == null) { status.Text = "当前时间轴已满，请先调整或删除现有缩放段"; return; }
+            var list = studio.Segments.Append(created).OrderBy(s => s.Start).ToArray();
+            selectedZoomId = created.Id;
+            studioInspector.SetTab(1);
+            ApplyStudio(studio with { ZoomSegments = list, AutoZoomEnabled = true });
+            Seek(Math.Min(full, created.Start + Math.Min(0.35, created.Duration / 2)));
+        }
+
+        async void RunSmartPrivacyScan()
+        {
+            if (scanningPrivacy || export != null || closed) return;
+            SetPlaying(false);
+            scanningPrivacy = true;
+            privacyScanMsg = "正在抽帧本地扫描敏感信息…";
+            studioInspector.SetTab(2);
+            SyncStudioUi();
+            status.Text = "正在本地扫描敏感信息…";
+            try
+            {
+                double span = Math.Max(0.1, to - from);
+                int sampleCount = Math.Clamp((int)Math.Ceiling(span / 1.2), 2, 8);
+                double step = span / sampleCount;
+                var detected = new List<RecordingMark>();
+                var maskStyle = new AnnotationStyle { Color = Colors.Black, LineWidth = 2 };
+
+                for (int i = 0; i < sampleCount; i++)
+                {
+                    if (closed || lifetime.IsCancellationRequested) return;
+                    double tStart = from + i * step;
+                    double tEnd = Math.Min(to, tStart + step);
+                    double tMid = Math.Min(to, tStart + step * 0.5);
+                    BitmapSource sampleImg;
+                    using (var handle = frames.Open())
+                        sampleImg = frames.ReadFrame(handle, frames.IndexAt(tMid));
+                    var findings = await RecognitionService.ScanPrivacyAsync(sampleImg, lifetime.Token);
+                    foreach (var f in findings.Where(c => c.ApplyAutomatically && !c.Bounds.IsEmpty))
+                    {
+                        var rect = f.Bounds;
+                        int mergeIdx = detected.FindLastIndex(existing =>
+                            Math.Abs(existing.End - tStart) <= 0.15 &&
+                            Math.Abs(existing.Shape.Bounds.X - rect.X) < reference.PixelWidth * 0.04 &&
+                            Math.Abs(existing.Shape.Bounds.Y - rect.Y) < reference.PixelHeight * 0.04 &&
+                            Math.Abs(existing.Shape.Bounds.Width - rect.Width) < reference.PixelWidth * 0.05);
+                        if (mergeIdx >= 0)
+                        {
+                            detected[mergeIdx] = detected[mergeIdx] with { End = tEnd };
+                        }
+                        else
+                        {
+                            var shape = new Annotation(AnnotationTool.Privacy, [rect.TopLeft, rect.BottomRight], maskStyle, f.Label);
+                            detected.Add(new RecordingMark(shape, tStart, Math.Max(tStart + 0.05, tEnd)));
+                        }
+                    }
+                }
+                if (closed) return;
+                if (detected.Count == 0)
+                {
+                    privacyScanMsg = "未检测到需要打码的敏感信息";
+                    status.Text = "智能脱敏完成：未发现敏感信息";
+                }
+                else
+                {
+                    ink.AddMarks(detected.ToArray());
+                    privacyScanMsg = $"已自动添加 {detected.Count} 处隐私遮罩";
+                    status.Text = $"智能脱敏完成：已添加 {detected.Count} 处隐私遮罩";
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception err)
+            {
+                privacyScanMsg = $"扫描失败：{err.Message}";
+                status.Text = privacyScanMsg;
+            }
+            finally
+            {
+                scanningPrivacy = false;
+                if (!closed) SyncStudioUi();
+            }
+        }
+
+        quickAddZoomBtn.Click += (_, _) => AddZoomAtHead();
+        quickTrackAddZoom.Click += (_, _) => AddZoomAtHead();
+        quickPrivacyBtn.Click += (_, _) => RunSmartPrivacyScan();
+        quickTrackMute.Click += (_, _) =>
+        {
+            if (audio == null) return;
+            ApplyStudio(studio with { Audio = studio.AudioEdits with { IsMuted = !studio.AudioEdits.IsMuted } });
+        };
+
+        studioInspector.TabChanged += _ => UpdateCameraTransform(head);
+        studioInspector.SettingsChanged += ApplyStudio;
+        studioInspector.AddZoomRequested += AddZoomAtHead;
+        studioInspector.SelectZoomRequested += id =>
+        {
+            selectedZoomId = id;
+            var seg = studio.Segments.FirstOrDefault(s => s.Id == id);
+            if (seg != null) Seek(Math.Min(full, seg.Start + Math.Min(0.35, seg.Duration / 2)));
+            SyncStudioUi();
+        };
+        studioInspector.DeleteZoomRequested += id =>
+        {
+            var remaining = studio.Segments.Where(s => s.Id != id).ToArray();
+            if (selectedZoomId == id) selectedZoomId = remaining.FirstOrDefault()?.Id;
+            ApplyStudio(studio with { ZoomSegments = remaining });
+        };
+        studioInspector.SmartPrivacyRequested += RunSmartPrivacyScan;
+        studioInspector.SelectMarkRequested += idx => ink.SelectMark(idx, true);
+        studioInspector.DeleteMarkRequested += idx => ink.DeleteAt(idx);
+
+        zoomTrack.ActivateTrack += () => { studioInspector.SetTab(1); UpdateCameraTransform(head); };
+        zoomTrack.SelectSegment += id =>
+        {
+            selectedZoomId = id;
+            studioInspector.SetTab(1);
+            var seg = studio.Segments.FirstOrDefault(s => s.Id == id);
+            if (seg != null) Seek(Math.Min(full, seg.Start + Math.Min(0.35, seg.Duration / 2)));
+            SyncStudioUi();
+        };
+        zoomTrack.ChangeSegment += updated =>
+        {
+            var list = studio.Segments.Select(s => s.Id == updated.Id ? updated : s).OrderBy(s => s.Start).ToArray();
+            ApplyStudio(studio with { ZoomSegments = list });
+        };
+        zoomTrack.Seek += Seek;
+
+        audioTrack.ActivateTrack += () => { studioInspector.SetTab(3); UpdateCameraTransform(head); };
+        audioTrack.Seek += Seek;
+
+        focusReticle.FocusChanged += (fx, fy) =>
+        {
+            var id = selectedZoomId ?? RecordingStudioMath.EvaluateCamera(head, studio.Segments, studio.AutoZoomEnabled, studio.ZoomEasing).ActiveSegmentId;
+            if (id == null) return;
+            var list = studio.Segments.Select(s => s.Id == id ? s with { FocusX = fx, FocusY = fy } : s).ToArray();
+            ApplyStudio(studio with { ZoomSegments = list, AutoZoomEnabled = true });
+        };
         void Step(int direction)
         {
             double current = playing ? media.Position.TotalSeconds : head;
@@ -601,18 +1095,19 @@ internal sealed partial class RecordingPreview : IDisposable
         ink.Pause += () => SetPlaying(false);
         ink.Seek += Seek;
         timeline.Marks(marks, ink.Selection);
-        timeline.SelectMark += i => ink.SelectMark(i, true);
+        timeline.SelectMark += i => { studioInspector.SetTab(2); ink.SelectMark(i, true); };
         timeline.MarkRange += ink.ChangeRange;
         timeline.Seek += Seek;
         timeline.Range(from, to);
         SetHead(from, true);
+        SyncStudioUi();
 
         string RangeText()
         {
             double selected = Math.Max(0, to - from);
             double effective = selected / exportSpeed;
             string speedInfo = Math.Abs(exportSpeed - 1.0) > 0.01 ? $"（{exportSpeed:0.##}× 后约 {effective:F2} 秒）" : string.Empty;
-            string readyTag = previewReady && from == 0 && to == full && marks.Length == 0 && Math.Abs(exportSpeed - 1.0) < 0.01
+            string readyTag = previewReady && from == 0 && to == full && marks.Length == 0 && studio.IsIdentity && Math.Abs(exportSpeed - 1.0) < 0.01
                 ? " · 已就绪，可瞬间复制" : string.Empty;
             return $"已选择 {selected:F2} 秒{speedInfo}{readyTag}";
         }
@@ -623,6 +1118,7 @@ internal sealed partial class RecordingPreview : IDisposable
             if (marks != ink.Items && export == null && opened) status.Text = RangeText();
             marks = ink.Items;
             timeline.Marks(marks, ink.Selection);
+            studioInspector.Sync(studio, selectedZoomId, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
         };
 
         void ApplyRange(double start, double end, double seek)
@@ -632,6 +1128,8 @@ internal sealed partial class RecordingPreview : IDisposable
             startField.Text = TimeText(from);
             endField.Text = TimeText(to);
             timeline.Range(from, to);
+            zoomTrack.Update(studio.Segments, selectedZoomId, from, to, head);
+            audioTrack.Update(studio.AudioEdits, from, to, head);
             Seek(seek);
             if (export == null && opened) status.Text = RangeText();
         }
@@ -719,7 +1217,7 @@ internal sealed partial class RecordingPreview : IDisposable
 
         void SetExporting(bool busy)
         {
-            foreach (var control in new UIElement[] { timeline, ink, ink.Controls, ink.Inspector, startField, endField, reset, speedPill, saveVideo, gifOptions, copyGif, copyVideo })
+            foreach (var control in new UIElement[] { timeline, zoomTrack, audioTrack, studioInspector, quickAddZoomBtn, quickPrivacyBtn, ink, ink.Controls, ink.Inspector, startField, endField, reset, speedPill, saveVideo, gifOptions, copyGif, copyVideo })
                 control.IsEnabled = !busy;
             readyDot.Fill = busy ? accent : (previewReady ? readyBrush : accent);
             if (busy)
@@ -771,7 +1269,8 @@ internal sealed partial class RecordingPreview : IDisposable
             double start = from, end = to, speed = exportSpeed;
             int rate = gifRate, limit = gifLimit;
             var snapshotMarks = marks;
-            string cacheKey = $"{format}|{start:F4}|{end:F4}|{speed:F3}|{rate}|{limit}|{MarksFingerprint(snapshotMarks)}";
+            var studioSnapshot = studio;
+            string cacheKey = $"{format}|{start:F4}|{end:F4}|{speed:F3}|{rate}|{limit}|{MarksFingerprint(snapshotMarks)}|{studioSnapshot.Fingerprint()}";
             SetExporting(true);
             status.Text = "正在导出…";
             bool placedOnClipboard = false;
@@ -795,10 +1294,10 @@ internal sealed partial class RecordingPreview : IDisposable
                         }
                         layers = RecordingOverlay.Prepare(snapshotMarks, reference, start, end, w, h, format == ".gif");
                     }
-                    bool fullUntouchedMp4 = format == ".mp4" && start == 0 && end == full && layers.Length == 0 && Math.Abs(speed - 1.0) < 1e-6;
+                    bool fullUntouchedMp4 = format == ".mp4" && start == 0 && end == full && layers.Length == 0 && studioSnapshot.IsIdentity && Math.Abs(speed - 1.0) < 1e-6;
                     if (format == ".gif")
                         await Task.Run(() => SaveGif(path, start, end, rate, limit, cancellation.Token, layers, speed,
-                            r => UpdateProgressUi(r, "正在导出 GIF…")), cancellation.Token);
+                            r => UpdateProgressUi(r, "正在导出 GIF…"), studioSnapshot), cancellation.Token);
                     else if (fullUntouchedMp4)
                     {
                         string original = await PrepareAsync().WaitAsync(cancellation.Token);
@@ -806,7 +1305,7 @@ internal sealed partial class RecordingPreview : IDisposable
                     }
                     else
                         await Task.Run(() => SaveMp4(path, start, end, cancellation.Token, layers, speed,
-                            r => UpdateProgressUi(r, "正在导出视频…")), cancellation.Token);
+                            r => UpdateProgressUi(r, "正在导出视频…"), studioSnapshot), cancellation.Token);
 
                     // 把已导出的结果硬链接缓存到会话临时目录，再次复制或另存为同参数文件可毫秒级完成。
                     try
@@ -873,8 +1372,16 @@ internal sealed partial class RecordingPreview : IDisposable
         };
         panel.Loaded += async (_, _) =>
         {
-            // 缩略图与 preview.mp4 独立并行落盘，缩略图先出不卡预览，预览就绪即播。
+            // 缩略图、音频波形与 preview.mp4 独立并行落盘，缩略图与波形先出不卡预览，预览就绪即播。
             _ = LoadThumbnailsAsync();
+            if (audio != null)
+            {
+                _ = Task.Run(() => RecordingAudioPcm.ExtractWaveformPeaks(audio, 72), lifetime.Token).ContinueWith(t =>
+                {
+                    if (!closed && t.IsCompletedSuccessfully)
+                        _ = panel.Dispatcher.BeginInvoke(() => { if (!closed) audioTrack.SetPeaks(t.Result); }, DispatcherPriority.Background);
+                }, TaskScheduler.Default);
+            }
             try
             {
                 var path = await warmPreparation;

@@ -295,6 +295,59 @@ Check(oldSettings.AutoSnapSelection &&
       AppSnapshotCatalog.ParseOutput(oldSettings.AppSnapshotOutput) == AppSnapshotOutputKind.Copy,
     "自动吸附与应用快照默认配置正确");
 
+// 录屏成片工作台：画幅偶数尺寸、自动缩放聚类、防重叠插入、相机缓动与 PCM 音频后期处理
+var rawStudio = RecordingStudioSettings.Raw;
+Check(rawStudio.IsIdentity && rawStudio.IsVideoIdentity, "默认录屏 Studio 配置保持纯原片零开销直通");
+var cinemaStudio = rawStudio.ApplyPreset(RecordingStudioPreset.AuroraCinema);
+Check(!cinemaStudio.IsIdentity &&
+      cinemaStudio.Aspect == RecordingStudioAspect.Landscape16x9 &&
+      cinemaStudio.Padding > 0.05 &&
+      cinemaStudio.AutoZoomEnabled,
+    "极光电影一键预设正确应用画幅、边距与自动缩放");
+
+foreach (RecordingStudioAspect asp in Enum.GetValues<RecordingStudioAspect>())
+{
+    var (ow, oh) = RecordingStudioMath.OutputSize(asp, 801, 601);
+    Check(ow % 2 == 0 && oh % 2 == 0 && ow >= 2 && oh >= 2, $"输出画幅 {asp} 满足 H.264 偶数尺寸");
+}
+
+var clicks = new RecordingClickSample[]
+{
+    new(1.0, 0.30, 0.40),
+    new(1.5, 0.34, 0.42),
+    new(4.5, 0.78, 0.22)
+};
+var zoomSegments = RecordingStudioMath.GenerateZoomSegments(clicks, 8.0);
+Check(zoomSegments.Length == 2 &&
+      zoomSegments[0].End < zoomSegments[1].Start &&
+      Math.Abs(zoomSegments[0].FocusX - 0.32) < 0.02,
+    "自动缩放聚类将相近点击合并并确保缩放段互不重叠");
+
+var insertedZoom = RecordingStudioMath.InsertNonOverlappingZoom(3.2, 8.0, zoomSegments);
+Check(insertedZoom != null && insertedZoom.Start >= zoomSegments[0].End && insertedZoom.End <= zoomSegments[1].Start,
+    "手动插入缩放点自动寻找安全空隙不重叠");
+
+var midCam = RecordingStudioMath.EvaluateCamera(
+    (zoomSegments[0].Start + zoomSegments[0].End) / 2.0, zoomSegments, true, RecordingZoomEasing.Cinema);
+Check(Math.Abs(midCam.Scale - 1.8) < 0.01 && midCam.ActiveSegmentId == zoomSegments[0].Id,
+    "自动缩放相机在中段保持目标倍率并报告激活段 ID");
+
+byte[] pcm = new byte[8];
+// 帧0: L=10000, R=0; 帧1: L=-20000, R=0
+pcm[0] = (byte)(10000 & 0xFF); pcm[1] = (byte)((10000 >> 8) & 0xFF);
+short neg = -20000;
+pcm[4] = (byte)(neg & 0xFF); pcm[5] = (byte)((neg >> 8) & 0xFF);
+RecordingAudioPcm.ProcessStereo16(pcm, new RecordingAudioEdits(IsMuted: false, VolumePercent: 200, ConvertToMono: true));
+short outL0 = (short)(pcm[0] | (pcm[1] << 8));
+short outR0 = (short)(pcm[2] | (pcm[3] << 8));
+short outL1 = (short)(pcm[4] | (pcm[5] << 8));
+short outR1 = (short)(pcm[6] | (pcm[7] << 8));
+Check(outL0 == 10000 && outR0 == 10000 && outL1 == -20000 && outR1 == -20000,
+    "音频后期处理正确执行 200% 增益与立体声转单声道");
+
+RecordingAudioPcm.ProcessStereo16(pcm, new RecordingAudioEdits(IsMuted: true));
+Check(pcm.All(b => b == 0), "音频静音处理将全部样本清零");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

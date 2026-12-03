@@ -328,7 +328,7 @@ internal sealed class RecordingWindow : Window
             if (frames.Count == 0) { frames.Clean(); Close(); return; }
             string? sound = audio == null ? null : await Task.Run(() => audio.Mix(Path.Combine(frames.Folder, "sound.pcm"), stopWork.Token));
             if (closed) { frames.Clean(); return; }
-            var session = new RecordingPreview(frames, clock.Elapsed + TimeSpan.FromSeconds(1d / rate), rate, sound);
+            var session = new RecordingPreview(frames, clock.Elapsed + TimeSpan.FromSeconds(1d / rate), rate, sound, input.RecordedClicks);
             Close();
             done(session);
         }

@@ -202,6 +202,8 @@ public final class RecordSession {
     }
 
     private var clicks: [ClickSample] = []
+    /// 供成片工作台自动缩放镜头聚类使用的点击轨迹（仅时刻与归一化坐标，不存储任何键盘内容）。
+    public private(set) var recordedClicks: [RecordingClickSample] = []
     private var lastLeftClick: (point: CGPoint, time: TimeInterval)?
     private var scrollState: ScrollSample?
     private var shortcut: (label: String, time: TimeInterval)?
@@ -287,15 +289,17 @@ public final class RecordSession {
                 guard generation == token else { throw CancellationError() }
             }
             try Task.checkCancellation()
-            if configuration.showsKeyPresses || configuration.showsMouseClicks || configuration.showsMouseScrolls {
-                let monitor = makeInputMonitor()
-                monitor.observesKeyboard = configuration.showsKeyPresses
-                monitor.onEvent = { [weak self] event in
-                    Task { @MainActor in self?.handleInput(event, token: token) }
-                }
+            let requiresInputMonitor = configuration.showsKeyPresses || configuration.showsMouseClicks || configuration.showsMouseScrolls
+            let monitor = makeInputMonitor()
+            monitor.observesKeyboard = configuration.showsKeyPresses
+            monitor.onEvent = { [weak self] event in
+                Task { @MainActor in self?.handleInput(event, token: token) }
+            }
+            monitor.start()
+            if monitor.isRunning {
                 inputMonitor = monitor
-                monitor.start()
-                guard monitor.isRunning else { throw RecordError.inputMonitoringUnavailable }
+            } else if requiresInputMonitor {
+                throw RecordError.inputMonitoringUnavailable
             }
         } catch {
             fail(error, token: token)
@@ -501,8 +505,9 @@ public final class RecordSession {
         guard generation == token, case .recording = state else { return }
         switch event.kind {
         case .leftMouseDown, .rightMouseDown:
-            guard configuration.showsMouseClicks,
-                  let point = normalizedRegionPoint(for: event.location) else { return }
+            guard let point = normalizedRegionPoint(for: event.location) else { return }
+            recordedClicks.append(RecordingClickSample(time: elapsed, x: Double(point.x), y: Double(point.y)))
+            guard configuration.showsMouseClicks else { return }
             let timestamp = now()
             let button: RecordingClickEffect.Button = event.kind == .rightMouseDown ? .right : .left
             var clickCount = 1

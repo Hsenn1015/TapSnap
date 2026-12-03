@@ -4,6 +4,7 @@ import SwiftUI
 import TapSnapActionsBar
 import TapSnapCore
 import TapSnapMedia
+import TapSnapPrivacy
 import TapSnapSystem
 import TapSnapTheme
 import UniformTypeIdentifiers
@@ -12,6 +13,8 @@ struct RecordingPreviewEdits {
     var trimRange: RecordingTimeRange?
     var annotations: [RecordingAnnotation] = []
     var toolStyles: [RecordingAnnotation.Kind: RecordingAnnotation.Style] = [:]
+    var studio: RecordingStudioSettings = .raw
+    var clickSamples: [RecordingClickSample] = []
 }
 
 /// 液态玻璃浮岛录屏工作台：支持自适应画幅、裁剪、按时段标注、GIF 倍速导出与原生拖出发送。
@@ -27,13 +30,40 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private let theme: Theme
     private let pasteboard: NSPasteboard
     private let window = RecordingPreviewWindow(
-        contentRect: CGRect(x: 0, y: 0, width: 820, height: 630),
+        contentRect: CGRect(x: 0, y: 0, width: 1060, height: 720),
         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false
     )
     private let player: AVPlayer
+    private let stageView = RecordingStudioStageView()
     private let timeline = RecordingTrimTimeline()
+    private let zoomTimeline = RecordingZoomTimeline()
     private let annotationTimeline = RecordingAnnotationTimeline()
+    private let audioTimeline = RecordingAudioWaveformTrack()
     private let annotationCanvas = RecordingAnnotationCanvas()
+    private let inspectorModel = RecordingStudioInspectorModel()
+    private lazy var rightInspectorIsland = LiquidGlassIslandView(isDark: theme.isDark, cornerRadius: 16)
+    private var inspectorVisible = true
+    private var inspectorWidthConstraint: NSLayoutConstraint?
+    private let zoomHudIsland = LiquidGlassIslandView(isDark: true, cornerRadius: nil)
+    private let zoomHudLabel = NSTextField(labelWithString: "1.0× · Auto Zoom")
+    private let compareButton = HoldCompareButton()
+    private lazy var aspectPill = LiquidGlassSegmentPill(
+        options: RecordingStudioAspect.allCases.map { .init(title: $0.title, symbol: nil) },
+        isDark: theme.isDark, height: 30
+    )
+    private lazy var sidebarToggleButton = iconPillButton("sidebar.right", title: "展开或收起右侧成片面板",
+                                                          action: #selector(toggleInspectorSidebar), tone: .subtle, size: 30)
+    private lazy var quickAddZoomButton = pillButton("加缩放点", action: #selector(addZoomAtPlayhead),
+                                                     symbol: "plus.magnifyingglass", tone: .accentSoft, height: 26, pad: 9)
+    private lazy var quickPrivacyButton = pillButton("智能脱敏", action: #selector(triggerSmartPrivacy),
+                                                     symbol: "shield.lefthalf.filled", tone: .subtle, height: 26, pad: 9)
+    private lazy var quickMuteButton = iconPillButton("speaker.wave.2.fill", title: "快速静音或取消静音",
+                                                      action: #selector(toggleQuickMute), tone: .ghost, size: 20)
+    private lazy var quickZoomTrackAddButton = iconPillButton("plus", title: "在当前播放位置添加缩放段",
+                                                              action: #selector(addZoomAtPlayhead), tone: .ghost, size: 20)
+    private var privacyScanTask: Task<Void, Never>?
+    private var waveformTask: Task<Void, Never>?
+    private var selectedZoomID: UUID?
     private let annotationInspector = NSStackView()
     private lazy var annotationInspectorIsland = LiquidGlassIslandView(isDark: theme.isDark, cornerRadius: nil)
     private let annotationTitle = NSTextField(labelWithString: "")
@@ -169,6 +199,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
 
         window.contentView = makeContent()
         connectAnnotationInput()
+        connectStudioInteractions()
         configureDragOutChip()
         timeline.onScrub = { [weak self] target, time, interactive in
             guard let self, window.makeFirstResponder(nil) else { return }
@@ -200,16 +231,40 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 frameTiming = timing
                 duration = length
                 timeline.duration = length
+                zoomTimeline.duration = length
                 annotationTimeline.duration = length
+                audioTimeline.duration = length
+                inspectorModel.duration = length
+                if self.edits.studio.zoomSegments.isEmpty, !self.edits.clickSamples.isEmpty {
+                    let generated = RecordingAutoZoomPlanner.generateSegments(from: self.edits.clickSamples, duration: length)
+                    if !generated.isEmpty {
+                        self.edits.studio.zoomSegments = generated
+                        self.edits.studio.autoZoomEnabled = true
+                        self.selectedZoomID = generated.first?.id
+                    }
+                }
+                syncStudioUI(invalidateCache: false)
                 let trim = edits.trimRange.flatMap { $0.end <= length ? $0 : nil } ?? range
                 setRange(trim)
                 seek(to: trim.start)
                 refreshAnnotations()
                 setExporting(false)
+                let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
+                let hasAudio = !audioTracks.isEmpty
+                audioTimeline.hasAudioTrack = hasAudio
+                inspectorModel.hasAudioTrack = hasAudio
+                if hasAudio {
+                    waveformTask = Task { @MainActor [weak self] in
+                        let peaks = await RecordingAudioWaveform.extract(from: asset, bucketCount: 72)
+                        guard let self, !self.closed, !Task.isCancelled else { return }
+                        self.audioTimeline.peaks = peaks
+                    }
+                }
                 if let size = try? await track.load(.naturalSize), let transform = try? await track.load(.preferredTransform) {
                     let bounds = CGRect(origin: .zero, size: size).applying(transform).standardized
                     if !closed, bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 {
                         annotationCanvas.videoSize = bounds.size
+                        stageView.videoNaturalSize = bounds.size
                         videoResolutionText = "\(Int(bounds.width.rounded())) × \(Int(bounds.height.rounded()))"
                         updateFormatBadge()
                         adaptWindowAspectRatioIfNeeded(for: bounds.size)
@@ -228,7 +283,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private func makeContent() -> NSView {
         let backdrop = LiquidGlassBackdropView(isDark: theme.isDark)
 
-        // 1. 顶部悬浮行：左侧格式规格徽章 + 右侧居中感标注浮岛
+        // 1. 顶部悬浮行：左侧规格徽章 + 中间画幅切换 + 右侧标注工具岛 + 面板折叠按钮
         let badgeIsland = LiquidGlassIslandView(isDark: theme.isDark, cornerRadius: nil)
         formatLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
         formatLabel.textColor = theme.isDark ? NSColor(white: 0.84, alpha: 1) : NSColor(srgbRed: 0.24, green: 0.30, blue: 0.40, alpha: 1)
@@ -242,81 +297,148 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             formatLabel.centerYAnchor.constraint(equalTo: badgeIsland.contentContainer.centerYAnchor),
         ])
 
+        aspectPill.onSelect = { [weak self] idx in
+            guard let self, idx < RecordingStudioAspect.allCases.count else { return }
+            let aspect = RecordingStudioAspect.allCases[idx]
+            var next = edits.studio
+            next.aspect = aspect
+            if aspect != .original && next.padding < 0.01 {
+                next.padding = 0.075
+                next.cornerRadius = max(next.cornerRadius, 14)
+                next.shadowIntensity = max(next.shadowIntensity, 0.55)
+            }
+            applyStudioSettings(next)
+        }
+        aspectPill.setAccessibilityLabel("输出画幅比例")
+
         let annotationIsland = makeAnnotationIsland()
-        let topBar = NSStackView(views: [badgeIsland, NSView(), annotationIsland])
+        let topBar = NSStackView(views: [badgeIsland, NSView(), aspectPill, NSView(), annotationIsland, sidebarToggleButton])
         topBar.orientation = .horizontal
         topBar.alignment = .centerY
-        topBar.spacing = 10
+        topBar.spacing = 8
 
-        // 2. 柔和画布舞台（消除生硬黑底与巨型黑门柱）
+        // 2. 中间工作区：左侧成片舞台 + 右侧可折叠液态玻璃检查器浮岛
         let playback = AVPlayerView()
         playback.player = player
         playback.controlsStyle = .none
         playback.videoGravity = .resizeAspect
         playback.wantsLayer = true
         playback.layer?.backgroundColor = NSColor.clear.cgColor
-        playback.layer?.cornerRadius = 12
-        playback.layer?.masksToBounds = true
 
-        let canvas = NSView()
-        canvas.wantsLayer = true
-        canvas.layer?.cornerRadius = 12
-        canvas.layer?.masksToBounds = false
-        canvas.layer?.backgroundColor = (theme.isDark
-            ? NSColor(srgbRed: 0.08, green: 0.10, blue: 0.15, alpha: 0.65)
-            : NSColor.white.withAlphaComponent(0.55)).cgColor
-        canvas.layer?.borderWidth = 1
-        canvas.layer?.borderColor = (theme.isDark
-            ? NSColor.white.withAlphaComponent(0.10)
-            : NSColor.black.withAlphaComponent(0.07)).cgColor
-        canvas.layer?.shadowColor = NSColor.black.cgColor
-        canvas.layer?.shadowOpacity = theme.isDark ? 0.36 : 0.10
-        canvas.layer?.shadowRadius = 18
-        canvas.layer?.shadowOffset = CGSize(width: 0, height: -6)
-        canvas.heightAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+        stageView.isDark = theme.isDark
+        stageView.translatesAutoresizingMaskIntoConstraints = false
+        stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: 180).isActive = true
+        stageView.mediaTransformContainer.addSubview(playback)
+        stageView.mediaTransformContainer.addSubview(annotationCanvas)
 
-        for layerView in [playback as NSView, annotationCanvas] {
-            layerView.translatesAutoresizingMaskIntoConstraints = false
-            canvas.addSubview(layerView)
-            NSLayoutConstraint.activate([
-                layerView.leadingAnchor.constraint(equalTo: canvas.leadingAnchor),
-                layerView.trailingAnchor.constraint(equalTo: canvas.trailingAnchor),
-                layerView.topAnchor.constraint(equalTo: canvas.topAnchor),
-                layerView.bottomAnchor.constraint(equalTo: canvas.bottomAnchor),
-            ])
+        // 左上角缩放 HUD + 右上角「按住对比原片」按钮 + 底部单行快捷操作条（均不挤压视频尺寸）
+        zoomHudLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        zoomHudLabel.textColor = .white
+        zoomHudLabel.translatesAutoresizingMaskIntoConstraints = false
+        zoomHudIsland.contentContainer.addSubview(zoomHudLabel)
+        zoomHudIsland.translatesAutoresizingMaskIntoConstraints = false
+        zoomHudIsland.isHidden = true
+        NSLayoutConstraint.activate([
+            zoomHudIsland.heightAnchor.constraint(equalToConstant: 24),
+            zoomHudLabel.leadingAnchor.constraint(equalTo: zoomHudIsland.contentContainer.leadingAnchor, constant: 10),
+            zoomHudLabel.trailingAnchor.constraint(equalTo: zoomHudIsland.contentContainer.trailingAnchor, constant: -10),
+            zoomHudLabel.centerYAnchor.constraint(equalTo: zoomHudIsland.contentContainer.centerYAnchor),
+        ])
+
+        compareButton.configure(isDark: theme.isDark)
+        compareButton.translatesAutoresizingMaskIntoConstraints = false
+        compareButton.isHidden = true
+        compareButton.onHoldChanged = { [weak self] holding in
+            self?.stageView.compareOriginal = holding
         }
 
-        // 选中标注时悬浮在画布下沿的独立液态玻璃属性胶囊（绝不推动 canvas.frame！）
-        setupAnnotationInspectorOverlay(on: backdrop, anchoredTo: canvas)
+        let quickStagePill = LiquidGlassIslandView(isDark: theme.isDark, cornerRadius: nil)
+        let quickStack = NSStackView(views: [quickAddZoomButton, hairlineDivider(height: 14), quickPrivacyButton])
+        quickStack.orientation = .horizontal
+        quickStack.alignment = .centerY
+        quickStack.spacing = 4
+        quickStack.translatesAutoresizingMaskIntoConstraints = false
+        quickStagePill.contentContainer.addSubview(quickStack)
+        quickStagePill.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            quickStagePill.heightAnchor.constraint(equalToConstant: 32),
+            quickStack.leadingAnchor.constraint(equalTo: quickStagePill.contentContainer.leadingAnchor, constant: 6),
+            quickStack.trailingAnchor.constraint(equalTo: quickStagePill.contentContainer.trailingAnchor, constant: -6),
+            quickStack.centerYAnchor.constraint(equalTo: quickStagePill.contentContainer.centerYAnchor),
+        ])
 
-        // 3. 液态玻璃时间轴浮岛（播放头 + 胶片裁剪轨 + 按需透明标注轨 + 导出进度）
+        let stageWrapper = NSView()
+        stageWrapper.translatesAutoresizingMaskIntoConstraints = false
+        stageWrapper.addSubview(stageView)
+        stageWrapper.addSubview(zoomHudIsland)
+        stageWrapper.addSubview(compareButton)
+        stageWrapper.addSubview(quickStagePill)
+        NSLayoutConstraint.activate([
+            stageView.leadingAnchor.constraint(equalTo: stageWrapper.leadingAnchor),
+            stageView.trailingAnchor.constraint(equalTo: stageWrapper.trailingAnchor),
+            stageView.topAnchor.constraint(equalTo: stageWrapper.topAnchor),
+            stageView.bottomAnchor.constraint(equalTo: quickStagePill.topAnchor, constant: -8),
+            quickStagePill.centerXAnchor.constraint(equalTo: stageWrapper.centerXAnchor),
+            quickStagePill.bottomAnchor.constraint(equalTo: stageWrapper.bottomAnchor),
+            zoomHudIsland.leadingAnchor.constraint(equalTo: stageWrapper.leadingAnchor, constant: 10),
+            zoomHudIsland.topAnchor.constraint(equalTo: stageWrapper.topAnchor, constant: 10),
+            compareButton.trailingAnchor.constraint(equalTo: stageWrapper.trailingAnchor, constant: -10),
+            compareButton.topAnchor.constraint(equalTo: stageWrapper.topAnchor, constant: 10),
+        ])
+
+        // 右侧液态玻璃成片检查器（4 Tab：画框 / 缩放 / 标注 / 音频）
+        let inspectorHost = NSHostingView(rootView: RecordingStudioInspectorView(model: inspectorModel, isDark: theme.isDark))
+        inspectorHost.translatesAutoresizingMaskIntoConstraints = false
+        rightInspectorIsland.contentContainer.addSubview(inspectorHost)
+        rightInspectorIsland.translatesAutoresizingMaskIntoConstraints = false
+        let widthConstraint = rightInspectorIsland.widthAnchor.constraint(equalToConstant: 256)
+        inspectorWidthConstraint = widthConstraint
+        NSLayoutConstraint.activate([
+            widthConstraint,
+            inspectorHost.leadingAnchor.constraint(equalTo: rightInspectorIsland.contentContainer.leadingAnchor),
+            inspectorHost.trailingAnchor.constraint(equalTo: rightInspectorIsland.contentContainer.trailingAnchor),
+            inspectorHost.topAnchor.constraint(equalTo: rightInspectorIsland.contentContainer.topAnchor),
+            inspectorHost.bottomAnchor.constraint(equalTo: rightInspectorIsland.contentContainer.bottomAnchor),
+        ])
+
+        let workspaceRow = NSStackView(views: [stageWrapper, rightInspectorIsland])
+        workspaceRow.orientation = .horizontal
+        workspaceRow.alignment = .top
+        workspaceRow.spacing = 10
+        stageWrapper.heightAnchor.constraint(equalTo: workspaceRow.heightAnchor).isActive = true
+        rightInspectorIsland.heightAnchor.constraint(equalTo: workspaceRow.heightAnchor).isActive = true
+
+        // 选中标注时悬浮在画布下沿的独立液态玻璃属性胶囊（绝不推动 canvas.frame！）
+        setupAnnotationInspectorOverlay(on: backdrop, anchoredTo: stageView)
+
+        // 3. 液态玻璃 4 轨时间轴浮岛（视频裁剪 + 缩放关键帧 + 时段标注 + 音频波形）
         let timelineIsland = makeTimelineIsland()
 
         // 4. 底部居中悬浮液态玻璃操作胶囊（格式切换 + GIF 规格/倍速 + 拖出发送 + 保存 + 复制主按钮）
         let dockRow = makeBottomDockRow()
 
-        let layout = NSStackView(views: [topBar, canvas, timelineIsland, dockRow])
+        let layout = NSStackView(views: [topBar, workspaceRow, timelineIsland, dockRow])
         layout.orientation = .vertical
         layout.alignment = .centerX
-        layout.spacing = 10
-        layout.setCustomSpacing(12, after: timelineIsland)
-        for view in [topBar, canvas, timelineIsland, dockRow] {
+        layout.spacing = 9
+        layout.setCustomSpacing(10, after: timelineIsland)
+        for view in [topBar, workspaceRow, timelineIsland, dockRow] {
             view.widthAnchor.constraint(equalTo: layout.widthAnchor).isActive = true
         }
         layout.translatesAutoresizingMaskIntoConstraints = false
         backdrop.addSubview(layout)
         NSLayoutConstraint.activate([
-            layout.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: 12),
-            layout.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 14),
-            layout.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -14),
-            layout.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -14),
+            layout.topAnchor.constraint(equalTo: backdrop.topAnchor, constant: 10),
+            layout.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor, constant: 12),
+            layout.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor, constant: -12),
+            layout.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor, constant: -12),
         ])
 
         // 确保悬浮标注检查胶囊始终在最顶层
         backdrop.addSubview(annotationInspectorIsland, positioned: .above, relativeTo: layout)
         NSLayoutConstraint.activate([
-            annotationInspectorIsland.centerXAnchor.constraint(equalTo: canvas.centerXAnchor),
-            annotationInspectorIsland.bottomAnchor.constraint(equalTo: canvas.bottomAnchor, constant: -10),
+            annotationInspectorIsland.centerXAnchor.constraint(equalTo: stageView.centerXAnchor),
+            annotationInspectorIsland.bottomAnchor.constraint(equalTo: stageView.bottomAnchor, constant: -10),
             annotationInspectorIsland.leadingAnchor.constraint(greaterThanOrEqualTo: backdrop.leadingAnchor, constant: 16),
             annotationInspectorIsland.trailingAnchor.constraint(lessThanOrEqualTo: backdrop.trailingAnchor, constant: -16),
         ])
@@ -414,10 +536,16 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         timeline.setAccessibilityRole(.image)
         timeline.setAccessibilityLabel("录屏时间轴，拖动两端手柄可精确裁剪")
         timeline.toolTip = "拖动两端裁剪，点击或拖动轨道预览画面"
-        timeline.heightAnchor.constraint(equalToConstant: 54).isActive = true
+        timeline.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
-        annotationTimeline.accentColor = timeline.accentColor
+        zoomTimeline.isDark = theme.isDark
+        zoomTimeline.heightAnchor.constraint(equalToConstant: 26).isActive = true
+
+        annotationTimeline.accentColor = NSColor(srgbRed: 0.96, green: 0.62, blue: 0.04, alpha: 1)
         annotationTimeline.heightAnchor.constraint(equalToConstant: 50).isActive = true
+
+        audioTimeline.isDark = theme.isDark
+        audioTimeline.heightAnchor.constraint(equalToConstant: 24).isActive = true
 
         status.font = .systemFont(ofSize: 11, weight: .medium)
         status.textColor = .secondaryLabelColor
@@ -438,40 +566,74 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         statusBar.addArrangedSubview(NSView())
         statusBar.addArrangedSubview(cancelButton)
 
-        // 把状态/进度与透明标注轨共享在同一个 50pt 槽位里：
-        // 平时无标注时只展示简洁提示（零灰色空块！），有 2 行重叠标注时也都能完整可见。
-        let lowerLane = NSView()
-        lowerLane.heightAnchor.constraint(equalToConstant: 50).isActive = true
+        // 标注轨与状态提示共享同一槽位：无标注时显示提示或导出进度，有 2 行重叠标注时也都能完整可见。
+        let annotationLane = NSView()
+        annotationLane.heightAnchor.constraint(equalToConstant: 50).isActive = true
         annotationTimeline.translatesAutoresizingMaskIntoConstraints = false
         statusBar.translatesAutoresizingMaskIntoConstraints = false
-        lowerLane.addSubview(statusBar)
-        lowerLane.addSubview(annotationTimeline)
+        annotationLane.addSubview(statusBar)
+        annotationLane.addSubview(annotationTimeline)
         NSLayoutConstraint.activate([
-            annotationTimeline.leadingAnchor.constraint(equalTo: lowerLane.leadingAnchor),
-            annotationTimeline.trailingAnchor.constraint(equalTo: lowerLane.trailingAnchor),
-            annotationTimeline.topAnchor.constraint(equalTo: lowerLane.topAnchor),
-            annotationTimeline.bottomAnchor.constraint(equalTo: lowerLane.bottomAnchor),
-            statusBar.leadingAnchor.constraint(equalTo: lowerLane.leadingAnchor, constant: 10),
-            statusBar.trailingAnchor.constraint(equalTo: lowerLane.trailingAnchor, constant: -10),
-            statusBar.centerYAnchor.constraint(equalTo: lowerLane.centerYAnchor),
+            annotationTimeline.leadingAnchor.constraint(equalTo: annotationLane.leadingAnchor),
+            annotationTimeline.trailingAnchor.constraint(equalTo: annotationLane.trailingAnchor),
+            annotationTimeline.topAnchor.constraint(equalTo: annotationLane.topAnchor),
+            annotationTimeline.bottomAnchor.constraint(equalTo: annotationLane.bottomAnchor),
+            statusBar.leadingAnchor.constraint(equalTo: annotationLane.leadingAnchor, constant: 10),
+            statusBar.trailingAnchor.constraint(equalTo: annotationLane.trailingAnchor, constant: -10),
+            statusBar.centerYAnchor.constraint(equalTo: annotationLane.centerYAnchor),
         ])
 
-        let stack = NSStackView(views: [header, timeline, lowerLane])
+        let videoRow = makeTrackRow(title: "视频", symbol: "film", content: timeline)
+        let zoomRow = makeTrackRow(title: "缩放", symbol: "plus.magnifyingglass", trailingControl: quickZoomTrackAddButton, content: zoomTimeline)
+        let markRow = makeTrackRow(title: "标注", symbol: "scribble.variable", content: annotationLane)
+        let audioRow = makeTrackRow(title: "音频", symbol: "waveform", trailingControl: quickMuteButton, content: audioTimeline)
+
+        let stack = NSStackView(views: [header, videoRow, zoomRow, markRow, audioRow])
         stack.orientation = .vertical
         stack.alignment = .centerX
-        stack.spacing = 6
-        for view in [header, timeline, lowerLane] {
+        stack.spacing = 4
+        for view in [header, videoRow, zoomRow, markRow, audioRow] {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         stack.translatesAutoresizingMaskIntoConstraints = false
         island.contentContainer.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: island.contentContainer.topAnchor, constant: 10),
-            stack.leadingAnchor.constraint(equalTo: island.contentContainer.leadingAnchor, constant: 12),
-            stack.trailingAnchor.constraint(equalTo: island.contentContainer.trailingAnchor, constant: -12),
-            stack.bottomAnchor.constraint(equalTo: island.contentContainer.bottomAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: island.contentContainer.topAnchor, constant: 8),
+            stack.leadingAnchor.constraint(equalTo: island.contentContainer.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: island.contentContainer.trailingAnchor, constant: -10),
+            stack.bottomAnchor.constraint(equalTo: island.contentContainer.bottomAnchor, constant: -7),
         ])
         return island
+    }
+
+    private func makeTrackRow(title: String, symbol: String, trailingControl: NSView? = nil, content: NSView) -> NSView {
+        let icon = NSImageView()
+        if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            icon.image = img
+            icon.contentTintColor = .secondaryLabelColor
+            icon.symbolConfiguration = .init(pointSize: 10.5, weight: .semibold)
+        }
+        icon.widthAnchor.constraint(equalToConstant: 13).isActive = true
+        let label = NSTextField(labelWithString: title)
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        label.textColor = .secondaryLabelColor
+        label.setContentHuggingPriority(.required, for: .horizontal)
+
+        let header = NSStackView(views: [icon, label])
+        header.orientation = .horizontal
+        header.alignment = .centerY
+        header.spacing = 4
+        if let trailingControl {
+            header.addArrangedSubview(NSView())
+            header.addArrangedSubview(trailingControl)
+        }
+        header.widthAnchor.constraint(equalToConstant: 70).isActive = true
+
+        let row = NSStackView(views: [header, content])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 4
+        return row
     }
 
     private func makeBottomDockRow() -> NSView {
@@ -593,12 +755,290 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         didAdaptInitialWindowSize = true
         let aspect = max(0.55, min(2.4, videoSize.width / max(1, videoSize.height)))
         let visible = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
-        let chromeHeight: CGFloat = 250
+        let sidebarW: CGFloat = inspectorVisible ? 268 : 0
+        let chromeHeight: CGFloat = 310
         let targetVideoHeight = min(460, max(280, videoSize.height * 0.65))
-        let targetWidth = min(visible.width - 60, max(640, min(920, targetVideoHeight * aspect + 40)))
-        let targetHeight = min(visible.height - 60, max(520, min(740, (targetWidth - 40) / aspect + chromeHeight)))
+        let targetWidth = min(visible.width - 48, max(880, min(1140, targetVideoHeight * aspect + sidebarW + 40)))
+        let targetHeight = min(visible.height - 48, max(620, min(780, (targetWidth - sidebarW - 40) / aspect + chromeHeight)))
         let origin = CGPoint(x: visible.midX - targetWidth / 2, y: visible.midY - targetHeight / 2)
         window.setFrame(CGRect(origin: origin, size: CGSize(width: targetWidth, height: targetHeight)), display: true)
+        updateInspectorLayoutForWindowWidth()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        updateInspectorLayoutForWindowWidth()
+    }
+
+    private func updateInspectorLayoutForWindowWidth() {
+        let shouldShow = inspectorVisible && window.contentLayoutRect.width >= 820
+        rightInspectorIsland.isHidden = !shouldShow
+        inspectorWidthConstraint?.constant = shouldShow ? 256 : 0
+    }
+
+    // MARK: - Studio 成片交互、缩放焦点、智能脱敏与 4 轨联动
+
+    private func connectStudioInteractions() {
+        inspectorModel.onSettingsChanged = { [weak self] next in
+            self?.applyStudioSettings(next)
+        }
+        inspectorModel.onAddZoomAtPlayhead = { [weak self] in
+            self?.addZoomAtPlayhead()
+        }
+        inspectorModel.onSelectZoom = { [weak self] id in
+            self?.selectZoomSegment(id, seekToSegment: true)
+        }
+        inspectorModel.onDeleteZoom = { [weak self] id in
+            self?.deleteZoomSegment(id)
+        }
+        inspectorModel.onRunSmartPrivacy = { [weak self] in
+            self?.triggerSmartPrivacy()
+        }
+        inspectorModel.onSelectAnnotation = { [weak self] id in
+            self?.selectAnnotation(id, seek: true)
+        }
+        inspectorModel.onDeleteAnnotation = { [weak self] id in
+            guard let self, canEditAnnotations else { return }
+            applyAnnotations(edits.annotations.filter { $0.id != id }, selectedID: nil)
+        }
+
+        zoomTimeline.onActivateTrack = { [weak self] in
+            self?.inspectorModel.selectedTab = .zoom
+            self?.updateFocusReticleVisibility()
+        }
+        zoomTimeline.onSelect = { [weak self] id in
+            self?.selectZoomSegment(id, seekToSegment: true)
+        }
+        zoomTimeline.onSeek = { [weak self] time, interactive in
+            self?.scrub(.playhead, to: time, interactive: interactive)
+        }
+        zoomTimeline.onChangeSegment = { [weak self] updated in
+            guard let self else { return }
+            var next = edits.studio
+            if let idx = next.zoomSegments.firstIndex(where: { $0.id == updated.id }) {
+                next.zoomSegments[idx] = updated
+                next.zoomSegments.sort { $0.start < $1.start }
+                applyStudioSettings(next)
+            }
+        }
+
+        audioTimeline.onActivateTrack = { [weak self] in
+            self?.inspectorModel.selectedTab = .audio
+            self?.updateFocusReticleVisibility()
+        }
+        audioTimeline.onSeek = { [weak self] time, interactive in
+            self?.scrub(.playhead, to: time, interactive: interactive)
+        }
+
+        stageView.onChangeFocusPoint = { [weak self] point in
+            guard let self, let id = selectedZoomID ?? currentActiveZoomID() else { return }
+            var next = edits.studio
+            if let idx = next.zoomSegments.firstIndex(where: { $0.id == id }) {
+                next.zoomSegments[idx].focusX = Double(point.x)
+                next.zoomSegments[idx].focusY = Double(point.y)
+                next.autoZoomEnabled = true
+                applyStudioSettings(next)
+            }
+        }
+    }
+
+    private func currentActiveZoomID() -> UUID? {
+        RecordingStudioCamera.evaluate(
+            at: timeline.playhead,
+            segments: edits.studio.zoomSegments,
+            enabled: edits.studio.autoZoomEnabled,
+            easing: edits.studio.zoomEasing
+        ).activeSegmentID
+    }
+
+    private func applyStudioSettings(_ settings: RecordingStudioSettings) {
+        edits.studio = settings
+        syncStudioUI(invalidateCache: true)
+    }
+
+    private func syncStudioUI(invalidateCache: Bool) {
+        if invalidateCache {
+            gifURL = nil
+            trimmedURL = nil
+        }
+        inspectorModel.settings = edits.studio
+        inspectorModel.selectedZoomID = selectedZoomID
+        if let aspectIdx = RecordingStudioAspect.allCases.firstIndex(of: edits.studio.aspect),
+           aspectPill.selectedIndex != aspectIdx {
+            aspectPill.selectedIndex = aspectIdx
+        }
+        stageView.settings = edits.studio
+        zoomTimeline.segments = edits.studio.zoomSegments
+        zoomTimeline.selectedID = selectedZoomID
+        audioTimeline.audioEdits = edits.studio.audio
+        compareButton.isHidden = edits.studio.isVideoIdentity
+        player.isMuted = edits.studio.audio.isMuted
+        player.volume = min(1.0, edits.studio.audio.gain)
+        quickMuteButton.updateContent(
+            title: "",
+            symbol: edits.studio.audio.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill"
+        )
+        updateLiveCameraPreview(at: timeline.playhead)
+        updateFocusReticleVisibility()
+        updateEditsStatus()
+    }
+
+    private func updateLiveCameraPreview(at time: TimeInterval) {
+        let cam = RecordingStudioCamera.evaluate(
+            at: time,
+            segments: edits.studio.zoomSegments,
+            enabled: edits.studio.autoZoomEnabled,
+            easing: edits.studio.zoomEasing
+        )
+        stageView.cameraState = cam
+        let showHud = edits.studio.autoZoomEnabled && !edits.studio.zoomSegments.isEmpty && !stageView.compareOriginal
+        zoomHudIsland.isHidden = !showHud
+        if showHud {
+            zoomHudLabel.stringValue = String(format: "%.2f× · Auto Zoom", cam.scale)
+        }
+        updateFocusReticleVisibility()
+    }
+
+    private func updateFocusReticleVisibility() {
+        let activeID = selectedZoomID ?? currentActiveZoomID()
+        let selectedSeg = activeID.flatMap { id in edits.studio.zoomSegments.first(where: { $0.id == id }) }
+        let shouldShow = activeTool == nil
+            && inspectorModel.selectedTab == .zoom
+            && selectedSeg != nil
+            && !stageView.compareOriginal
+            && player.timeControlStatus == .paused
+        stageView.showsFocusReticle = shouldShow
+        if let seg = selectedSeg {
+            stageView.focusPoint = CGPoint(x: seg.focusX, y: seg.focusY)
+        }
+    }
+
+    @objc private func toggleInspectorSidebar() {
+        inspectorVisible.toggle()
+        updateInspectorLayoutForWindowWidth()
+    }
+
+    @objc private func toggleQuickMute() {
+        guard audioTimeline.hasAudioTrack else { return }
+        var next = edits.studio
+        next.audio.isMuted.toggle()
+        applyStudioSettings(next)
+    }
+
+    @objc private func addZoomAtPlayhead() {
+        guard canEditAnnotations, duration > 0 else { return }
+        pausePlayback()
+        guard let created = RecordingAutoZoomPlanner.insertNonOverlapping(
+            at: timeline.playhead,
+            duration: duration,
+            existing: edits.studio.zoomSegments
+        ) else {
+            status.stringValue = "当前时间轴已满，请先调整或删除现有缩放段"
+            return
+        }
+        var next = edits.studio
+        next.zoomSegments.append(created)
+        next.zoomSegments.sort { $0.start < $1.start }
+        next.autoZoomEnabled = true
+        selectedZoomID = created.id
+        inspectorModel.selectedTab = .zoom
+        applyStudioSettings(next)
+        seek(to: min(duration, created.start + min(0.35, created.duration / 2)))
+    }
+
+    private func selectZoomSegment(_ id: UUID, seekToSegment: Bool) {
+        selectedZoomID = id
+        inspectorModel.selectedZoomID = id
+        inspectorModel.selectedTab = .zoom
+        zoomTimeline.selectedID = id
+        if seekToSegment, let seg = edits.studio.zoomSegments.first(where: { $0.id == id }) {
+            pausePlayback()
+            seek(to: min(duration, seg.start + min(0.35, seg.duration / 2)))
+        }
+        updateFocusReticleVisibility()
+    }
+
+    private func deleteZoomSegment(_ id: UUID) {
+        var next = edits.studio
+        next.zoomSegments.removeAll { $0.id == id }
+        if selectedZoomID == id { selectedZoomID = next.zoomSegments.first?.id }
+        applyStudioSettings(next)
+    }
+
+    @objc private func triggerSmartPrivacy() {
+        guard canEditAnnotations, duration > 0, privacyScanTask == nil, let trim = timeline.range else { return }
+        pausePlayback()
+        inspectorModel.selectedTab = .annotate
+        inspectorModel.isScanningPrivacy = true
+        inspectorModel.privacyScanStatus = "正在抽帧本地扫描敏感信息…"
+        status.stringValue = "正在本地扫描敏感信息…"
+
+        let asset = self.asset
+        privacyScanTask = Task { @MainActor [weak self] in
+            defer {
+                if let self {
+                    self.privacyScanTask = nil
+                    self.inspectorModel.isScanningPrivacy = false
+                }
+            }
+            let sampleCount = min(8, max(2, Int(ceil(trim.duration / 1.2))))
+            let step = trim.duration / Double(sampleCount)
+            let generator = AVAssetImageGenerator(asset: asset)
+            generator.appliesPreferredTrackTransform = true
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
+            let privacySettings = PrivacySettings()
+
+            var detectedMasks: [RecordingAnnotation] = []
+            for idx in 0..<sampleCount {
+                if Task.isCancelled { return }
+                let tStart = trim.start + Double(idx) * step
+                let tEnd = min(trim.end, tStart + step)
+                let tMid = min(trim.end, tStart + step * 0.5)
+                guard let cgImage = try? await generator.image(at: CMTime(seconds: tMid, preferredTimescale: 60_000)).image else { continue }
+                guard let findings = try? await PrivacyScanner.scan(cgImage, settings: privacySettings) else { continue }
+                let imgW = max(1.0, CGFloat(cgImage.width))
+                let imgH = max(1.0, CGFloat(cgImage.height))
+                guard let segRange = try? RecordingTimeRange(start: tStart, end: max(tStart + 0.05, tEnd)) else { continue }
+
+                for finding in findings where finding.isCovered {
+                    let normRect = CGRect(
+                        x: finding.bounds.minX / imgW,
+                        y: finding.bounds.minY / imgH,
+                        width: finding.bounds.width / imgW,
+                        height: finding.bounds.height / imgH
+                    )
+                    // 如果与上一个时间段相同位置的隐私框重合，直接延长其结束时间
+                    if let mergeIdx = detectedMasks.lastIndex(where: { existing in
+                        abs(existing.range.end - segRange.start) <= 0.12 &&
+                        abs(existing.startPoint.x - normRect.minX) < 0.04 &&
+                        abs(existing.startPoint.y - normRect.minY) < 0.04 &&
+                        abs(existing.endPoint.x - normRect.maxX) < 0.04 &&
+                        abs(existing.endPoint.y - normRect.maxY) < 0.04
+                    }), let merged = try? RecordingTimeRange(start: detectedMasks[mergeIdx].range.start, end: segRange.end) {
+                        detectedMasks[mergeIdx].range = merged
+                    } else {
+                        detectedMasks.append(RecordingAnnotation(
+                            kind: .mask,
+                            startPoint: CGPoint(x: normRect.minX, y: normRect.minY),
+                            endPoint: CGPoint(x: normRect.maxX, y: normRect.maxY),
+                            text: finding.label,
+                            range: segRange,
+                            style: .defaults(for: .mask)
+                        ))
+                    }
+                }
+            }
+
+            guard let self, !self.closed, !Task.isCancelled else { return }
+            if detectedMasks.isEmpty {
+                self.inspectorModel.privacyScanStatus = "未检测到需要打码的敏感信息"
+                self.status.stringValue = "智能脱敏完成：未发现敏感信息"
+            } else {
+                self.applyAnnotations(self.edits.annotations + detectedMasks, selectedID: detectedMasks.first?.id)
+                self.inspectorModel.privacyScanStatus = "已自动添加 \(detectedMasks.count) 处隐私遮罩"
+                self.status.stringValue = "智能脱敏完成：已添加 \(detectedMasks.count) 处隐私遮罩"
+            }
+        }
     }
 
     // MARK: - 格式切换 & GIF 倍速/规格 & 拖出发送
@@ -647,7 +1087,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             let format = exportFormat
             let sourceURL = videoURL
             let activeAnnotations = annotations(in: range)
-            let isFullUntouched = activeAnnotations.isEmpty && range.start == 0 && range.end == duration
+            let studioSettings = edits.studio
+            let isFullUntouched = activeAnnotations.isEmpty && studioSettings.isIdentity && range.start == 0 && range.end == duration
             let cachedMP4 = trimmedURL
             let cachedGIF = gifURL
             let fps = gifFPS
@@ -673,7 +1114,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                             maximumPixelDimension: size == 0 ? nil : size,
                             playbackSpeed: speed,
                             timeRange: range,
-                            annotations: activeAnnotations
+                            annotations: activeAnnotations,
+                            studio: studioSettings
                         )
                     }
                 )
@@ -697,7 +1139,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                             videoURL: sourceURL,
                             to: destination,
                             range: range,
-                            annotations: activeAnnotations
+                            annotations: activeAnnotations,
+                            studio: studioSettings
                         )
                     }
                 )
@@ -735,7 +1178,10 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             self?.selectAnnotation(id, seek: false)
             self?.editAnnotationText()
         }
-        annotationTimeline.onSelect = { [weak self] id in self?.selectAnnotation(id, seek: true) }
+        annotationTimeline.onSelect = { [weak self] id in
+            self?.inspectorModel.selectedTab = .annotate
+            self?.selectAnnotation(id, seek: true)
+        }
         annotationTimeline.onSeek = { [weak self] time, interactive in
             self?.scrub(.playhead, to: time, interactive: interactive)
         }
@@ -1008,6 +1454,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private func refreshAnnotations() {
         annotationTimeline.annotations = edits.annotations
         annotationTimeline.selectedID = selectedAnnotationID
+        inspectorModel.annotations = edits.annotations
+        inspectorModel.selectedAnnotationID = selectedAnnotationID
         let current = selectedAnnotation
         annotationInspectorIsland.isHidden = current == nil
         if let current {
@@ -1199,6 +1647,9 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 if let result = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 60_000)),
                    !closed, !Task.isCancelled {
                     timeline.thumbnails[index] = result.image
+                    if index == 0, stageView.blurPosterImage == nil {
+                        stageView.blurPosterImage = result.image
+                    }
                 }
             }
         } onCancel: {
@@ -1226,6 +1677,10 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         closed = true
         loadTask?.cancel()
         loadTask = nil
+        waveformTask?.cancel()
+        waveformTask = nil
+        privacyScanTask?.cancel()
+        privacyScanTask = nil
         annotationUndo.removeAllActions()
         exportTask?.cancel()
         exportTask = nil
@@ -1283,13 +1738,17 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         playButton.updateContent(title: "", symbol: playing ? "pause.fill" : "play.fill")
         playButton.setAccessibilityLabel(label)
         refreshAnnotationSelectionOutline()
+        updateFocusReticleVisibility()
     }
 
     private func updatePlaybackTime(_ time: TimeInterval) {
         guard !closed, time.isFinite else { return }
         timeline.playhead = time
+        zoomTimeline.playhead = time
         annotationTimeline.playhead = time
+        audioTimeline.playhead = time
         timeLabel.stringValue = "\(timestamp(time)) / \(timestamp(duration))"
+        updateLiveCameraPreview(at: time)
         refreshAnnotationSelectionOutline()
     }
 
@@ -1401,7 +1860,9 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         guard timeline.range != range else { return }
         timeline.range = range
         edits.trimRange = range
+        zoomTimeline.trimRange = range
         annotationTimeline.trimRange = range
+        audioTimeline.trimRange = range
         window.invalidateCursorRects(for: timeline)
         player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: range.end, preferredTimescale: 60_000)
         let isFull = range.start == 0 && range.end == duration
@@ -1447,7 +1908,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         guard canOutput, window.makeFirstResponder(nil), let range = timeline.range else { return }
         dismissStyleEditor()
         let annotations = annotations(in: range)
-        if annotations.isEmpty, range.start == 0, range.end == duration {
+        let studio = edits.studio
+        if annotations.isEmpty, studio.isIdentity, range.start == 0, range.end == duration {
             useFile(videoURL, type: .mpeg4Movie, save: save)
             return
         }
@@ -1459,11 +1921,11 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         let current = UUID()
         exportID = current
         setExporting(true, indeterminate: true)
-        status.stringValue = "正在生成视频片段…"
+        status.stringValue = studio.isIdentity ? "正在生成视频片段…" : "正在渲染成片视频…"
         exportTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                try await VideoTrimmer.export(videoURL: videoURL, to: destination, range: range, annotations: annotations)
+                try await VideoTrimmer.export(videoURL: videoURL, to: destination, range: range, annotations: annotations, studio: studio)
                 try Task.checkCancellation()
                 guard !closed, exportID == current else { return }
                 trimmedURL = destination
@@ -1477,6 +1939,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         guard canOutput, window.makeFirstResponder(nil), let range = timeline.range else { return }
         dismissStyleEditor()
         let annotations = annotations(in: range)
+        let studio = edits.studio
         if let gifURL, FileManager.default.fileExists(atPath: gifURL.path) {
             useFile(gifURL, type: .gif, save: save)
             return
@@ -1498,6 +1961,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                     playbackSpeed: speed,
                     timeRange: range,
                     annotations: annotations,
+                    studio: studio,
                     progress: { [weak self] value in
                         Task { @MainActor in
                             guard let self, self.exportID == current, !self.closed else { return }
@@ -1539,6 +2003,11 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         playButton.isEnabled = duration > 0
         resetButton.isEnabled = !exporting && (timeline.range.map { $0.start > 0 || $0.end < duration } ?? false)
         timeline.isEnabled = !exporting && duration > 0
+        zoomTimeline.isEnabled = !exporting && duration > 0
+        audioTimeline.isEnabled = !exporting && duration > 0
+        quickAddZoomButton.isEnabled = !exporting && duration > 0
+        quickPrivacyButton.isEnabled = !exporting && duration > 0
+        quickZoomTrackAddButton.isEnabled = !exporting && duration > 0
         updateAnnotationAvailability(enabled: !exporting && duration > 0)
         cancelButton.isHidden = !exporting || isSaving
         progress.isHidden = !exporting
@@ -1642,5 +2111,83 @@ private final class RecordingPreviewWindow: NSPanel {
             }
         }
         super.keyDown(with: event)
+    }
+}
+
+/// 按住对比原片浮标按钮（按下实时切回无画框/无缩放原片，松开恢复成片视图）。
+@MainActor
+private final class HoldCompareButton: NSView {
+    var onHoldChanged: ((Bool) -> Void)?
+    private let label = NSTextField(labelWithString: "按住对比原片")
+    private let icon = NSImageView()
+    private var isDark = true
+    private var isHolding = false { didSet { updateStyle() } }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 12
+        layer?.borderWidth = 1
+
+        if let img = NSImage(systemSymbolName: "rectangle.on.rectangle.angled", accessibilityDescription: "按住对比原片") {
+            icon.image = img
+            icon.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
+        }
+        label.font = .systemFont(ofSize: 10.5, weight: .semibold)
+        let stack = NSStackView(views: [icon, label])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 9),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -9),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        toolTip = "按住临时查看无画框、无缩放的原始录制画面"
+        setAccessibilityLabel("按住对比原片")
+        updateStyle()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(isDark: Bool) {
+        self.isDark = isDark
+        updateStyle()
+    }
+
+    private func updateStyle() {
+        let bg: NSColor
+        let fg: NSColor
+        if isHolding {
+            bg = NSColor(srgbRed: 0.14, green: 0.45, blue: 0.96, alpha: 0.92)
+            fg = .white
+        } else {
+            bg = isDark ? NSColor(srgbRed: 0.10, green: 0.12, blue: 0.18, alpha: 0.78) : NSColor.white.withAlphaComponent(0.86)
+            fg = isDark ? .white : NSColor(srgbRed: 0.12, green: 0.16, blue: 0.24, alpha: 1)
+        }
+        layer?.backgroundColor = bg.cgColor
+        layer?.borderColor = (isDark ? NSColor.white.withAlphaComponent(0.20) : NSColor.black.withAlphaComponent(0.10)).cgColor
+        label.textColor = fg
+        icon.contentTintColor = fg
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        isHolding = true
+        onHoldChanged?(true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        isHolding = false
+        onHoldChanged?(false)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHolding {
+            isHolding = false
+            onHoldChanged?(false)
+        }
     }
 }

@@ -59,6 +59,7 @@ public enum GifExporter {
         playbackSpeed: Double = 1.0,
         timeRange: RecordingTimeRange? = nil,
         annotations: [RecordingAnnotation] = [],
+        studio: RecordingStudioSettings = .raw,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws {
         try validate(interval: sampleInterval, loopCount: loopCount)
@@ -109,8 +110,16 @@ public enum GifExporter {
                 }
                 try Task.checkCancellation()
                 try autoreleasepool {
-                    let active = annotations.filter { RecordingAnnotationRenderer.isActive($0, at: seconds) }
-                    let rendered = try RecordingAnnotationRenderer.render(active, over: image)
+                    var rendered: CGImage
+                    if studio.isVideoIdentity {
+                        let active = annotations.filter { RecordingAnnotationRenderer.isActive($0, at: seconds) }
+                        rendered = try RecordingAnnotationRenderer.render(active, over: image)
+                    } else {
+                        rendered = try RecordingStudioRenderer.renderFrame(image, at: seconds, settings: studio, annotations: annotations)
+                        if let maxDim = maximumPixelDimension, max(rendered.width, rendered.height) > maxDim {
+                            rendered = Self.downscale(rendered, maxDimension: maxDim)
+                        }
+                    }
                     let next = index + 1 < samples.count ? samples[index + 1] : endTime
                     writer.append(rendered,
                                   start: (seconds - startTime) / playbackSpeed,
@@ -142,6 +151,27 @@ public enum GifExporter {
         // GIF 的延迟与循环字段均为 16 位；延迟以百分之一秒存储。
         guard interval.isFinite, interval > 0, interval <= 655.35,
               (0...65535).contains(loopCount) else { throw GIFExportError.invalidParameters }
+    }
+
+    private static func downscale(_ image: CGImage, maxDimension: Int) -> CGImage {
+        let w = CGFloat(image.width), h = CGFloat(image.height)
+        let longest = max(w, h)
+        guard longest > CGFloat(maxDimension), longest > 0 else { return image }
+        let ratio = CGFloat(maxDimension) / longest
+        let outW = max(2, Int((w * ratio).rounded()))
+        let outH = max(2, Int((h * ratio).rounded()))
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return image }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        return ctx.makeImage() ?? image
     }
 
     private final class Writer {

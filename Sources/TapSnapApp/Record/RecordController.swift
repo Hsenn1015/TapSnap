@@ -252,6 +252,7 @@ final class RecordController {
             model.busyText = "正在结束…"
             model.stopTimer()
             do {
+                let capturedClicks = recording.recordedClicks
                 let url = try await recording.finish()
                 guard token == current, session === recording else { return }
                 let screen = barWindow?.screen
@@ -261,7 +262,7 @@ final class RecordController {
                     return
                 }
                 lastRecordingURL = url
-                lastRecordingEdits = RecordingPreviewEdits()
+                lastRecordingEdits = RecordingPreviewEdits(clickSamples: capturedClicks)
                 showPreview(videoURL: url, on: screen)
             } catch {
                 guard token == current else { return }

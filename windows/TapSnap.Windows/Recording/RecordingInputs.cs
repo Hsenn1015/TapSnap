@@ -99,6 +99,8 @@ internal sealed class RecordingInputOverlay : IDisposable
     private string? keyCaption;
     private TimeSpan keyTime;
     private readonly List<ActiveClick> activeClicks = [];
+    private readonly List<RecordingClickSample> recordedClicks = [];
+    public IReadOnlyList<RecordingClickSample> RecordedClicks => recordedClicks;
     private readonly HashSet<int> pressed = [];
     private bool leftDown;
     private bool rightDown;
@@ -134,18 +136,32 @@ internal sealed class RecordingInputOverlay : IDisposable
         var cursorPosition = Desktop.Cursor;
         Point pointer = new(cursorPosition.X - screen.X, cursorPosition.Y - screen.Y);
         bool inside = screen.Contains(cursorPosition);
-        if (clicks)
+        // 始终轻量记录鼠标点击坐标与时刻供成片工作台自动缩放镜头聚类（不记录任何键盘输入）。
         {
             bool lDown = IsDown(1);
             bool rDown = IsDown(2);
             if (lDown && !leftDown && inside)
             {
-                bool dbl = (time - lastLeftClick).TotalMilliseconds < 300;
-                lastLeftClick = time;
-                activeClicks.Add(new(pointer, time, false, dbl ? 2 : 1));
+                if (screen.Width > 0 && screen.Height > 0)
+                    recordedClicks.Add(new RecordingClickSample(time.TotalSeconds,
+                        Math.Clamp(pointer.X / screen.Width, 0, 1),
+                        Math.Clamp(pointer.Y / screen.Height, 0, 1)));
+                if (clicks)
+                {
+                    bool dbl = (time - lastLeftClick).TotalMilliseconds < 300;
+                    lastLeftClick = time;
+                    activeClicks.Add(new(pointer, time, false, dbl ? 2 : 1));
+                }
             }
             if (rDown && !rightDown && inside)
-                activeClicks.Add(new(pointer, time, true, 1));
+            {
+                if (screen.Width > 0 && screen.Height > 0)
+                    recordedClicks.Add(new RecordingClickSample(time.TotalSeconds,
+                        Math.Clamp(pointer.X / screen.Width, 0, 1),
+                        Math.Clamp(pointer.Y / screen.Height, 0, 1)));
+                if (clicks)
+                    activeClicks.Add(new(pointer, time, true, 1));
+            }
             leftDown = lDown;
             rightDown = rDown;
         }

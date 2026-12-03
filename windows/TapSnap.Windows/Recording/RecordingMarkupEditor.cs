@@ -236,6 +236,18 @@ internal sealed class RecordingMarkupEditor : FrameworkElement
         if (IsMouseCaptured) ReleaseMouseCapture();
         if (Selection >= 0) Change(Items.Where((_, i) => i != Selection).ToArray(), -1);
     }
+    internal void DeleteAt(int index)
+    {
+        if (index < 0 || index >= Items.Length) return;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        Change(Items.Where((_, i) => i != index).ToArray(), -1);
+    }
+    internal void AddMarks(RecordingMark[] added)
+    {
+        if (added.Length == 0) return;
+        int firstNew = Items.Length;
+        Change(Items.Concat(added).ToArray(), firstNew);
+    }
     private void Replace(RecordingMark mark)
     {
         if (mark == Items[Selection]) return;
