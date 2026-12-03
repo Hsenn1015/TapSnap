@@ -218,7 +218,16 @@ internal sealed class AnnotationSurface : FrameworkElement
 
         var primaryRect = new Rect(sepX + 2 * inv, pillRect.Top, btnW, pillH);
         var secondaryRect = new Rect(primaryRect.Right, pillRect.Top, btnW, pillH);
-        var primaryFt = new FormattedText(primaryText, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 10.5 * inv, fgBrush, 1.0);
+        bool isPeekingThis = maskIndex >= 0 && maskIndex == PeekingMask;
+        if (isPeekingThis)
+        {
+            var activeBox = primaryRect;
+            activeBox.Inflate(-1 * inv, -2.5 * inv);
+            context.DrawRoundedRectangle(AnnotationDrawing.Brush(Color.FromRgb(14, 165, 233), 0.22), null,
+                activeBox, activeBox.Height / 2, activeBox.Height / 2);
+        }
+        var primaryBrush = isPeekingThis ? AnnotationDrawing.Brush(Color.FromRgb(2, 132, 199)) : fgBrush;
+        var primaryFt = new FormattedText(primaryText, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 10.5 * inv, primaryBrush, 1.0);
         var secondaryFt = new FormattedText(secondaryText, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight, typeface, 11.5 * inv,
             AnnotationDrawing.Brush(textColor, 0.85), 1.0);
         context.DrawText(primaryFt, new Point(primaryRect.X + (primaryRect.Width - primaryFt.Width) / 2,

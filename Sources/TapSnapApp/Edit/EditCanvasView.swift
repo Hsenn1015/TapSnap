@@ -333,6 +333,8 @@ final class EditItemLayerView: NSView {
     private var hoverPoint: CGPoint?
     private var hoveredMaskID: UUID?
     private var peekingMaskID: UUID?
+    private var peekPressStart: Date?
+    private var peekWasActiveOnDown = false
     private var badgeRevealUntil: Date?
     private var badgeRevealTimer: Timer?
     private var activeBadgeTargets: [BadgeHitTarget] = []
@@ -552,11 +554,14 @@ final class EditItemLayerView: NSView {
         if let action = badgeAction(at: point) {
             switch action {
             case .peekMask(let id):
-                peekingMaskID = id
+                peekWasActiveOnDown = (peekingMaskID == id)
+                peekPressStart = Date()
+                peekingMaskID = peekWasActiveOnDown ? nil : id
                 mode = .peekingMask
                 needsDisplay = true
                 return
             case .releaseMask(let id):
+                if peekingMaskID == id { peekingMaskID = nil }
                 if let item = controller.document.items.first(where: { $0.id == id }) {
                     controller.remove(item)
                 }
@@ -564,14 +569,20 @@ final class EditItemLayerView: NSView {
                 needsDisplay = true
                 return
             case .approveSuggestion(let id):
+                peekingMaskID = nil
                 controller.applyPrivacySuggestion(id)
                 needsDisplay = true
                 return
             case .ignoreSuggestion(let id):
+                peekingMaskID = nil
                 controller.ignorePrivacySuggestion(id)
                 needsDisplay = true
                 return
             }
+        }
+        if peekingMaskID != nil {
+            peekingMaskID = nil
+            needsDisplay = true
         }
 
         if controller.isCropping {
@@ -684,9 +695,18 @@ final class EditItemLayerView: NSView {
 
     override func mouseUp(with event: NSEvent) {
         guard let controller else { return }
+        let currentMode = mode
         defer {
             mode = .idle
-            peekingMaskID = nil
+            if case .peekingMask = currentMode {
+                let heldDuration = peekPressStart.map { Date().timeIntervalSince($0) } ?? 0
+                // 点按切换透视开关；长按 (>= 0.28s) 则松手立即恢复遮罩。
+                if !peekWasActiveOnDown && heldDuration >= 0.28 {
+                    peekingMaskID = nil
+                }
+                peekPressStart = nil
+                peekWasActiveOnDown = false
+            }
             sketchPoints = []
             needsDisplay = true
             updateInteractionState()
@@ -1076,7 +1096,18 @@ final class EditItemLayerView: NSView {
         let primaryRect = CGRect(x: sepX + 2 * inv, y: pillRect.minY, width: btnW, height: pillHeight)
         let secondaryRect = CGRect(x: primaryRect.maxX, y: pillRect.minY, width: btnW, height: pillHeight)
 
-        let primaryAttr = AnnotateDrawing.attributedText(primaryText, fontSize: 10.5 * inv, color: textColor.cgColor)
+        let isPeekingThis = maskID != nil && maskID == peekingMaskID
+        if isPeekingThis {
+            let activeBox = primaryRect.insetBy(dx: 1 * inv, dy: 2.5 * inv)
+            let activePath = CGPath(roundedRect: activeBox, cornerWidth: activeBox.height / 2,
+                                    cornerHeight: activeBox.height / 2, transform: nil)
+            context.setFillColor(NSColor.systemBlue.withAlphaComponent(0.22).cgColor)
+            context.addPath(activePath)
+            context.fillPath()
+        }
+
+        let primaryColor = isPeekingThis ? NSColor.systemBlue : textColor
+        let primaryAttr = AnnotateDrawing.attributedText(primaryText, fontSize: 10.5 * inv, color: primaryColor.cgColor)
         let secondaryAttr = AnnotateDrawing.attributedText(secondaryText, fontSize: 11.5 * inv, color: textColor.withAlphaComponent(0.85).cgColor)
         AnnotateDrawing.drawCentered(primaryAttr, in: primaryRect, context: context)
         AnnotateDrawing.drawCentered(secondaryAttr, in: secondaryRect, context: context)

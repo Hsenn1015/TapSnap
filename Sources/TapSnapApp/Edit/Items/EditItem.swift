@@ -268,7 +268,7 @@ final class EditDocument {
         let excluded = masks.map { $0.pixelBounds(scale: scale) }
         let outset = PrivacyMask.feather + 1 / scale
         let privacyArea = dirtyRect?.insetBy(dx: -outset, dy: -outset)
-        for item in masks where privacyArea?.intersects(item.bounds) ?? true {
+        for item in masks where item.id != excludedID && (privacyArea?.intersects(item.bounds) ?? true) {
             item.prepareBackground(source: baseImage, scale: scale, excluding: excluded)
             item.draw(in: context, scale: scale)
         }

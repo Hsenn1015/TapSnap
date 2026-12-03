@@ -58,6 +58,9 @@ public sealed partial class EditorWindow : Window
     private DateTime? badgeRevealUntil;
     private int hoveredMaskIndex = -1;
     private int peekingMaskIndex = -1;
+    private DateTime? peekPressStart;
+    private bool peekWasActiveOnDown;
+    private bool isPeekHolding;
     private Action<Dictionary<string, SavedToolStyle>>? saveToolStyles;
     private bool toolStylesDirty;
     private readonly Dictionary<AnnotationTool, AnnotationStyle> styles = new();
@@ -255,9 +258,13 @@ public sealed partial class EditorWindow : Window
         };
         canvas.LostMouseCapture += (_, _) =>
         {
-            if (peekingMaskIndex >= 0)
+            if (isPeekHolding)
             {
-                peekingMaskIndex = -1;
+                isPeekHolding = false;
+                if (!peekWasActiveOnDown && peekPressStart is DateTime started && (DateTime.UtcNow - started).TotalSeconds >= 0.28)
+                    peekingMaskIndex = -1;
+                peekPressStart = null;
+                peekWasActiveOnDown = false;
                 RefreshSurface();
             }
             if (start is not null)
@@ -923,12 +930,17 @@ public sealed partial class EditorWindow : Window
             switch (badgeAction.Kind)
             {
                 case PrivacyBadgeActionKind.PeekMask when badgeAction.MaskIndex >= 0 && badgeAction.MaskIndex < items.Count:
-                    peekingMaskIndex = badgeAction.MaskIndex;
+                    peekWasActiveOnDown = peekingMaskIndex == badgeAction.MaskIndex;
+                    peekPressStart = DateTime.UtcNow;
+                    peekingMaskIndex = peekWasActiveOnDown ? -1 : badgeAction.MaskIndex;
+                    isPeekHolding = true;
                     canvas.CaptureMouse();
                     RefreshSurface();
                     args.Handled = true;
                     return;
                 case PrivacyBadgeActionKind.ReleaseMask when badgeAction.MaskIndex >= 0 && badgeAction.MaskIndex < items.Count:
+                    if (peekingMaskIndex == badgeAction.MaskIndex) peekingMaskIndex = -1;
+                    else if (peekingMaskIndex > badgeAction.MaskIndex) peekingMaskIndex--;
                     Remember();
                     items.RemoveAt(badgeAction.MaskIndex);
                     if (selected == badgeAction.MaskIndex) selected = -1;
@@ -939,11 +951,13 @@ public sealed partial class EditorWindow : Window
                     return;
                 case PrivacyBadgeActionKind.ApproveCandidate when badgeAction.CandidateId is Guid cid &&
                     candidates.FirstOrDefault(c => c.Id == cid) is PendingRedaction approveTarget:
+                    peekingMaskIndex = -1;
                     ApplyCandidate(approveTarget);
                     args.Handled = true;
                     return;
                 case PrivacyBadgeActionKind.IgnoreCandidate when badgeAction.CandidateId is Guid iid &&
                     candidates.FirstOrDefault(c => c.Id == iid) is PendingRedaction ignoreTarget:
+                    peekingMaskIndex = -1;
                     Remember();
                     candidates.Remove(ignoreTarget);
                     knownPrivacyBounds.Add(ignoreTarget.Bounds);
@@ -953,6 +967,11 @@ public sealed partial class EditorWindow : Window
                     args.Handled = true;
                     return;
             }
+        }
+        if (peekingMaskIndex >= 0)
+        {
+            peekingMaskIndex = -1;
+            RefreshSurface();
         }
 
         if (tool == AnnotationTool.Privacy)
@@ -1087,9 +1106,15 @@ public sealed partial class EditorWindow : Window
 
     private void CanvasUp(object sender, MouseButtonEventArgs args)
     {
-        if (peekingMaskIndex >= 0)
+        if (isPeekHolding)
         {
-            peekingMaskIndex = -1;
+            isPeekHolding = false;
+            double held = peekPressStart is DateTime started ? (DateTime.UtcNow - started).TotalSeconds : 0;
+            // 点按切换透视开关；长按 (>= 0.28s) 则松手立即恢复遮罩。
+            if (!peekWasActiveOnDown && held >= 0.28)
+                peekingMaskIndex = -1;
+            peekPressStart = null;
+            peekWasActiveOnDown = false;
             canvas.ReleaseMouseCapture();
             RefreshSurface();
             return;

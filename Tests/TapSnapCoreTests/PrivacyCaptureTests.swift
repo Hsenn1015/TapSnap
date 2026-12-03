@@ -407,6 +407,26 @@ final class PrivacyCaptureTests: XCTestCase {
         }
     }
 
+    func testDrawItemsExcludingPrivacyMaskAllowsPeekWithoutAffectingExport() throws {
+        let base = try textImage(width: 120, height: 80, rows: [])
+        let doc = EditDocument(baseImage: base, scale: 1)
+        let mask = PrivacyMaskItem(bounds: CGRect(x: 20, y: 20, width: 60, height: 30),
+                                   appearance: .init(style: .solid, rgb: 0), label: PrivacyRule.token.title)
+        doc.append(mask)
+
+        let previewCtx = try XCTUnwrap(CGContext(data: nil, width: 120, height: 80, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        previewCtx.draw(base, in: CGRect(x: 0, y: 0, width: 120, height: 80))
+        previewCtx.translateBy(x: 0, y: 80)
+        previewCtx.scaleBy(x: 1, y: -1)
+        doc.drawItems(in: previewCtx, excluding: mask.id)
+        let peeked = try XCTUnwrap(previewCtx.makeImage())
+        XCTAssertEqual(try pixel(peeked, x: 50, y: 35), [255, 255, 255, 255], "Peeking must hide the excluded privacy mask in preview")
+
+        let exported = try doc.render()
+        XCTAssertEqual(try pixel(exported, x: 50, y: 35), [0, 0, 0, 255], "Export must always keep the privacy mask applied")
+    }
+
     func testLegacyMosaicDefaultMigratesOnceAndCanBeSelectedAgain() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

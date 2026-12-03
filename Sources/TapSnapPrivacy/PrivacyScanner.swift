@@ -58,6 +58,17 @@ struct PrivacyTextLocation {
         } else if fragment == nil || fragment?.isEmpty == true || (fragment.map { !$0.intersects(line.rect) } ?? true) {
             fragment = proportional
         }
+        if var box = fragment, !box.isEmpty, box.intersects(line.rect) {
+            let totalUnits = line.normalized.utf16.count
+            // Vision's boundingBox(for:) can truncate before spaces/semicolons on long Cookie/Address lines.
+            if match.range.location == 0, box.minX > line.rect.minX + 4 {
+                box = CGRect(x: line.rect.minX, y: box.minY, width: box.maxX - line.rect.minX, height: box.height)
+            }
+            if NSMaxRange(match.range) == totalUnits, box.maxX < line.rect.maxX - 4 {
+                box = CGRect(x: box.minX, y: box.minY, width: line.rect.maxX - box.minX, height: box.height)
+            }
+            fragment = box
+        }
         let rect = PrivacyScanner.coverageRect(fragment: fragment, line: line.rect, inside: imageBounds)
         return PrivacyFinding(label: match.label, bounds: rect, isCovered: match.covered)
     }
