@@ -47,7 +47,7 @@ ARM64 版使用 `win-arm64`，并输出到单独目录。
 
 ## 可选本机组件
 
-- GitHub 发布包随附简体中文和英语 OCR 字库。x64 版提供本地 Tesseract 后备。ARM64 便携版如需 Tesseract，可把本机 `tesseract.exe` 加到 `PATH`，或用 `TAPSNAP_TESSERACT` 指定完整路径。字库来自 Tesseract tessdata_fast 4.1.0，并按安装脚本中的 SHA-256 核对。
+- GitHub 发布包（x64 与 ARM64）默认内置 PP-OCRv5 本机高精度离线文字识别模型（基于 RapidOcrNet + ONNX Runtime），支持简体/繁体中文、英文、数字及暗色界面截图，首次识别按需加载、空闲自动释放内存；同时保留 Windows 系统原生 OCR 与 Tesseract（tessdata_fast 4.1.0）作为后备引擎，可在「识别设置」切换。本地源码开发构建若需安装中文高精度模型，可运行 `windows/TapSnap.Windows/Recognition/Install-RapidOcrModels.ps1` 或在「识别设置」一键下载（带 SHA-256 校验）。
 - 在「本机翻译设置」可独立配置和试译本机 OpenAI 兼容模型。隐私补查支持本机或远程模型，远程模式先提示并过滤文字规则命中的内容。API Key 按服务地址通过 Windows DPAPI 保存在当前用户目录。
 - 本地公式识别需 Python 3.12、WebView2 Runtime，并运行产物目录中的 `Recognition\Install-Formula.ps1` 安装和校验模型。模型安装后在本机识别。
 - HEIC 导出需要 Windows HEIF 图像扩展和支持编码的 HEVC 编解码器。WebP、AVIF 随包提供编码支持。

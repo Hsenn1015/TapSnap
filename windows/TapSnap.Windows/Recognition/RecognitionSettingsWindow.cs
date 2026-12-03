@@ -20,6 +20,16 @@ internal sealed class RecognitionSettingsWindow : Window
     private readonly StackPanel customEntries = new();
     private readonly List<CustomEntry> customs = new();
     private readonly CheckBox scan = new() { Content = "截图后自动检查" };
+    private readonly ComboBox ocrEngine = new()
+    {
+        ItemsSource = new[]
+        {
+            "自动（优先 PP-OCRv5 高精度）",
+            "PP-OCRv5（本机高精度离线模型）",
+            "Windows 系统原生 OCR",
+            "Tesseract（轻量兜底）"
+        }
+    };
     private readonly TextBox language = new();
     private readonly CheckBox copyOcr = new() { Content = "文字识别后自动复制" };
     private readonly CheckBox collapseOcr = new() { Content = "复制时用空格替换换行" };
@@ -490,8 +500,55 @@ internal sealed class RecognitionSettingsWindow : Window
     private StackPanel ModelSettings()
     {
         var stack = new StackPanel { Margin = new Thickness(12) };
+        ocrEngine.SelectedIndex = (int)original.OcrEngine is >= 0 and <= 3 ? (int)original.OcrEngine : 0;
+        ocrEngine.ToolTip = "自动模式优先使用内置 PP-OCRv5 高精度离线模型，缺失或异常时自动回退系统 OCR";
+        stack.Children.Add(Row("本机 OCR 引擎", ocrEngine));
+
+        var ocrStatusText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
+        ocrStatusText.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+        var downloadModel = Button("下载中文模型");
+        downloadModel.Margin = new Thickness(8, 0, 0, 0);
+        void RefreshOcrModelStatus()
+        {
+            var modelStatus = RapidOcrService.GetChineseModelStatus();
+            ocrStatusText.Text = modelStatus.Summary;
+            downloadModel.Visibility = modelStatus.Ready ? Visibility.Collapsed : Visibility.Visible;
+        }
+        RefreshOcrModelStatus();
+        downloadModel.Click += async (_, _) =>
+        {
+            downloadModel.IsEnabled = false;
+            ocrStatusText.Text = "正在下载 PP-OCRv5 中文高精度模型（约 16 MB）…";
+            var progress = new Progress<(string FileName, double Fraction)>(p =>
+            {
+                int percent = (int)Math.Round(Math.Clamp(p.Fraction, 0, 1) * 100);
+                ocrStatusText.Text = $"正在下载 {p.FileName}（{percent}%）…";
+            });
+            try
+            {
+                await RapidOcrService.DownloadChineseModelsAsync(progress, lifetime.Token);
+                RefreshOcrModelStatus();
+                status.Text = "PP-OCRv5 中文高精度模型已就绪";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                ocrStatusText.Text = $"下载失败：{error.Message}";
+                status.Text = "PP-OCRv5 模型下载失败";
+            }
+            finally
+            {
+                downloadModel.IsEnabled = true;
+            }
+        };
+        var ocrModelRow = new DockPanel();
+        DockPanel.SetDock(downloadModel, Dock.Right);
+        ocrModelRow.Children.Add(downloadModel);
+        ocrModelRow.Children.Add(ocrStatusText);
+        stack.Children.Add(Row("高精度模型状态", ocrModelRow));
+
         language.Text = original.OcrLanguages;
-        language.ToolTip = "留空自动选择。Windows 语言如 zh-CN、en-US，Tesseract 语言如 chi_sim+eng";
+        language.ToolTip = "留空自动识别中英文。纯英文可填 en；Windows 语言如 zh-CN、en-US；Tesseract 语言如 chi_sim+eng";
         stack.Children.Add(Row("本机 OCR 语言", language));
         copyOcr.IsChecked = original.OcrAutoCopy;
         collapseOcr.IsChecked = original.OcrCollapseNewlines;
@@ -612,6 +669,7 @@ internal sealed class RecognitionSettingsWindow : Window
             var settings = new RecognitionSettings
             {
                 ScanAutomatically = scan.IsChecked == true,
+                OcrEngine = ocrEngine.SelectedIndex is >= 0 and <= 3 ? (OcrEngineMode)ocrEngine.SelectedIndex : OcrEngineMode.Auto,
                 OcrLanguages = language.Text.Trim(),
                 OcrAutoCopy = copyOcr.IsChecked == true,
                 OcrCollapseNewlines = collapseOcr.IsChecked == true,

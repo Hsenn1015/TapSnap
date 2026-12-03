@@ -11,6 +11,7 @@ using System.Drawing;
 namespace TapSnap.Windows;
 
 internal enum PrivacyRuleMode { Automatic, Review, Off }
+internal enum OcrEngineMode { Auto, RapidOcr, WindowsOcr, Tesseract }
 internal enum PrivacyRuleKind
 {
     Mobile, Landline, Identity, BankCard, Email, Name, EmployeeId, Address,
@@ -25,6 +26,7 @@ internal sealed record PrivacyRuleDefinition(PrivacyRuleKind Kind, string Label,
 internal sealed class RecognitionSettings
 {
     public bool ScanAutomatically { get; set; }
+    public OcrEngineMode OcrEngine { get; set; } = OcrEngineMode.Auto;
     public string OcrLanguages { get; set; } = "";
     public bool OcrAutoCopy { get; set; } = true;
     public bool OcrCollapseNewlines { get; set; }
@@ -60,12 +62,20 @@ internal sealed record RecognizedLine(string Text, RectangleF Bounds, IReadOnlyL
 
     public RectangleF BoundsFor(int index, int length)
     {
+        if (length <= 0 || Text.Length == 0)
+            return RectangleF.Empty;
+
         RectangleF bounds = RectangleF.Empty;
-        int wordStart = 0;
+        int cursor = 0;
         for (int position = 0; position < Words.Count; position++)
         {
             var word = Words[position];
-            if (position > 0 && NeedsSpace(Words[position - 1], word)) wordStart++;
+            if (word.Text.Length == 0 || word.Bounds.IsEmpty)
+                continue;
+            int found = Text.IndexOf(word.Text, cursor, StringComparison.Ordinal);
+            if (found < 0)
+                continue;
+            int wordStart = found;
             int wordEnd = wordStart + word.Text.Length;
             int start = Math.Max(wordStart, index);
             int end = Math.Min(wordEnd, index + length);
@@ -76,7 +86,18 @@ internal sealed record RecognizedLine(string Text, RectangleF Bounds, IReadOnlyL
                                           (end - start) * unit, word.Bounds.Height);
                 bounds = bounds.IsEmpty ? part : RectangleF.Union(bounds, part);
             }
-            wordStart = wordEnd;
+            cursor = wordEnd;
+        }
+        if (bounds.IsEmpty && !Bounds.IsEmpty)
+        {
+            int clampedStart = Math.Clamp(index, 0, Text.Length);
+            int clampedEnd = Math.Clamp(index + length, clampedStart, Text.Length);
+            if (clampedEnd > clampedStart)
+            {
+                float unit = Bounds.Width / Text.Length;
+                return new RectangleF(Bounds.X + clampedStart * unit, Bounds.Y,
+                    (clampedEnd - clampedStart) * unit, Bounds.Height);
+            }
         }
         return bounds;
     }

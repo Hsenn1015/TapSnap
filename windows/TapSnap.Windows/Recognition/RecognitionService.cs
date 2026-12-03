@@ -33,7 +33,7 @@ public static class RecognitionService
     private static TextRecognitionWindow? textWindow;
     private static QuickTranslateWindow? quickTranslateWindow;
     private static readonly ConditionalWeakTable<BitmapSource, CachedText> CachedOcr = new();
-    private sealed record CachedText(string Language, IReadOnlyList<RecognizedLine> Lines);
+    private sealed record CachedText(OcrEngineMode Engine, string Language, IReadOnlyList<RecognizedLine> Lines);
 
     internal static RecognitionSettings Settings
     {
@@ -64,6 +64,8 @@ public static class RecognitionService
             File.WriteAllText(temporary, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true }));
             File.Move(temporary, SettingsPath, true);
             cachedSettings = settings;
+            if (settings.OcrEngine is OcrEngineMode.WindowsOcr or OcrEngineMode.Tesseract)
+                RapidOcrService.Release();
         }
         finally { File.Delete(temporary); }
     }
@@ -96,11 +98,12 @@ public static class RecognitionService
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (CachedOcr.TryGetValue(image, out var previous) && previous.Language == language)
+        var engine = Settings.OcrEngine;
+        if (CachedOcr.TryGetValue(image, out var previous) && previous.Engine == engine && previous.Language == language)
             return previous.Lines;
-        var lines = await RecognitionEngine.ReadAsync(image, language, cancellationToken);
+        var lines = await RecognitionEngine.ReadAsync(image, language, engine, cancellationToken);
         cancellationToken.ThrowIfCancellationRequested();
-        CachedOcr.AddOrUpdate(image, new CachedText(language, lines));
+        CachedOcr.AddOrUpdate(image, new CachedText(engine, language, lines));
         return lines;
     }
 

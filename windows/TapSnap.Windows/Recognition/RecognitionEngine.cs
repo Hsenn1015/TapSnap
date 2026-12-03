@@ -29,10 +29,47 @@ internal static class RecognitionEngine
     private static readonly object TessLock = new();
     private static string DataPath => Path.Combine(RecognitionService.SettingsDirectory, "tessdata");
 
+    public static Task<IReadOnlyList<RecognizedLine>> ReadAsync(BitmapSource source, string language,
+        System.Threading.CancellationToken cancellationToken = default) =>
+        ReadAsync(source, language, RecognitionService.Settings.OcrEngine, cancellationToken);
+
     public static async Task<IReadOnlyList<RecognizedLine>> ReadAsync(BitmapSource source, string language,
-        System.Threading.CancellationToken cancellationToken = default)
+        OcrEngineMode engineMode, System.Threading.CancellationToken cancellationToken = default)
     {
         source = Freeze(source);
+        if (engineMode == OcrEngineMode.RapidOcr)
+            return await RapidOcrService.ReadRequiredAsync(source, language, cancellationToken);
+
+        if (engineMode == OcrEngineMode.Auto)
+        {
+            try
+            {
+                if (await RapidOcrService.TryReadAsync(source, language, cancellationToken) is { } rapid)
+                    return rapid;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                // Fall back to Windows OCR / Tesseract if ONNX runtime or model loading fails on this machine.
+            }
+        }
+
+        if (engineMode != OcrEngineMode.Tesseract)
+        {
+            if (await TryReadWindowsOcrAsync(source, language, cancellationToken) is { } windows)
+                return windows;
+        }
+
+        return await Task.Run(() => ReadTesseract(source, language, cancellationToken), cancellationToken)
+            .WaitAsync(cancellationToken);
+    }
+
+    private static async Task<IReadOnlyList<RecognizedLine>?> TryReadWindowsOcrAsync(BitmapSource source, string language,
+        System.Threading.CancellationToken cancellationToken)
+    {
         OcrEngine? engine = null;
         if (language.Length == 0 || language.Contains('-'))
         {
@@ -44,40 +81,37 @@ internal static class RecognitionEngine
             }
             catch (Exception error) when (error is COMException or TypeLoadException or ArgumentException)
             {
-                // The native OCR API requires package identity on Windows.
+                // The native OCR API requires package identity or installed language packs on Windows.
             }
         }
 
-        if (engine is not null)
+        if (engine is null)
+            return null;
+
+        try
         {
-            try
+            var windows = new List<RecognizedLine>();
+            int size = (int)Math.Min(TileSize, OcrEngine.MaxImageDimension);
+            foreach (var tile in Tiles(source, size))
             {
-                var windows = new List<RecognizedLine>();
-                int size = (int)Math.Min(TileSize, OcrEngine.MaxImageDimension);
-                foreach (var tile in Tiles(source, size))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var pixels = Pixels(tile.Image, PixelFormats.Bgra32, 4);
-                    using var software = SoftwareBitmap.CreateCopyFromBuffer(CryptographicBuffer.CreateFromByteArray(pixels),
-                        BitmapPixelFormat.Bgra8, tile.Image.PixelWidth, tile.Image.PixelHeight, BitmapAlphaMode.Ignore);
-                    var ocr = await engine.RecognizeAsync(software).AsTask(cancellationToken);
-                    foreach (var line in ocr.Lines)
-                        AddLine(windows, tile, line.Words.Select(word =>
-                        {
-                            var box = word.BoundingRect;
-                            return new RecognizedWord(word.Text, new RectangleF((float)(box.X + tile.X), (float)(box.Y + tile.Y), (float)box.Width, (float)box.Height));
-                        }));
-                }
-                return OrderLines(windows);
+                cancellationToken.ThrowIfCancellationRequested();
+                var pixels = Pixels(tile.Image, PixelFormats.Bgra32, 4);
+                using var software = SoftwareBitmap.CreateCopyFromBuffer(CryptographicBuffer.CreateFromByteArray(pixels),
+                    BitmapPixelFormat.Bgra8, tile.Image.PixelWidth, tile.Image.PixelHeight, BitmapAlphaMode.Ignore);
+                var ocr = await engine.RecognizeAsync(software).AsTask(cancellationToken);
+                foreach (var line in ocr.Lines)
+                    AddLine(windows, tile, line.Words.Select(word =>
+                    {
+                        var box = word.BoundingRect;
+                        return new RecognizedWord(word.Text, new RectangleF((float)(box.X + tile.X), (float)(box.Y + tile.Y), (float)box.Width, (float)box.Height));
+                    }));
             }
-            catch (Exception error) when (error is COMException or InvalidOperationException)
-            {
-                // Try the locally installed Tesseract data if Windows OCR rejects the session.
-            }
+            return OrderLines(windows);
         }
-
-        return await Task.Run(() => ReadTesseract(source, language, cancellationToken), cancellationToken)
-            .WaitAsync(cancellationToken);
+        catch (Exception error) when (error is COMException or InvalidOperationException)
+        {
+            return null;
+        }
     }
 
     private static IReadOnlyList<RecognizedLine> ReadTesseract(BitmapSource source, string language,
@@ -279,7 +313,7 @@ internal static class RecognitionEngine
         return pixels;
     }
 
-    private static IReadOnlyList<RecognizedLine> OrderLines(IEnumerable<RecognizedLine> lines) =>
+    internal static IReadOnlyList<RecognizedLine> OrderLines(IEnumerable<RecognizedLine> lines) =>
         lines.OrderBy(line => line.Bounds.Top).ThenBy(line => line.Bounds.Left).ToArray();
 
     private static void AddLine(List<RecognizedLine> output, Tile tile, IEnumerable<RecognizedWord> words)
@@ -288,12 +322,12 @@ internal static class RecognitionEngine
             output.Add(line);
     }
 
-    private sealed record Tile(BitmapSource Image, int X, int Y, Rect Inner)
+    internal sealed record Tile(BitmapSource Image, int X, int Y, Rect Inner)
     {
         public bool Accept(Rect box) => Inner.Contains(box.X + box.Width / 2, box.Y + box.Height / 2);
     }
 
-    private static IEnumerable<Tile> Tiles(BitmapSource image, int size)
+    internal static IEnumerable<Tile> Tiles(BitmapSource image, int size)
     {
         int step = Math.Max(1, size - TileOverlap);
         for (int y = 0; y < image.PixelHeight; y += step)

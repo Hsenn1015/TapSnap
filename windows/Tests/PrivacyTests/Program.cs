@@ -233,3 +233,75 @@ Require(TranslationProtocol.ExtractApiErrorMessage("{\"error\":{\"message\":\"In
     TranslationProtocol.ExtractApiErrorMessage("{\"message\":\"quota exceeded\"}") == "quota exceeded" &&
     TranslationProtocol.ExtractApiErrorMessage("not json") is null,
     "服务端错误响应提取真实 error.message");
+
+Require(RapidOcrModelCatalog.SelectPack("") == RapidOcrLanguagePack.Chinese &&
+    RapidOcrModelCatalog.SelectPack("zh-CN") == RapidOcrLanguagePack.Chinese &&
+    RapidOcrModelCatalog.SelectPack("chi_sim+eng") == RapidOcrLanguagePack.Chinese &&
+    RapidOcrModelCatalog.SelectPack("en") == RapidOcrLanguagePack.Latin &&
+    RapidOcrModelCatalog.SelectPack("eng") == RapidOcrLanguagePack.Latin &&
+    RapidOcrModelCatalog.SelectPack("en-US") == RapidOcrLanguagePack.Latin,
+    "PP-OCRv5 语种路由正确区分中英混合与纯英文");
+
+var mixedLine = RapidOcrModelCatalog.BuildLine(
+    "手机号: 13800138000 (TapSnap)",
+    new RectangleF(10, 20, 260, 20),
+    [
+        ("手", new RectangleF(10, 20, 14, 20)),
+        ("机", new RectangleF(24, 20, 14, 20)),
+        ("号", new RectangleF(38, 20, 14, 20)),
+        (":", new RectangleF(52, 20, 6, 20)),
+        ("1", new RectangleF(64, 20, 10, 20)),
+        ("3", new RectangleF(74, 20, 10, 20)),
+        ("8", new RectangleF(84, 20, 10, 20)),
+        ("0", new RectangleF(94, 20, 10, 20)),
+        ("0", new RectangleF(104, 20, 10, 20)),
+        ("1", new RectangleF(114, 20, 10, 20)),
+        ("3", new RectangleF(124, 20, 10, 20)),
+        ("8", new RectangleF(134, 20, 10, 20)),
+        ("0", new RectangleF(144, 20, 10, 20)),
+        ("0", new RectangleF(154, 20, 10, 20)),
+        ("0", new RectangleF(164, 20, 10, 20)),
+        ("(", new RectangleF(180, 20, 8, 20)),
+        ("TapSnap", new RectangleF(188, 20, 72, 20)),
+        (")", new RectangleF(260, 20, 8, 20))
+    ],
+    offsetX: 100, offsetY: 50);
+Require(mixedLine is not null &&
+    mixedLine.Text == "手机号: 13800138000 (TapSnap)" &&
+    mixedLine.BoundsFor(5, 11) == new RectangleF(164, 70, 110, 20) &&
+    PrivacyRules.Match([mixedLine], new RecognitionSettings()).Any(match =>
+        match.Label == "大陆手机号" && match.Bounds == new RectangleF(164, 70, 110, 20)),
+    "PP-OCRv5 保留中英混排原文并精确映射隐私打码像素框");
+
+string tempOcrRoot = Path.Combine(Path.GetTempPath(), "tapsnap-ocr-test-" + Guid.NewGuid().ToString("N"));
+try
+{
+    string userDir = Path.Combine(tempOcrRoot, "user");
+    string bundledDir = Path.Combine(tempOcrRoot, "bundled");
+    Directory.CreateDirectory(userDir);
+    Directory.CreateDirectory(bundledDir);
+    File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.DetModelName), "det");
+    File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.ClsModelName), "cls");
+    File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.LatinRecModelName), "latin");
+    File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.LatinDictName), "dict");
+
+    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is null &&
+        RapidOcrModelCatalog.Resolve("eng", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Latin, IsBundled: true },
+        "缺少中文识别模型时不误用拉丁模型识别中文，纯英文可直接使用内置拉丁模型");
+
+    File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ChineseRecModelName), "ch");
+    File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.ChineseDictName), "ch-dict");
+    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsBundled: false },
+        "支持用户目录中的中文识别模型与内置检测/字典文件组合解析");
+
+    string manifestPath = Path.GetFullPath(
+        Path.Combine(AppContext.BaseDirectory, "../../../../../TapSnap.Windows/Recognition/ocr-models.json"));
+    Require(File.Exists(manifestPath), "可以定位到项目中的 PP-OCRv5 模型清单文件");
+    var manifest = RapidOcrModelCatalog.LoadManifest(manifestPath);
+    Require(manifest.Any(entry => entry.Name == RapidOcrModelCatalog.ChineseRecModelName && entry.Sha256.Length == 64 && entry.Required),
+        "PP-OCRv5 模型清单包含有效的中文识别模型 SHA-256 校验值");
+}
+finally
+{
+    if (Directory.Exists(tempOcrRoot)) Directory.Delete(tempOcrRoot, true);
+}

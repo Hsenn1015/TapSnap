@@ -2,7 +2,7 @@ name: Build and release
 
 on:
   push:
-    branches: [main, verify/windows-editor-gif, codex/windows-capture-and-pins, 'sync/**']
+    branches: [main, dev, verify/windows-editor-gif, codex/windows-capture-and-pins, 'sync/**']
     tags: ['v*', 'dev-*']
   pull_request:
     branches: [main]
@@ -321,16 +321,28 @@ jobs:
             throw 'NSIS is missing.'
           }
           $nsis >> $env:GITHUB_PATH
+      - name: Download verified PP-OCRv5 Chinese OCR models
+        shell: pwsh
+        run: |
+          $ocrCache = Join-Path $env:RUNNER_TEMP 'rapidocr-v5'
+          & windows/TapSnap.Windows/Recognition/Install-RapidOcrModels.ps1 -Destination $ocrCache
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish and verify the Windows packages
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           $architectures = @{ 'x64' = 0x8664; 'arm64' = 0xAA64 }
           $tesseractLibraries = @('leptonica-1.82.0.dll', 'tesseract50.dll')
+          $ocrCache = Join-Path $env:RUNNER_TEMP 'rapidocr-v5'
           foreach ($arch in 'x64', 'arm64') {
             $publish = Join-Path $env:RUNNER_TEMP "tapsnap-$arch"
             dotnet publish windows/TapSnap.Windows -c Release -r "win-$arch" --self-contained true "-p:Version=$env:TAPSNAP_VERSION" -o $publish
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $modelsV5 = Join-Path $publish 'models/v5'
+            New-Item -ItemType Directory -Path $modelsV5 -Force | Out-Null
+            Copy-Item -LiteralPath (Join-Path $ocrCache 'ch_PP-OCRv5_rec_mobile.onnx') -Destination (Join-Path $modelsV5 'ch_PP-OCRv5_rec_mobile.onnx') -Force
+            Copy-Item -LiteralPath (Join-Path $ocrCache 'ppocrv5_dict.txt') -Destination (Join-Path $modelsV5 'ppocrv5_dict.txt') -Force
 
             $exe = [IO.File]::ReadAllBytes((Join-Path $publish 'TapSnap.exe'))
             $header = [BitConverter]::ToInt32($exe, 0x3c)
@@ -356,7 +368,17 @@ jobs:
             $archive = [IO.Compression.ZipFile]::OpenRead($zip)
             try {
               $entries = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
-              $required = @('TapSnap.exe', 'hostfxr.dll', 'tessdata/eng.traineddata', 'tessdata/chi_sim.traineddata', 'Recognition/Install-Formula.ps1', 'Recognition/KaTeX/katex.js')
+              $required = @(
+                'TapSnap.exe', 'hostfxr.dll', 'onnxruntime.dll', 'libSkiaSharp.dll',
+                'models/v5/ch_PP-OCRv5_mobile_det.onnx',
+                'models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx',
+                'models/v5/ch_PP-OCRv5_rec_mobile.onnx',
+                'models/v5/ppocrv5_dict.txt',
+                'Licenses/RapidOcr.txt',
+                'tessdata/eng.traineddata', 'tessdata/chi_sim.traineddata',
+                'Recognition/Install-Formula.ps1', 'Recognition/Install-RapidOcrModels.ps1',
+                'Recognition/ocr-models.json', 'Recognition/KaTeX/katex.js'
+              )
               if ($arch -eq 'x64') {
                 $required += $tesseractLibraries | ForEach-Object { "x64/$_" }
               }

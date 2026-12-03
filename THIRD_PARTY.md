@@ -9,6 +9,7 @@
 | pix2tex 0.1.4 / LaTeX-OCR | [作者项目](https://github.com/lukas-blecher/LaTeX-OCR)，MIT | 独立 Python 3.12 环境按需启动，退出即释放模型；依赖版本在 Resources/formula-requirements.txt |
 | Apple Translation | [TranslationSession](https://developer.apple.com/documentation/Translation/TranslationSession) | macOS 15+；系统按需下载语言包，正文不上传到自建服务 |
 | Markdig 1.6.0 | [Windows OCR 的 Markdown 解析](https://github.com/xoofx/markdig/tree/1.6.0)，BSD-2-Clause | 使用本地 WPF 预览，Windows 包内含 `Licenses/Markdig.txt` |
+| RapidOcrNet 4.2.0 / PP-OCRv5 | [RapidOcrNet](https://github.com/BobLd/RapidOcrNet) 与 [RapidOCR](https://github.com/RapidAI/RapidOCR) / PaddleOCR PP-OCRv5，Apache-2.0（依赖 ONNX Runtime 与 SkiaSharp，MIT） | Windows 本机离线高精度文字识别（x64 与 ARM64 均支持），按需加载并在空闲后释放，Windows 包内含 `Licenses/RapidOcr.txt` 与 SHA-256 校验的模型清单 `Recognition/ocr-models.json` |
 
 源归档 SHA-256：
 
