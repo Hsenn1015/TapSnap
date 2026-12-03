@@ -39,13 +39,21 @@ struct TextRules {
     private static let email = regex(#"[A-Z0-9._%+\-]+[ \t]*@[ \t]*[A-Z0-9\-]+(?:[ \t]*\.[ \t]*[A-Z0-9\-]+)*[ \t]*\.[ \t]*[A-Z]{2,}(?![A-Z0-9\-])"#)
     private static let numbers = regex(#"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?(?:[0-9][ \t\u00a0\u2009\-‐–]?){5,}[0-9X](?![A-Z0-9_]|\.[0-9])"#)
     private static let maskedNumber = regex(#"^[ \t]*(?:\+86[ \t\-]*)?[0-9*•●xX][0-9*•●xX \t\-‐–]{4,30}[0-9*•●xX](?![A-Z0-9*•●])"#)
+    private static let standaloneMaskedMobile = regex(#"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?1[3-9][0-9][ \t\-]?[*•●·⋅…xX]{2,6}[ \t\-]?[0-9]{4}(?![A-Z0-9_])"#)
+    private static let standaloneMaskedIdentity = regex(#"(?<![A-Z0-9_.])[1-9][0-9]{5}[ \t]?[*•●·⋅…xX]{4,12}[ \t]?[0-9X]{2,4}(?![A-Z0-9_])"#)
+    private static let standaloneMaskedCard = regex(#"(?<![A-Z0-9_.])(?:[0-9]{4}[ \t\-]?[*•●·⋅…]{3,5}[ \t\-]?[*•●·⋅…]{3,5}[ \t\-]?[0-9]{4}|[0-9]{6}[ \t\-]?[*•●·⋅…]{4,10}[ \t\-]?[0-9]{4})(?![A-Z0-9_])"#)
     private static let landline = regex(#"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?(?:\(0[1-9][0-9]{1,2}\)|0[1-9][0-9]{1,2})[ \t\-]*[2-9][0-9]{6,7}(?:[ \t]*(?:转|分机|ext\.?)[ \t]*[0-9]{1,6})?(?![A-Z0-9_]|\.[0-9])"#)
-    private static let ip = regex(#"(?<![A-Z0-9_.])(?:[0-9]{1,3}[ \t]*\.[ \t]*){3}[0-9]{1,3}(?:[ \t]*:[ \t]*[0-9]{1,5})?(?![A-Z0-9_.])"#)
+    private static let ip = regex(#"(?<![A-Z0-9_.])(?:[0-9]{1,3}[ \t]*[.,·][ \t]*){3}[0-9]{1,3}(?:[ \t]*:[ \t]*[0-9]{1,5}|/[0-9]{1,2})?(?![A-Z0-9_.])"#)
     private static let ipv6 = regex(#"(?<![0-9A-F:])(?:\[(?:[0-9A-F]{0,4}:){2,}[0-9A-F:.]*\](?::[0-9]{1,5})?|(?:[0-9A-F]{0,4}:){2,}[0-9A-F:.]*)(?![0-9A-F:])"#)
     private static let host = regex(#"(?<![A-Z0-9_\-])(?:[A-Z0-9](?:[A-Z0-9\-]*[A-Z0-9])?\.)+[A-Z][A-Z0-9\-]*(?::[0-9]{1,5})?(?![A-Z0-9_\-])"#)
     private static let jwt = regex(#"(?<![A-Z0-9_-])eyJ[A-Z0-9_-]{5,}\.[A-Z0-9_-]{6,}\.[A-Z0-9_-]+(?![A-Z0-9_-])"#)
     private static let providerToken = regex(#"(?<![A-Z0-9_])(?:gh[pousr]_[A-Z0-9]{20,}|github_pat_[A-Z0-9_]{20,}|sk-[A-Z0-9_-]{20,}|xox[baprs]-[A-Z0-9-]{10,})(?![A-Z0-9_])"#)
-    private static let maskedProviderToken = regex(#"(?<![A-Z0-9_-])(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Z0-9_-]{2,32}[ \t]*[*•●·⋅…]{3,}[ \t]*[A-Z0-9]{3,16}(?![A-Z0-9_-])"#)
+    private static let cloudProviderToken = try! NSRegularExpression(
+        pattern: #"(?<![A-Za-z0-9_-])(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24}|AKID[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])"#,
+        options: []
+    )
+    private static let maskedProviderToken = regex(#"(?<![A-Z0-9_-])(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|LTAI|AKIA|ASIA|AKID|(?:sk|pk|rk)_(?:live|test)_|whsec_)[A-Z0-9_-]{1,32}[ \t]*(?:[*•●·⋅…][*•●·⋅….\- \t]*|\.{3,}[ \t]*)[A-Z0-9]{3,16}(?![A-Z0-9_-])"#)
+    private static let webhookToken = regex(#"(?:open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/([A-Z0-9\-]{16,})|qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=([A-Z0-9\-]{16,})|hooks\.slack\.com/services/([A-Z0-9/]{20,}))"#)
     private static let tokenLike = regex(#"^[A-Z0-9_+./=*•●·⋅…-]{6,}$"#)
     private static let bareBearer = regex(#"(?<![A-Z0-9_])Bearer[ \t]+([A-Z0-9_.+/=\-]{8,})(?![A-Z0-9_])"#)
     private static let unlabelledToken = regex(#"(?<![A-Z0-9_])[A-Z0-9_-]{24,128}(?![A-Z0-9_-])"#)
@@ -140,16 +148,17 @@ struct TextRules {
             let value = text as NSString
             guard value.length > 0 else { continue }
             let full = NSRange(location: 0, length: value.length)
-            func add(_ rule: PrivacyRule, _ range: NSRange, strong: Bool = true) {
+            func add(_ rule: PrivacyRule, _ range: NSRange, strong: Bool = true, deterministic: Bool = false) {
                 let mode = settings[rule]
                 guard mode != .off, range.length > 0 else { return }
+                let minConfidence: Float = deterministic ? 0.20 : 0.50
                 result.append(.init(label: rule.title, line: index, range: range,
-                                    covered: mode == .automatic && strong && lines[index].confidence >= 0.5))
+                                    covered: mode == .automatic && strong && lines[index].confidence >= minConfidence))
             }
 
             if settings[.token] != .off {
                 let boundaries = Self.keyBoundary.matches(in: text, range: full)
-                if keyOpen || !boundaries.isEmpty { add(.token, full) }
+                if keyOpen || !boundaries.isEmpty { add(.token, full, deterministic: true) }
                 for boundary in boundaries { keyOpen = value.substring(with: boundary.range(at: 1)).uppercased() == "BEGIN" }
             }
             let matchedLabels = Self.nextLabel.matches(in: text, range: full)
@@ -213,17 +222,46 @@ struct TextRules {
                     ?? (prefix == nil && header != nil && header?.rule == nil)
                 let context = prefix?.0 ?? header?.rule
                 if Self.isIdentity(digits) {
-                    add(.identity, match.range, strong: !order)
+                    add(.identity, match.range, strong: !order, deterministic: true)
                 } else if Self.isMobile(digits) {
-                    add(.mobile, match.range, strong: !order && (context == nil || context == .mobile || context == .landline))
+                    add(.mobile, match.range, strong: !order && (context == nil || context == .mobile || context == .landline), deterministic: true)
                 } else if context == .identity, digits.count == 18 {
                     add(.identity, match.range, strong: false)
                 } else if (13...19).contains(digits.count), Self.passesLuhn(digits) {
-                    add(.bankCard, match.range, strong: context == .bankCard && !order)
+                    add(.bankCard, match.range, strong: context == .bankCard && !order, deterministic: context == .bankCard)
                 } else if context == .bankCard, (13...19).contains(digits.count) {
                     add(.bankCard, match.range, strong: false)
                 } else if context == .landline, (7...8).contains(digits.count) {
                     add(.landline, match.range, strong: !order)
+                }
+            }
+            if settings[.mobile] != .off {
+                for match in Self.standaloneMaskedMobile.matches(in: text, range: full) {
+                    let raw = value.substring(with: match.range)
+                    let compact = Self.compactNumber(raw)
+                    let digits = compact.hasPrefix("+86") ? String(compact.dropFirst(3)) : compact
+                    let precededByOrder = otherLabels.contains { rangeEnd($0.range, before: match.range.location, within: 14) }
+                    if (9...13).contains(digits.count) {
+                        add(.mobile, match.range, strong: !precededByOrder && !(header != nil && header?.rule == nil), deterministic: true)
+                    }
+                }
+            }
+            if settings[.identity] != .off {
+                for match in Self.standaloneMaskedIdentity.matches(in: text, range: full) {
+                    let compact = Self.compactNumber(value.substring(with: match.range))
+                    let precededByOrder = otherLabels.contains { rangeEnd($0.range, before: match.range.location, within: 14) }
+                    if (14...20).contains(compact.count) {
+                        add(.identity, match.range, strong: !precededByOrder && !(header != nil && header?.rule == nil), deterministic: true)
+                    }
+                }
+            }
+            if settings[.bankCard] != .off {
+                for match in Self.standaloneMaskedCard.matches(in: text, range: full) {
+                    let compact = Self.compactNumber(value.substring(with: match.range))
+                    let precededByOrder = otherLabels.contains { rangeEnd($0.range, before: match.range.location, within: 14) }
+                    if (14...20).contains(compact.count) {
+                        add(.bankCard, match.range, strong: !precededByOrder && !(header != nil && header?.rule == nil), deterministic: true)
+                    }
                 }
             }
             let numberFields = localNumberLabels.map { ($0.0, NSMaxRange($0.1)) }
@@ -279,7 +317,7 @@ struct TextRules {
                 }
                 if valid, tail.count >= 3, nextText.count >= 3, settings[rule] != .off,
                    Self.isContinuation(of: lines[index], line: lines[next]) {
-                    let covered = settings[rule] == .automatic && min(lines[index].confidence, lines[next].confidence) >= 0.5
+                    let covered = settings[rule] == .automatic && min(lines[index].confidence, lines[next].confidence) >= 0.20
                     result.append(.init(label: rule.title, line: index, range: NSRange(location: start, length: value.length - start), covered: covered))
                     result.append(.init(label: rule.title, line: next, range: NSRange(location: 0, length: normalized[next].utf16.count), covered: covered))
                 }
@@ -287,32 +325,40 @@ struct TextRules {
             if settings[.landline] != .off {
                 for match in Self.landline.matches(in: text, range: full) {
                     let precededByOrder = otherLabels.contains { rangeEnd($0.range, before: match.range.location, within: 14) }
-                    add(.landline, match.range, strong: !precededByOrder && !(header != nil && header?.rule == nil))
+                    add(.landline, match.range, strong: !precededByOrder && !(header != nil && header?.rule == nil), deterministic: true)
                 }
             }
             if settings[.email] != .off {
-                for match in Self.email.matches(in: text, range: full) { add(.email, match.range) }
+                for match in Self.email.matches(in: text, range: full) { add(.email, match.range, deterministic: true) }
             }
             if settings[.privateIP] != .off {
                 for match in Self.ip.matches(in: text, range: full)
-                    where Self.isPrivateIPv4(value.substring(with: match.range).filter { !$0.isWhitespace }) {
-                    add(.privateIP, match.range)
+                    where Self.isPrivateIPv4(value.substring(with: match.range)) {
+                    add(.privateIP, match.range, deterministic: true)
                 }
                 for match in Self.ipv6.matches(in: text, range: full) where Self.isPrivateIPv6(value.substring(with: match.range)) {
-                    add(.privateIP, match.range)
+                    add(.privateIP, match.range, deterministic: true)
                 }
             }
             if !suffixes.isEmpty {
                 for match in Self.host.matches(in: text, range: full) {
                     let name = value.substring(with: match.range).lowercased().split(separator: ":").first.map(String.init) ?? ""
-                    if suffixes.contains(where: { name == $0 || name.hasSuffix("." + $0) }) { add(.internalDomain, match.range) }
+                    if suffixes.contains(where: { name == $0 || name.hasSuffix("." + $0) }) { add(.internalDomain, match.range, deterministic: true) }
                 }
             }
             if settings[.token] != .off {
-                for pattern in [Self.jwt, Self.providerToken, Self.maskedProviderToken] {
-                    for match in pattern.matches(in: text, range: full) { add(.token, match.range) }
+                for pattern in [Self.jwt, Self.providerToken, Self.cloudProviderToken, Self.maskedProviderToken] {
+                    for match in pattern.matches(in: text, range: full) { add(.token, match.range, deterministic: true) }
                 }
-                for match in Self.bareBearer.matches(in: text, range: full) { add(.token, match.range(at: 1)) }
+                for match in Self.webhookToken.matches(in: text, range: full) {
+                    for group in 1..<match.numberOfRanges {
+                        let range = match.range(at: group)
+                        if range.location != NSNotFound, range.length > 0 {
+                            add(.token, range, deterministic: true)
+                        }
+                    }
+                }
+                for match in Self.bareBearer.matches(in: text, range: full) { add(.token, match.range(at: 1), deterministic: true) }
                 if matchedLabels.isEmpty && !Self.urls.hasMatch(in: text) {
                     for match in Self.unlabelledToken.matches(in: text, range: full) {
                         let value = value.substring(with: match.range)
@@ -323,7 +369,7 @@ struct TextRules {
                 }
             }
             if settings[.credentials] != .off {
-                for match in Self.connectionCredentials.matches(in: text, range: full) { add(.credentials, match.range(at: 1)) }
+                for match in Self.connectionCredentials.matches(in: text, range: full) { add(.credentials, match.range(at: 1), deterministic: true) }
             }
             if settings[.token] != .off || settings[.credentials] != .off || settings[.verificationCode] != .off {
                 for url in Self.urls.matches(in: text, range: full) {
@@ -335,7 +381,7 @@ struct TextRules {
                         case "code", "otp": rule = .verificationCode
                         default: rule = .token
                         }
-                        add(rule, match.range(at: 2))
+                        add(rule, match.range(at: 2), deterministic: true)
                     }
                 }
             }
@@ -369,10 +415,12 @@ struct TextRules {
         guard !trimmed.isEmpty, leading != NSNotFound,
               let match = field.value.firstMatch(in: trimmed, range: NSRange(location: 0, length: trimmed.utf16.count)) else { return nil }
         var range = match.range
+        var isQuoted = false
         if (field.rule == .credentials || field.rule == .token),
            start > 0, let quote = UnicodeScalar(text.character(at: start - 1)), quote == "\"" || quote == "'",
            let endQuote = closingQuote(in: trimmed, quote: Character(quote)) {
             range = NSRange(trimmed.startIndex..<endQuote, in: trimmed)
+            isQuoted = true
         } else if field.consumesLine {
             let content = (trimmed as NSString).substring(with: range).trimmingCharacters(in: .whitespaces)
             range.length = content.utf16.count
@@ -391,17 +439,64 @@ struct TextRules {
                 range = NSRange(location: NSMaxRange(range) + offset, length: word.range.length)
             }
         }
+        let extracted = (trimmed as NSString).substring(with: range)
+        if !isQuoted, isUIPlaceholder(extracted, rule: field.rule) {
+            return nil
+        }
         return NSRange(location: start + leading + range.location, length: range.length)
     }
 
+    private static let chinesePlaceholders: Set<String> = [
+        "管理", "设置", "配置", "重置", "修改", "更改", "更换", "忘记", "忘记密码", "找回密码",
+        "安全", "安全中心", "中心", "权限", "未设置", "未填写", "未绑定", "未验证",
+        "已启用", "已开启", "已关闭", "已绑定", "已验证", "暂无", "无", "必填", "选填", "可选", "默认",
+        "发送", "获取", "发送验证码", "获取验证码", "重新发送", "点击", "查看", "复制", "隐藏", "显示",
+        "生成", "创建", "新建", "删除", "编辑", "保存", "取消", "确认", "提交", "登录", "注册",
+        "输入", "请输入", "填写", "请填写"
+    ]
+    private static let chinesePlaceholderPrefixes = [
+        "请输入", "请填写", "请选择", "忘记密码", "找回密码", "发送验证码", "获取验证码", "点击"
+    ]
+    private static let englishPlaceholders: Set<String> = [
+        "required", "optional", "none", "null", "nil", "undefined", "n/a", "empty", "unknown",
+        "default", "placeholder", "settings", "setting", "management", "manage", "security",
+        "forgot", "reset", "change", "edit", "update", "create", "generate", "delete", "remove",
+        "copy", "show", "hide", "view", "enable", "enabled", "disable", "disabled",
+        "enter", "input", "type", "select", "choose", "login", "signin", "signup", "submit", "cancel", "save", "confirm"
+    ]
+    private static let englishPlaceholderPrefixes = [
+        "enter ", "input ", "please ", "forgot ", "your "
+    ]
+
+    private static func isUIPlaceholder(_ raw: String, rule: PrivacyRule) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines
+            .union(CharacterSet(charactersIn: "?:？：!！()（）[]【】")))
+        if trimmed.isEmpty { return true }
+        if trimmed.allSatisfy({ "-—_/\\".contains($0) }) { return true }
+        if rule == .cookie { return false }
+        if chinesePlaceholders.contains(trimmed) { return true }
+        if chinesePlaceholderPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return true }
+        let lower = trimmed.lowercased()
+        if englishPlaceholders.contains(lower) { return true }
+        if englishPlaceholderPrefixes.contains(where: { lower.hasPrefix($0) }) { return true }
+        return false
+    }
+
     private static func looksLikeToken(_ value: String) -> Bool {
-        maskedProviderToken.hasMatch(in: value) || (tokenLike.hasMatch(in: value)
+        maskedProviderToken.hasMatch(in: value) || cloudProviderToken.hasMatch(in: value) || (tokenLike.hasMatch(in: value)
             && value.contains { $0.isNumber || "_+./=*•●·⋅…-".contains($0) })
     }
 
     static func isMaskedProviderToken(_ value: String) -> Bool {
         let range = NSRange(value.startIndex..., in: value)
         return maskedProviderToken.firstMatch(in: value, range: range)?.range == range
+    }
+
+    static func isHighConfidenceToken(_ value: String) -> Bool {
+        let range = NSRange(value.startIndex..., in: value)
+        return [maskedProviderToken, providerToken, cloudProviderToken, jwt].contains {
+            $0.firstMatch(in: value, range: range)?.range == range
+        }
     }
 
     private static func closingQuote(in text: String, quote: Character) -> String.Index? {
@@ -425,16 +520,20 @@ struct TextRules {
             let label = lines[header.line].rect
             let distance = target.minY - label.minY
             let height = max(target.height, label.height, 1)
-            // Same column below a header, or the value immediately to its right.
+            let overlapX = min(target.maxX, label.maxX) - max(target.minX, label.minX)
+            // Same column below a header (allowing standard form input padding), or the value immediately to its right.
             let column = distance > height * 0.6 && distance < 360
-                && abs(target.minX - label.minX) <= max(18, label.width * 0.24)
-            let row = abs(target.midY - label.midY) <= height * 0.4
-                && target.minX >= label.maxX - 2 && target.minX - label.maxX <= max(40, height * 5)
+                && (abs(target.minX - label.minX) <= max(44, label.width * 0.5)
+                    || overlapX >= min(target.width, label.width) * 0.5)
+            let row = abs(target.midY - label.midY) <= height * 0.45
+                && target.minX >= label.maxX - 2 && target.minX - label.maxX <= max(60, height * 6)
             return column || row
         }.min { lhs, rhs in
             func distance(_ header: Header) -> CGFloat {
                 let rect = lines[header.line].rect
-                return abs(target.midY - rect.midY) + max(0, target.minX - rect.maxX)
+                let dy = abs(target.midY - rect.midY)
+                let dx = target.minY > rect.maxY ? abs(target.minX - rect.minX) * 1.2 : max(0, target.minX - rect.maxX)
+                return dy + dx
             }
             return distance(lhs) < distance(rhs)
         }
@@ -497,15 +596,29 @@ struct TextRules {
         return sum.isMultiple(of: 10)
     }
 
-    static func isPrivateIPv4(_ text: String) -> Bool {
-        let parts = text.split(separator: ":")
-        if parts.count == 2, !(1...65_535).contains(Int(parts[1]) ?? 0) { return false }
-        guard let ip = parts.first else { return false }
-        let octets = ip.split(separator: ".").compactMap { Int($0) }
+    static func isPrivateIPv4(_ raw: String) -> Bool {
+        // Guard against comma-separated number lists like "10, 20, 30, 40":
+        // allow at most 1 OCR-misread comma/middle-dot, and never with whitespace adjacent to a comma.
+        if raw.contains(", ") || raw.contains(" ,") { return false }
+        let text = raw.filter { !$0.isWhitespace }
+        var body = text
+        if let slash = body.firstIndex(of: "/") {
+            let prefix = Int(body[body.index(after: slash)...]) ?? -1
+            guard (0...32).contains(prefix) else { return false }
+            body = String(body[..<slash])
+        } else if let colon = body.firstIndex(of: ":") {
+            guard (1...65_535).contains(Int(body[body.index(after: colon)...]) ?? 0) else { return false }
+            body = String(body[..<colon])
+        }
+        let dotCount = body.filter { $0 == "." }.count
+        guard dotCount >= 2 else { return false }
+        let normalized = body.replacingOccurrences(of: ",", with: ".").replacingOccurrences(of: "·", with: ".")
+        let octets = normalized.split(separator: ".", omittingEmptySubsequences: false).compactMap { Int($0) }
         guard octets.count == 4, octets.allSatisfy({ (0...255).contains($0) }) else { return false }
         let first = octets[0], second = octets[1]
         return first == 10 || first == 127 || (first == 192 && second == 168)
             || (first == 172 && (16...31).contains(second)) || (first == 169 && second == 254)
+            || (first == 100 && (64...127).contains(second))
     }
 
     static func isPrivateIPv6(_ text: String) -> Bool {

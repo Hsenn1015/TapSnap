@@ -354,6 +354,20 @@ final class PrivacyCaptureTests: XCTestCase {
         }
     }
 
+    func testSmallTextDashboardIPsAndMaskedPhonesAreDetectedOn1080pCanvas() async throws {
+        let image = try textImage(width: 1804, height: 998, fontSize: 11, rows: [
+            ("目标 IPv4", 310, 340), ("192.168.99.20", 310, 366),
+            ("环境地址", 140, 860), ("10.25.10.122", 140, 882),
+            ("绑定手机", 760, 340), ("138****8888", 760, 366),
+            ("管理员邮箱", 760, 440), ("ops@corp.invalid", 760, 466)
+        ])
+        let findings = try await PrivacyScanner.scan(image, settings: PrivacySettings())
+        let covered = findings.filter(\.isCovered)
+        XCTAssertEqual(covered.filter { $0.label == PrivacyRule.privateIP.title }.count, 2)
+        XCTAssertEqual(covered.filter { $0.label == PrivacyRule.mobile.title }.count, 1)
+        XCTAssertEqual(covered.filter { $0.label == PrivacyRule.email.title }.count, 1)
+    }
+
     func testLegacyMosaicDefaultMigratesOnceAndCanBeSelectedAgain() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

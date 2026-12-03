@@ -29,6 +29,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private let asset: AVURLAsset
     private let theme: Theme
     private let pasteboard: NSPasteboard
+    private let privacySettings: PrivacySettings
     private let window = RecordingPreviewWindow(
         contentRect: CGRect(x: 0, y: 0, width: 1060, height: 720),
         styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false
@@ -162,11 +163,13 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
         (4.0, "4×（极快）"),
     ]
 
-    init(videoURL: URL, theme: Theme, pasteboard: NSPasteboard = .general, edits: RecordingPreviewEdits = .init()) {
+    init(videoURL: URL, theme: Theme, pasteboard: NSPasteboard = .general, edits: RecordingPreviewEdits = .init(),
+         privacySettings: PrivacySettings = PrivacySettings()) {
         self.videoURL = videoURL
         self.theme = theme
         self.pasteboard = pasteboard
         self.edits = edits
+        self.privacySettings = privacySettings
         let asset = AVURLAsset(url: videoURL)
         self.asset = asset
         player = AVPlayer(playerItem: AVPlayerItem(asset: asset))
@@ -1160,17 +1163,19 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                     self.inspectorModel.isScanningPrivacy = false
                 }
             }
-            let sampleCount = min(8, max(2, Int(ceil(trim.duration / 1.2))))
+            let sampleCount = min(16, max(2, Int(ceil(trim.duration / 1.0))))
             let step = trim.duration / Double(sampleCount)
             let generator = AVAssetImageGenerator(asset: asset)
             generator.appliesPreferredTrackTransform = true
-            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
-            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
-            let privacySettings = PrivacySettings()
+            generator.maximumSize = .zero
+            generator.requestedTimeToleranceBefore = CMTime(seconds: 0.08, preferredTimescale: 600)
+            generator.requestedTimeToleranceAfter = CMTime(seconds: 0.08, preferredTimescale: 600)
+            let privacySettings = self?.privacySettings ?? PrivacySettings()
 
             var detectedMasks: [RecordingAnnotation] = []
             for idx in 0..<sampleCount {
                 if Task.isCancelled { return }
+                self?.inspectorModel.privacyScanStatus = "正在抽帧本地扫描敏感信息（\(idx + 1)/\(sampleCount)）…"
                 let tStart = trim.start + Double(idx) * step
                 let tEnd = min(trim.end, tStart + step)
                 let tMid = min(trim.end, tStart + step * 0.5)
@@ -1187,15 +1192,24 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                         width: finding.bounds.width / imgW,
                         height: finding.bounds.height / imgH
                     )
-                    // 如果与上一个时间段相同位置的隐私框重合，直接延长其结束时间
+                    // 如果与上一个时间段相同位置的隐私框重合，直接延长其结束时间并取并集防止边缘露出
                     if let mergeIdx = detectedMasks.lastIndex(where: { existing in
-                        abs(existing.range.end - segRange.start) <= 0.12 &&
+                        abs(existing.range.end - segRange.start) <= 0.15 &&
                         abs(existing.startPoint.x - normRect.minX) < 0.04 &&
                         abs(existing.startPoint.y - normRect.minY) < 0.04 &&
                         abs(existing.endPoint.x - normRect.maxX) < 0.04 &&
                         abs(existing.endPoint.y - normRect.maxY) < 0.04
                     }), let merged = try? RecordingTimeRange(start: detectedMasks[mergeIdx].range.start, end: segRange.end) {
+                        let existing = detectedMasks[mergeIdx]
                         detectedMasks[mergeIdx].range = merged
+                        detectedMasks[mergeIdx].startPoint = CGPoint(
+                            x: min(existing.startPoint.x, normRect.minX),
+                            y: min(existing.startPoint.y, normRect.minY)
+                        )
+                        detectedMasks[mergeIdx].endPoint = CGPoint(
+                            x: max(existing.endPoint.x, normRect.maxX),
+                            y: max(existing.endPoint.y, normRect.maxY)
+                        )
                     } else {
                         detectedMasks.append(RecordingAnnotation(
                             kind: .mask,
@@ -1215,8 +1229,13 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 self.status.stringValue = "智能脱敏完成：未发现敏感信息"
             } else {
                 self.applyAnnotations(self.edits.annotations + detectedMasks, selectedID: detectedMasks.first?.id)
-                self.inspectorModel.privacyScanStatus = "已自动添加 \(detectedMasks.count) 处隐私遮罩"
-                self.status.stringValue = "智能脱敏完成：已添加 \(detectedMasks.count) 处隐私遮罩"
+                var uniqueLabels: [String] = []
+                for mask in detectedMasks where !mask.text.isEmpty && !uniqueLabels.contains(mask.text) {
+                    uniqueLabels.append(mask.text)
+                }
+                let labelSummary = uniqueLabels.isEmpty ? "" : "（\(uniqueLabels.prefix(3).joined(separator: "、"))\(uniqueLabels.count > 3 ? "等" : "")）"
+                self.inspectorModel.privacyScanStatus = "已自动添加 \(detectedMasks.count) 处隐私遮罩\(labelSummary)"
+                self.status.stringValue = "智能脱敏完成：已添加 \(detectedMasks.count) 处隐私遮罩\(labelSummary)"
             }
         }
     }

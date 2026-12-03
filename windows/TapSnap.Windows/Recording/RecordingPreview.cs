@@ -1081,7 +1081,7 @@ internal sealed partial class RecordingPreview : IDisposable
             try
             {
                 double span = Math.Max(0.1, to - from);
-                int sampleCount = Math.Clamp((int)Math.Ceiling(span / 1.2), 2, 8);
+                int sampleCount = Math.Clamp((int)Math.Ceiling(span / 1.0), 2, 16);
                 double step = span / sampleCount;
                 var detected = new List<RecordingMark>();
                 var maskStyle = new AnnotationStyle { Color = Colors.Black, LineWidth = 2 };
@@ -1089,6 +1089,8 @@ internal sealed partial class RecordingPreview : IDisposable
                 for (int i = 0; i < sampleCount; i++)
                 {
                     if (closed || lifetime.IsCancellationRequested) return;
+                    privacyScanMsg = $"正在抽帧本地扫描敏感信息（{i + 1}/{sampleCount}）…";
+                    SyncStudioUi();
                     double tStart = from + i * step;
                     double tEnd = Math.Min(to, tStart + step);
                     double tMid = Math.Min(to, tStart + step * 0.5);
@@ -1106,7 +1108,9 @@ internal sealed partial class RecordingPreview : IDisposable
                             Math.Abs(existing.Shape.Bounds.Width - rect.Width) < reference.PixelWidth * 0.05);
                         if (mergeIdx >= 0)
                         {
-                            detected[mergeIdx] = detected[mergeIdx] with { End = tEnd };
+                            var mergedRect = Rect.Union(detected[mergeIdx].Shape.Bounds, rect);
+                            var mergedShape = new Annotation(AnnotationTool.Privacy, [mergedRect.TopLeft, mergedRect.BottomRight], maskStyle, detected[mergeIdx].Shape.Text);
+                            detected[mergeIdx] = detected[mergeIdx] with { Shape = mergedShape, End = tEnd };
                         }
                         else
                         {
@@ -1124,8 +1128,10 @@ internal sealed partial class RecordingPreview : IDisposable
                 else
                 {
                     ink.AddMarks(detected.ToArray());
-                    privacyScanMsg = $"已自动添加 {detected.Count} 处隐私遮罩";
-                    status.Text = $"智能脱敏完成：已添加 {detected.Count} 处隐私遮罩";
+                    var labels = detected.Select(m => m.Shape.Text).Where(t => !string.IsNullOrWhiteSpace(t)).Distinct().ToArray();
+                    string summary = labels.Length == 0 ? "" : $"（{string.Join("、", labels.Take(3))}{(labels.Length > 3 ? "等" : "")}）";
+                    privacyScanMsg = $"已自动添加 {detected.Count} 处隐私遮罩{summary}";
+                    status.Text = $"智能脱敏完成：已添加 {detected.Count} 处隐私遮罩{summary}";
                 }
             }
             catch (OperationCanceledException) { }

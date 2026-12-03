@@ -149,13 +149,19 @@ internal static class PrivacyRules
     ];
     private static readonly TimeSpan RegexTimeout = TimeSpan.FromMilliseconds(35);
     private static Regex Pattern(string pattern) => new(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, RegexTimeout);
+    private static Regex SensitivePattern(string pattern) => new(pattern, RegexOptions.CultureInvariant, RegexTimeout);
     private static readonly Regex Email = Pattern(@"[A-Z0-9._%+\-]+\s*@\s*[A-Z0-9\-]+(?:\s*\.\s*[A-Z0-9\-]+)*\s*\.\s*[A-Z]{2,}(?![A-Z0-9\-])");
     private static readonly Regex Numbers = Pattern(@"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?(?:[0-9][ \t\u00a0\u2009\-‐–]?){5,}[0-9X](?![A-Z0-9_]|\.[0-9])");
+    private static readonly Regex StandaloneMaskedMobile = Pattern(@"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?1[3-9][0-9][ \t\-]?[*•●·⋅…xX]{2,6}[ \t\-]?[0-9]{4}(?![A-Z0-9_])");
+    private static readonly Regex StandaloneMaskedIdentity = Pattern(@"(?<![A-Z0-9_.])[1-9][0-9]{5}[ \t]?[*•●·⋅…xX]{4,12}[ \t]?[0-9X]{2,4}(?![A-Z0-9_])");
+    private static readonly Regex StandaloneMaskedCard = Pattern(@"(?<![A-Z0-9_.])(?:[0-9]{4}[ \t\-]?[*•●·⋅…]{3,5}[ \t\-]?[*•●·⋅…]{3,5}[ \t\-]?[0-9]{4}|[0-9]{6}[ \t\-]?[*•●·⋅…]{4,10}[ \t\-]?[0-9]{4})(?![A-Z0-9_])");
     private static readonly Regex Landline = Pattern(@"(?<![A-Z0-9_.])(?:\+86[ \t\-]*)?(?:\(0[1-9][0-9]{1,2}\)|0[1-9][0-9]{1,2})[ \t\-]*[2-9][0-9]{6,7}(?:[ \t]*(?:转|分机|ext\.?)[ \t]*[0-9]{1,6})?(?![A-Z0-9_]|\.[0-9])");
-    private static readonly Regex Ip = Pattern(@"(?<![A-Z0-9_.])(?:[0-9]{1,3}\s*\.\s*){3}[0-9]{1,3}(?:\s*:\s*[0-9]{1,5})?(?![A-Z0-9_.])");
+    private static readonly Regex Ip = Pattern(@"(?<![A-Z0-9_.])(?:[0-9]{1,3}[ \t]*[.,·][ \t]*){3}[0-9]{1,3}(?:[ \t]*:[ \t]*[0-9]{1,5}|/[0-9]{1,2})?(?![A-Z0-9_.])");
     private static readonly Regex Ipv6 = Pattern(@"(?<![0-9A-F:])(?:\[(?:[0-9A-F]{0,4}:){2,}[0-9A-F:.]*\](?::[0-9]{1,5})?|(?:[0-9A-F]{0,4}:){2,}[0-9A-F:.]*)(?![0-9A-F:])");
     private static readonly Regex Host = Pattern(@"(?<![A-Z0-9_\-])(?:[A-Z0-9](?:[A-Z0-9\-]*[A-Z0-9])?\.)+[A-Z][A-Z0-9\-]*(?::[0-9]{1,5})?(?![A-Z0-9_\-])");
-    private static readonly Regex Token = Pattern(@"(?<![A-Z0-9_-])(?:eyJ[A-Z0-9_-]{5,}\.[A-Z0-9_-]{6,}\.[A-Z0-9_-]+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[A-Z0-9_-]{2,32}[ \t]*[*•●·⋅…]{3,}[ \t]*[A-Z0-9]{3,16}|gh[pousr]_[A-Z0-9]{20,}|github_pat_[A-Z0-9_]{20,}|sk-[A-Z0-9_-]{20,}|xox[baprs]-[A-Z0-9-]{10,})(?![A-Z0-9_-])");
+    private static readonly Regex Token = Pattern(@"(?<![A-Z0-9_-])(?:eyJ[A-Z0-9_-]{5,}\.[A-Z0-9_-]{6,}\.[A-Z0-9_-]+|(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-|glpat-|LTAI|AKIA|ASIA|AKID|(?:sk|pk|rk)_(?:live|test)_|whsec_)[A-Z0-9_-]{1,32}[ \t]*(?:[*•●·⋅…][*•●·⋅….\- \t]*|\.{3,}[ \t]*)[A-Z0-9]{3,16}|gh[pousr]_[A-Z0-9]{20,}|github_pat_[A-Z0-9_]{20,}|sk-[A-Z0-9_-]{20,}|xox[baprs]-[A-Z0-9-]{10,})(?![A-Z0-9_-])");
+    private static readonly Regex CloudToken = SensitivePattern(@"(?<![A-Za-z0-9_-])(?:AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|LTAI[A-Za-z0-9]{12,24}|AKID[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{16,}|whsec_[A-Za-z0-9]{16,})(?![A-Za-z0-9_-])");
+    private static readonly Regex WebhookToken = Pattern(@"(?:open\.(?:feishu\.cn|larksuite\.com)/open-apis/bot/v2/hook/(?<value>[A-Z0-9\-]{16,})|qyapi\.weixin\.qq\.com/cgi-bin/webhook/send\?key=(?<value>[A-Z0-9\-]{16,})|hooks\.slack\.com/services/(?<value>[A-Z0-9/]{20,}))");
     private static readonly Regex UnlabelledToken = Pattern(@"(?<![A-Z0-9_])[A-Z0-9_-]{24,128}(?![A-Z0-9_-])");
     private static readonly Regex ContinuationToken = Pattern(@"^[A-Z0-9_+./=\-]{10,}$");
     private static readonly Regex ContinuationLabel = Pattern(@"^(?:[A-Z][A-Z0-9_-]{0,22}|[\p{IsCJKUnifiedIdeographs}]{2,8})\s*[:=]");
@@ -197,7 +203,7 @@ internal static class PrivacyRules
             var line = lines[lineIndex];
             string content = Normalize(line.Text);
             var header = headers.Where(header => !ReferenceEquals(line, header.Line) && Adjacent(header.Line.Bounds, line.Bounds))
-                .OrderBy(header => Math.Abs(line.Bounds.Top - header.Line.Bounds.Top) + Math.Max(0, line.Bounds.Left - header.Line.Bounds.Right))
+                .OrderBy(header => HeaderDistance(header.Line.Bounds, line.Bounds))
                 .FirstOrDefault();
             var allLabels = AnyHeader.Matches(content);
             void Add(PrivacyRuleKind kind, int index, int length, bool strong = true)
@@ -229,6 +235,11 @@ internal static class PrivacyRules
                 Add(PrivacyRuleKind.Landline, match.Index, match.Length, !header.IsOrder && !Order.IsMatch(content[..match.Index]));
             foreach (Match match in Token.Matches(content))
                 Add(PrivacyRuleKind.Token, match.Index, match.Length);
+            foreach (Match match in CloudToken.Matches(content))
+                Add(PrivacyRuleKind.Token, match.Index, match.Length);
+            foreach (Match match in WebhookToken.Matches(content))
+                if (match.Groups["value"].Success)
+                    Add(PrivacyRuleKind.Token, match.Groups["value"].Index, match.Groups["value"].Length);
             if (allLabels.Count == 0 && !content.Contains("://", StringComparison.Ordinal))
                 foreach (Match match in UnlabelledToken.Matches(content))
                     if (match.Value.Any(char.IsAsciiDigit) && match.Value.Any(char.IsAsciiLetter))
@@ -279,6 +290,27 @@ internal static class PrivacyRules
                 else if (PassesLuhn(digits))
                     Add(PrivacyRuleKind.BankCard, match.Index, match.Length, !order && header.IsHeader && header.Kind == PrivacyRuleKind.BankCard);
             }
+            foreach (Match match in StandaloneMaskedMobile.Matches(content))
+            {
+                string digits = Compact(match.Value);
+                bool order = header.IsOrder || Order.IsMatch(content[..match.Index]);
+                if (digits.Length is >= 9 and <= 13)
+                    Add(PrivacyRuleKind.Mobile, match.Index, match.Length, !order);
+            }
+            foreach (Match match in StandaloneMaskedIdentity.Matches(content))
+            {
+                string digits = Compact(match.Value);
+                bool order = header.IsOrder || Order.IsMatch(content[..match.Index]);
+                if (digits.Length is >= 14 and <= 20)
+                    Add(PrivacyRuleKind.Identity, match.Index, match.Length, !order);
+            }
+            foreach (Match match in StandaloneMaskedCard.Matches(content))
+            {
+                string digits = Compact(match.Value);
+                bool order = header.IsOrder || Order.IsMatch(content[..match.Index]);
+                if (digits.Length is >= 14 and <= 20)
+                    Add(PrivacyRuleKind.BankCard, match.Index, match.Length, !order);
+            }
 
             foreach (var field in Fields)
             {
@@ -301,6 +333,7 @@ internal static class PrivacyRules
                     var matched = FieldValues[field.Kind].Match(content[start..end]);
                     if (!matched.Success) return;
                     string value = matched.Value.TrimEnd();
+                    if (IsUIPlaceholder(value, field.Kind)) return;
                     if (field.Kind == PrivacyRuleKind.Token &&
                         (value.Equals("bearer", StringComparison.OrdinalIgnoreCase) || value.Equals("basic", StringComparison.OrdinalIgnoreCase)))
                         return;
@@ -375,15 +408,64 @@ internal static class PrivacyRules
         return accepted.OrderBy(candidate => candidate.Bounds.Top).ThenBy(candidate => candidate.Bounds.Left).ToArray();
     }
 
+    private static readonly HashSet<string> ChinesePlaceholders = new(StringComparer.Ordinal)
+    {
+        "管理", "设置", "配置", "重置", "修改", "更改", "更换", "忘记", "忘记密码", "找回密码",
+        "安全", "安全中心", "中心", "权限", "未设置", "未填写", "未绑定", "未验证",
+        "已启用", "已开启", "已关闭", "已绑定", "已验证", "暂无", "无", "必填", "选填", "可选", "默认",
+        "发送", "获取", "发送验证码", "获取验证码", "重新发送", "点击", "查看", "复制", "隐藏", "显示",
+        "生成", "创建", "新建", "删除", "编辑", "保存", "取消", "确认", "提交", "登录", "注册",
+        "输入", "请输入", "填写", "请填写"
+    };
+    private static readonly string[] ChinesePlaceholderPrefixes =
+    [
+        "请输入", "请填写", "请选择", "忘记密码", "找回密码", "发送验证码", "获取验证码", "点击"
+    ];
+    private static readonly HashSet<string> EnglishPlaceholders = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "required", "optional", "none", "null", "nil", "undefined", "n/a", "empty", "unknown",
+        "default", "placeholder", "settings", "setting", "management", "manage", "security",
+        "forgot", "reset", "change", "edit", "update", "create", "generate", "delete", "remove",
+        "copy", "show", "hide", "view", "enable", "enabled", "disable", "disabled",
+        "enter", "input", "type", "select", "choose", "login", "signin", "signup", "submit", "cancel", "save", "confirm"
+    };
+    private static readonly string[] EnglishPlaceholderPrefixes =
+    [
+        "enter ", "input ", "please ", "forgot ", "your "
+    ];
+
+    private static bool IsUIPlaceholder(string raw, PrivacyRuleKind kind)
+    {
+        string trimmed = raw.Trim(' ', '\t', '\r', '\n', '?', ':', '？', '：', '!', '！', '(', ')', '（', '）', '[', ']', '【', '】');
+        if (trimmed.Length == 0 || trimmed.All(c => c is '-' or '—' or '_' or '/' or '\\'))
+            return true;
+        if (kind == PrivacyRuleKind.Cookie)
+            return false;
+        if (ChinesePlaceholders.Contains(trimmed) || ChinesePlaceholderPrefixes.Any(prefix => trimmed.StartsWith(prefix, StringComparison.Ordinal)))
+            return true;
+        if (EnglishPlaceholders.Contains(trimmed) || EnglishPlaceholderPrefixes.Any(prefix => trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        return false;
+    }
+
     private static bool Adjacent(RectangleF header, RectangleF cell)
     {
         double height = Math.Max(1, Math.Max(header.Height, cell.Height));
         double below = cell.Top - header.Top;
+        double overlapX = Math.Min(cell.Right, header.Right) - Math.Max(cell.Left, header.Left);
         bool column = below > height * .6 && below < 360 &&
-                      Math.Abs(cell.Left - header.Left) <= Math.Max(18, header.Width * .24);
-        bool row = Math.Abs(cell.Top + cell.Height / 2 - header.Top - header.Height / 2) <= height * .4 &&
-                   cell.Left >= header.Right - 2 && cell.Left - header.Right <= Math.Max(40, height * 5);
+                      (Math.Abs(cell.Left - header.Left) <= Math.Max(44, header.Width * .5) ||
+                       overlapX >= Math.Min(cell.Width, header.Width) * .5);
+        bool row = Math.Abs(cell.Top + cell.Height / 2 - header.Top - header.Height / 2) <= height * .45 &&
+                   cell.Left >= header.Right - 2 && cell.Left - header.Right <= Math.Max(60, height * 6);
         return column || row;
+    }
+
+    private static double HeaderDistance(RectangleF header, RectangleF cell)
+    {
+        double dy = Math.Abs(cell.Top + cell.Height / 2 - (header.Top + header.Height / 2));
+        double dx = cell.Top > header.Bottom ? Math.Abs(cell.Left - header.Left) * 1.2 : Math.Max(0, cell.Left - header.Right);
+        return dy + dx;
     }
 
     private static bool AdjacentLine(RectangleF previous, RectangleF line)
@@ -446,12 +528,20 @@ internal static class PrivacyRules
 
     private static bool IsPrivateIp(string raw)
     {
+        if (raw.Contains(", ", StringComparison.Ordinal) || raw.Contains(" ,", StringComparison.Ordinal))
+            return false;
         string value = new(raw.Where(character => !char.IsWhiteSpace(character)).ToArray());
         if (value.StartsWith('['))
         {
             int end = value.IndexOf(']');
             if (end < 0 || (end + 1 < value.Length && !ValidPort(value[(end + 2)..]))) return false;
             value = value[1..end];
+        }
+        else if (value.Contains('/'))
+        {
+            int slash = value.IndexOf('/');
+            if (!int.TryParse(value[(slash + 1)..], out int prefix) || prefix is < 0 or > 32) return false;
+            value = value[..slash];
         }
         else if (value.Count(character => character == ':') == 1)
         {
@@ -460,13 +550,21 @@ internal static class PrivacyRules
             value = value[..end];
         }
 
+        if (!value.Contains(':'))
+        {
+            if (value.Count(character => character == '.') < 2)
+                return false;
+            value = value.Replace(',', '.').Replace('·', '.');
+        }
+
         if (!IPAddress.TryParse(value, out var ip)) return false;
         byte[] octets = ip.GetAddressBytes();
         if (ip.AddressFamily == AddressFamily.InterNetworkV6)
             return ip.IsIPv6LinkLocal || ip.Equals(IPAddress.IPv6Loopback) || (octets[0] & 0xfe) == 0xfc;
         return octets[0] is 10 or 127 || (octets[0] == 192 && octets[1] == 168) ||
                (octets[0] == 172 && octets[1] is >= 16 and <= 31) ||
-               (octets[0] == 169 && octets[1] == 254);
+               (octets[0] == 169 && octets[1] == 254) ||
+               (octets[0] == 100 && octets[1] is >= 64 and <= 127);
     }
 
     private static bool ValidPort(string value) => int.TryParse(value, out int port) && port is >= 1 and <= 65535;

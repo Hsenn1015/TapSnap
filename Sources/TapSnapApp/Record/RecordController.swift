@@ -300,7 +300,12 @@ final class RecordController {
     @MainActor
     private func showPreview(videoURL: URL, on screen: NSScreen? = nil) {
         preview?.close()
-        let panel = RecordingPreviewPanel(videoURL: videoURL, theme: environment.theme, edits: lastRecordingEdits)
+        let panel = RecordingPreviewPanel(
+            videoURL: videoURL,
+            theme: environment.theme,
+            edits: lastRecordingEdits,
+            privacySettings: environment.config.settings.privacy
+        )
         panel.onClose = { [weak self, weak panel] in
             guard let self, let panel, preview === panel else { return }
             if videoURL == lastRecordingURL { lastRecordingEdits = panel.edits }

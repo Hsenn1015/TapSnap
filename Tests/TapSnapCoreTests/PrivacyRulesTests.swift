@@ -110,6 +110,44 @@ final class PrivacyRulesTests: XCTestCase {
         XCTAssertThrowsError(try matches("INT-0123", settings: settings))
     }
 
+    func testStandaloneMaskedNumbersCloudKeysCIDRAndLowConfidenceDeterministicMatches() throws {
+        let masked = try matches("联系 138****8888 / 310101********1234 / 6222 **** **** 1234", confidence: 0.25)
+        XCTAssertEqual(masked.map(\.0), [PrivacyRule.mobile.title, PrivacyRule.identity.title, PrivacyRule.bankCard.title])
+        XCTAssertEqual(masked.map(\.1), ["138****8888", "310101********1234", "6222 **** **** 1234"])
+        XCTAssertTrue(masked.allSatisfy(\.2))
+
+        let keys = try matches("AKIAIOSFODNN7EXAMPLE LTAI5tMockAliyunKey1234 glpat-MockGitLabToken123456 sk_live_MockStripeSecret123456 https://open.feishu.cn/open-apis/bot/v2/hook/11111111-2222-3333-4444-555555555555", confidence: 0.25)
+        XCTAssertEqual(keys.map(\.0), Array(repeating: PrivacyRule.token.title, count: 5))
+        XCTAssertTrue(keys.allSatisfy(\.2))
+
+        let ips = try matches("网段 192.168.1.0/24 隧道 100.64.12.34 误识 192,168.99.20 列表 10, 20, 30, 40", confidence: 0.25)
+        XCTAssertEqual(ips.map(\.1), ["192.168.1.0/24", "100.64.12.34", "192,168.99.20"])
+        XCTAssertTrue(ips.allSatisfy(\.2))
+    }
+
+    func testUIPlaceholdersAreIgnoredAndIndentedFormHeadersAssociate() throws {
+        XCTAssertTrue(try matches("密码 忘记密码？  账号 管理  密钥 设置  地址 未填写  Name Optional").isEmpty)
+        let lines = [
+            line("银行卡号", x: 20, y: 10),
+            line(testPAN, x: 52, y: 42)
+        ]
+        let found = try TextRules(settings: PrivacySettings()).matches(in: lines)
+        XCTAssertEqual(found.count, 1)
+        XCTAssertEqual(found.first?.label, PrivacyRule.bankCard.title)
+        XCTAssertEqual(found.first?.covered, true)
+    }
+
+    func testProportionalSliceAvoidsFullLineOverMasking() {
+        let text = "服务器地址：192.168.99.20  状态：运行中"
+        let range = (text as NSString).range(of: "192.168.99.20")
+        let lineRect = CGRect(x: 100, y: 200, width: 400, height: 18)
+        let slice = PrivacyScanner.proportionalSlice(range: range, in: text, line: lineRect)
+        XCTAssertNotNil(slice)
+        XCTAssertGreaterThan(slice!.minX, 170)
+        XCTAssertLessThan(slice!.maxX, 380)
+        XCTAssertLessThan(slice!.width, 180)
+    }
+
     private func line(_ text: String, x: CGFloat, y: CGFloat) -> PrivacyTextLine {
         PrivacyTextLine(text: text, rect: CGRect(x: x, y: y, width: 100, height: 18), confidence: 0.99)
     }

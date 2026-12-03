@@ -19,17 +19,44 @@ struct PrivacyTextLocation {
     let tile: CGRect
     let line: PrivacyTextLine
 
-    func promotingProviderToken(_ match: PrivacyTextMatch, settings: PrivacySettings) -> PrivacyTextMatch {
-        // The known prefix plus a complete masked value identifies the same secret in either OCR candidate.
-        guard match.label == PrivacyRule.token.title, settings[.token] == .automatic,
-              let range = Range(match.range, in: line.normalized),
-              TextRules.isMaskedProviderToken(String(line.normalized[range])) else { return match }
+    func promotingDeterministic(_ match: PrivacyTextMatch, settings: PrivacySettings) -> PrivacyTextMatch {
+        // High-certainty patterns (masked/known secrets, private IPs, emails, checksum-verified IDs)
+        // identify the same sensitive value in alternative OCR candidates.
+        guard let rule = PrivacyRule.allCases.first(where: { $0.title == match.label }),
+              settings[rule] == .automatic,
+              let range = Range(match.range, in: line.normalized) else { return match }
+        let value = String(line.normalized[range])
+        let deterministic: Bool
+        switch rule {
+        case .token:
+            deterministic = TextRules.isHighConfidenceToken(value)
+        case .privateIP:
+            deterministic = TextRules.isPrivateIPv4(value) || TextRules.isPrivateIPv6(value)
+        case .email:
+            deterministic = value.contains("@") && value.contains(".")
+        case .identity:
+            deterministic = TextRules.isIdentity(value.filter { !$0.isWhitespace && !"-‐–".contains($0) }.uppercased())
+        default:
+            deterministic = false
+        }
+        guard deterministic else { return match }
         return PrivacyTextMatch(label: match.label, line: match.line, range: match.range, covered: true)
     }
 
     func finding(for match: PrivacyTextMatch, inside imageBounds: CGRect) -> PrivacyFinding {
-        let fragment = Range(match.range, in: candidate.string).flatMap { range in
+        let proportional = PrivacyScanner.proportionalSlice(range: match.range, in: line.normalized, line: line.rect)
+        var fragment = Range(match.range, in: candidate.string).flatMap { range in
             (try? candidate.boundingBox(for: range)).map { PrivacyScanner.pixels($0.boundingBox, in: tile) }
+        }
+        if let box = fragment,
+           match.range.length < line.normalized.utf16.count,
+           let proportional,
+           box.width >= line.rect.width * 0.96,
+           proportional.width < line.rect.width * 0.72 {
+            // Vision occasionally returns the whole line box for a sub-range; avoid blanking neighboring text.
+            fragment = proportional
+        } else if fragment == nil || fragment?.isEmpty == true || (fragment.map { !$0.intersects(line.rect) } ?? true) {
+            fragment = proportional
         }
         let rect = PrivacyScanner.coverageRect(fragment: fragment, line: line.rect, inside: imageBounds)
         return PrivacyFinding(label: match.label, bounds: rect, isCovered: match.covered)
@@ -73,57 +100,77 @@ public enum PrivacyScanner {
             return PrivacyScanResult(findings: [], text: [], matches: [], imageBounds: imageBounds)
         }
         let rules = try TextRules(settings: settings)
-        let tiles = tileRects(width: image.width, height: image.height)
+        let textTiles = textTileRects(width: image.width, height: image.height)
+        let visualTiles = tileRects(width: image.width, height: image.height)
         var textLocations: [PrivacyTextLocation] = []
         var alternatives: [Int: PrivacyTextLocation] = [:]
         var findings: [PrivacyFinding] = []
 
-        for rect in tiles {
-            if cancelled() { throw CancellationError() }
-            try autoreleasepool {
-                guard let patch = tiles.count == 1 ? image : image.cropping(to: rect) else {
-                    throw PrivacyScanError.imageProcessingFailed
-                }
-                let text = VNRecognizeTextRequest()
-                text.recognitionLevel = .accurate
-                text.usesLanguageCorrection = false
-                text.automaticallyDetectsLanguage = false
-                if readsText {
+        if readsText {
+            for rect in textTiles {
+                if cancelled() { throw CancellationError() }
+                try autoreleasepool {
+                    guard let patch = textTiles.count == 1 ? image : image.cropping(to: rect) else {
+                        throw PrivacyScanError.imageProcessingFailed
+                    }
+                    let text = VNRecognizeTextRequest()
+                    text.recognitionLevel = .accurate
+                    text.usesLanguageCorrection = false
+                    text.automaticallyDetectsLanguage = false
+                    // Default Vision minimumTextHeight (~0.031) skips small 10-14px UI text on 1080p/2K screens.
+                    text.minimumTextHeight = 0.004
                     let supported = try text.supportedRecognitionLanguages()
                     let languages = ["zh-Hans", "en-US"].filter(supported.contains)
                     if !languages.isEmpty { text.recognitionLanguages = languages }
-                }
-                let codes = VNDetectBarcodesRequest()
-                let faces = VNDetectFaceRectanglesRequest()
-                let requests: [VNRequest] = [readsText ? text : nil, scansCodes ? codes : nil, scansFaces ? faces : nil].compactMap { $0 }
-                try VNImageRequestHandler(cgImage: patch).perform(requests)
-                if readsText {
+                    let textPatch = upscaledForText(patch) ?? patch
+                    try VNImageRequestHandler(cgImage: textPatch).perform([text])
                     for observation in text.results ?? [] {
-                        let candidates = observation.topCandidates(2)
+                        let candidates = observation.topCandidates(3)
                         guard let candidate = candidates.first, !candidate.string.isEmpty else { continue }
                         let bounds = pixels(observation.boundingBox, in: rect)
-                        // Keep a complete line from either side of a tile seam.
+                        // Keep a complete line from either side of a vertical tile seam.
                         if (rect.minY > 0 && bounds.minY < rect.minY + 2)
                             || (rect.maxY < imageBounds.maxY && bounds.maxY > rect.maxY - 2) { continue }
+                        // Drop short fragments clipped by an internal horizontal tile seam;
+                        // the overlapping neighbor tile contains the intact line.
+                        let touchesInternalXSeam = (rect.minX > 0 && bounds.minX < rect.minX + 2)
+                            || (rect.maxX < imageBounds.maxX && bounds.maxX > rect.maxX - 2)
+                        if touchesInternalXSeam && bounds.width < 220 { continue }
                         func location(_ text: VNRecognizedText) -> PrivacyTextLocation {
                             PrivacyTextLocation(candidate: text, tile: rect,
                                                 line: .init(text: text.string, rect: bounds, confidence: text.confidence))
                         }
-                        if let alternative = candidates.dropFirst().first,
-                           alternative.confidence >= 0.4, alternative.string != candidate.string {
+                        if let alternative = candidates.dropFirst().first(where: {
+                            $0.confidence >= 0.2 && $0.string != candidate.string
+                        }) {
                             alternatives[textLocations.count] = location(alternative)
                         }
                         textLocations.append(location(candidate))
                     }
                 }
-                if scansCodes {
-                    for observation in codes.results ?? [] {
-                        appendVisual(.barcode, rect: pixels(observation.boundingBox, in: rect), confidence: observation.confidence)
+            }
+        }
+
+        if scansCodes || scansFaces {
+            for rect in visualTiles {
+                if cancelled() { throw CancellationError() }
+                try autoreleasepool {
+                    guard let patch = visualTiles.count == 1 ? image : image.cropping(to: rect) else {
+                        throw PrivacyScanError.imageProcessingFailed
                     }
-                }
-                if scansFaces {
-                    for observation in faces.results ?? [] {
-                        appendVisual(.face, rect: pixels(observation.boundingBox, in: rect), confidence: observation.confidence)
+                    let codes = VNDetectBarcodesRequest()
+                    let faces = VNDetectFaceRectanglesRequest()
+                    let visualRequests: [VNRequest] = [scansCodes ? codes : nil, scansFaces ? faces : nil].compactMap { $0 }
+                    try VNImageRequestHandler(cgImage: patch).perform(visualRequests)
+                    if scansCodes {
+                        for observation in codes.results ?? [] {
+                            appendVisual(.barcode, rect: pixels(observation.boundingBox, in: rect), confidence: observation.confidence)
+                        }
+                    }
+                    if scansFaces {
+                        for observation in faces.results ?? [] {
+                            appendVisual(.face, rect: pixels(observation.boundingBox, in: rect), confidence: observation.confidence)
+                        }
                     }
                 }
             }
@@ -135,14 +182,14 @@ public enum PrivacyScanner {
         for match in matches {
             if cancelled() { throw CancellationError() }
             let location = textLocations[match.line]
-            findings.append(location.finding(for: location.promotingProviderToken(match, settings: settings), inside: imageBounds))
+            findings.append(location.finding(for: location.promotingDeterministic(match, settings: settings), inside: imageBounds))
         }
         if !alternatives.isEmpty {
             let alternateLines = lines.enumerated().map { alternatives[$0.offset]?.line ?? $0.element }
             for match in try rules.matches(in: alternateLines, includeCustom: false, cancelled: cancelled) {
                 guard let alternate = alternatives[match.line] else { continue }
                 let suggestion = PrivacyTextMatch(label: match.label, line: match.line, range: match.range, covered: false)
-                findings.append(alternate.finding(for: alternate.promotingProviderToken(suggestion, settings: settings), inside: imageBounds))
+                findings.append(alternate.finding(for: alternate.promotingDeterministic(suggestion, settings: settings), inside: imageBounds))
             }
         }
         return PrivacyScanResult(findings: coalesced(findings.filter { !$0.bounds.isEmpty }),
@@ -158,7 +205,7 @@ public enum PrivacyScanner {
         }
     }
 
-    /// Overlapping bands keep text near a seam at its original resolution.
+    /// Overlapping bands keep visual detections near a seam at original resolution.
     static func tileRects(width: Int, height: Int) -> [CGRect] {
         let tileHeight = 2_048
         let overlap = 192
@@ -173,9 +220,96 @@ public enum PrivacyScanner {
         return rects
     }
 
+    /// 2D overlapping tiles keep small 10-13px UI text inside Vision's internal detector resolution
+    /// on wide 1080p/2K/Retina screens instead of shrinking the entire screen into a single pass.
+    static func textTileRects(width: Int, height: Int) -> [CGRect] {
+        let maxSinglePassSide = 1_200
+        let tileSide = 1_024
+        let overlap = 256
+        func spans(_ total: Int) -> [(Int, Int)] {
+            guard total > maxSinglePassSide else { return [(0, total)] }
+            var result: [(Int, Int)] = []
+            var start = 0
+            while start < total {
+                if start + tileSide >= total {
+                    result.append((max(0, total - tileSide), min(tileSide, total)))
+                    break
+                }
+                result.append((start, tileSide))
+                start += tileSide - overlap
+            }
+            return result
+        }
+        var rects: [CGRect] = []
+        for (y, h) in spans(height) {
+            for (x, w) in spans(width) {
+                rects.append(CGRect(x: x, y: y, width: w, height: h))
+            }
+        }
+        return rects
+    }
+
     fileprivate static func pixels(_ rect: CGRect, in tile: CGRect) -> CGRect {
         CGRect(x: tile.minX + rect.minX * tile.width, y: tile.minY + (1 - rect.maxY) * tile.height,
                width: rect.width * tile.width, height: rect.height * tile.height)
+    }
+
+    /// Upscale 1x screenshots, cropped regions, and 1080p video frames 2x so small 10-13px UI text
+    /// (IPs, emails, keys) is legible to Vision without doubling already-Retina captures.
+    private static func upscaledForText(_ image: CGImage) -> CGImage? {
+        let width = image.width
+        let height = image.height
+        guard width >= 16, height >= 16,
+              max(width, height) <= 2_100,
+              width * height <= 2_400_000 else { return nil }
+        let targetWidth = width * 2
+        let targetHeight = height * 2
+        let colorSpace = image.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace.model == .rgb ? colorSpace : CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight))
+        return context.makeImage()
+    }
+
+    static func proportionalSlice(range: NSRange, in text: String, line: CGRect) -> CGRect? {
+        guard !line.isEmpty, range.length > 0 else { return nil }
+        let ns = text as NSString
+        let totalUnits = ns.length
+        guard totalUnits > 0 else { return nil }
+        let startUnit = max(0, min(range.location, totalUnits))
+        let endUnit = max(startUnit, min(NSMaxRange(range), totalUnits))
+        guard endUnit > startUnit else { return nil }
+        if startUnit == 0 && endUnit == totalUnits { return line }
+
+        var totalWeight: CGFloat = 0
+        var startWeight: CGFloat = 0
+        var endWeight: CGFloat = 0
+        for index in 0..<totalUnits {
+            let unit = ns.character(at: index)
+            let weight: CGFloat
+            if unit >= 0x2E80 {
+                weight = 1.85
+            } else if let scalar = UnicodeScalar(unit), " .,:;il|!1'\"`\t".unicodeScalars.contains(scalar) {
+                weight = 0.55
+            } else {
+                weight = 1.0
+            }
+            if index < startUnit { startWeight += weight }
+            if index < endUnit { endWeight += weight }
+            totalWeight += weight
+        }
+        guard totalWeight > 0, endWeight > startWeight else { return nil }
+        let x = line.minX + (startWeight / totalWeight) * line.width
+        let width = ((endWeight - startWeight) / totalWeight) * line.width
+        return CGRect(x: x, y: line.minY, width: max(1, width), height: line.height)
     }
 
     static func coverageRect(fragment: CGRect?, line: CGRect, inside bounds: CGRect) -> CGRect {

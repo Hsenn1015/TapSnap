@@ -305,3 +305,25 @@ finally
 {
     if (Directory.Exists(tempOcrRoot)) Directory.Delete(tempOcrRoot, true);
 }
+
+var standaloneMasked = PrivacyRules.Match([Line("联系 138****8888 / 310101********1234 / 6222 **** **** 1234")], new RecognitionSettings());
+Require(standaloneMasked.Count == 3 &&
+    standaloneMasked[0].Label == "大陆手机号" && standaloneMasked[0].ApplyAutomatically &&
+    standaloneMasked[1].Label == "身份证号" && standaloneMasked[1].ApplyAutomatically &&
+    standaloneMasked[2].Label == "银行卡号" && standaloneMasked[2].ApplyAutomatically,
+    "无需显式字段标签即可自动识别脱敏手机号、身份证号和银行卡号");
+
+var cloudSecrets = PrivacyRules.Match([Line("AKIAIOSFODNN7EXAMPLE LTAI5tMockAliyunKey1234 glpat-MockGitLabToken123456 sk_live_MockStripeSecret123456 https://open.feishu.cn/open-apis/bot/v2/hook/11111111-2222-3333-4444-555555555555")], new RecognitionSettings());
+Require(cloudSecrets.Count == 5 && cloudSecrets.All(match => match.Label == "Token、API Key 和密钥" && match.ApplyAutomatically),
+    "自动识别 AWS、阿里云、GitLab、Stripe 和飞书 Webhook 密钥");
+
+var ipCases = PrivacyRules.Match([Line("网段 192.168.1.0/24 隧道 100.64.12.34 误识 192,168.99.20 列表 10, 20, 30, 40")], new RecognitionSettings());
+Require(ipCases.Count == 3 && ipCases.All(match => match.Label == "内网 IP 和端口" && match.ApplyAutomatically),
+    "支持 CIDR、CGNAT 与单处 OCR 逗号误识的内网 IP，且不误伤逗号数字列表");
+
+var uiPlaceholders = PrivacyRules.Match([Line("密码: 忘记密码？  账号: 管理  密钥: 设置  地址: 未填写  Name: Optional")], new RecognitionSettings());
+Require(uiPlaceholders.Count == 0, "过滤常见界面占位文案与操作按钮词，降低误报");
+
+var indentedCard = PrivacyRules.Match([Line("银行卡号", x: 20, y: 10), Line("4111 1111 1111 1111", x: 52, y: 42)], new RecognitionSettings());
+Require(indentedCard.Count == 1 && indentedCard[0].Label == "银行卡号" && indentedCard[0].ApplyAutomatically,
+    "表单标签与下方带内边距缩进的输入框值可正确关联");
