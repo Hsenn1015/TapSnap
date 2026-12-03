@@ -272,6 +272,52 @@ public enum DropGalleryEdge: String, CaseIterable, Codable, Hashable, Sendable {
     }
 }
 
+public enum AppSnapshotTrigger: String, CaseIterable, Codable, Hashable, Sendable {
+    case doubleCommand
+    case doubleOption
+    case doubleControl
+    case doubleShift
+    case customShortcut
+    case off
+
+    public var displayName: String {
+        switch self {
+        case .doubleCommand: return "双击 ⌘"
+        case .doubleOption: return "双击 ⌥"
+        case .doubleControl: return "双击 ⌃"
+        case .doubleShift: return "双击 ⇧"
+        case .customShortcut: return "自定义快捷键"
+        case .off: return "关闭"
+        }
+    }
+
+    public var doubleTapModifier: DoubleTapModifierDetector.Modifier? {
+        switch self {
+        case .doubleCommand: return .command
+        case .doubleOption: return .option
+        case .doubleControl: return .control
+        case .doubleShift: return .shift
+        case .customShortcut, .off: return nil
+        }
+    }
+}
+
+public enum AppSnapshotOutput: String, CaseIterable, Codable, Hashable, Sendable {
+    case copy
+    case pin
+    case edit
+    case save
+
+    public var displayName: String {
+        switch self {
+        case .copy: return "复制到剪贴板"
+        case .pin: return "贴图到桌面"
+        case .edit: return "打开编辑器"
+        case .save: return "保存到默认目录"
+        }
+    }
+}
+
 public enum SelectionBorderStyle: String, CaseIterable, Sendable {
     case liquidGlass, viewfinder, editorial, pixelSteps, titanium, fabricStitch, dualWingHUD
 
@@ -537,6 +583,16 @@ public struct Settings: Codable, Hashable, Sendable {
         }
         public var showMagnifier = true
         public var showSelectionSize = true
+        private var appSnapshotTriggerRaw: String?
+        private var appSnapshotOutputRaw: String?
+        public var appSnapshotTrigger: AppSnapshotTrigger {
+            get { appSnapshotTriggerRaw.flatMap(AppSnapshotTrigger.init(rawValue:)) ?? .doubleCommand }
+            set { appSnapshotTriggerRaw = newValue == .doubleCommand ? nil : newValue.rawValue }
+        }
+        public var appSnapshotOutput: AppSnapshotOutput {
+            get { appSnapshotOutputRaw.flatMap(AppSnapshotOutput.init(rawValue:)) ?? .copy }
+            set { appSnapshotOutputRaw = newValue == .copy ? nil : newValue.rawValue }
+        }
         private var allowDemoCapture: Bool?
         private var includePinsInScreenshots: Bool?
         public var includesPinsInScreenshots: Bool {

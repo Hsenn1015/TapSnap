@@ -12,6 +12,8 @@ internal sealed class PriorityHotkeys : IDisposable
     private static readonly uint[] ModifierKeys = [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x5b, 0x5c];
     private readonly Dictionary<int, (Hotkey Key, Action Invoke)> bindings = new();
     private readonly HashSet<uint> consuming = new();
+    private readonly DoubleTapDetector doubleTap = new(AppSnapshotTriggerKind.Off);
+    private Action? doubleTapAction;
     private readonly KeyboardProc callback;
     private readonly Dispatcher dispatcher;
     private readonly Thread thread;
@@ -52,11 +54,38 @@ internal sealed class PriorityHotkeys : IDisposable
         });
     }
 
+    public void SetDoubleTap(AppSnapshotTriggerKind trigger, Action? dispatch) => dispatcher.Invoke(() =>
+    {
+        doubleTap.Target = trigger;
+        doubleTapAction = dispatch;
+        bool needsDoubleTap = dispatch is not null &&
+            trigger is AppSnapshotTriggerKind.DoubleCtrl or AppSnapshotTriggerKind.DoubleAlt or AppSnapshotTriggerKind.DoubleShift;
+        if (needsDoubleTap)
+        {
+            if (hook == IntPtr.Zero) StartHook();
+        }
+        else if (bindings.Count == 0)
+        {
+            StopHook();
+        }
+    });
+
     public void Remove(int id) => dispatcher.Invoke(() =>
     {
         if (!bindings.Remove(id) || bindings.Count != 0) return;
-        StopHook();
+        bool needsDoubleTap = doubleTapAction is not null &&
+            doubleTap.Target is AppSnapshotTriggerKind.DoubleCtrl or AppSnapshotTriggerKind.DoubleAlt or AppSnapshotTriggerKind.DoubleShift;
+        if (!needsDoubleTap) StopHook();
     });
+
+    private bool StartHook()
+    {
+        held = 0;
+        for (int i = 0; i < ModifierKeys.Length; i++)
+            if ((GetAsyncKeyState((int)ModifierKeys[i]) & 0x8000) != 0) held |= (byte)(1 << i);
+        hook = SetWindowsHookExW(13, callback, GetModuleHandleW(null), 0);
+        return hook != IntPtr.Zero;
+    }
 
     private IntPtr HandleKey(int code, IntPtr message, IntPtr data)
     {
@@ -72,6 +101,25 @@ internal sealed class PriorityHotkeys : IDisposable
                 {
                     if (released) held &= (byte)~(1 << index);
                     else held |= (byte)(1 << index);
+                }
+
+                if (doubleTapAction is { } onDoubleTap)
+                {
+                    byte targetMask = doubleTap.Target switch
+                    {
+                        AppSnapshotTriggerKind.DoubleShift => 0x03,
+                        AppSnapshotTriggerKind.DoubleCtrl => 0x0c,
+                        AppSnapshotTriggerKind.DoubleAlt => 0x30,
+                        _ => 0x00
+                    };
+                    bool otherMods = (held & ~targetMask) != 0;
+                    if (doubleTap.Feed(key, released, Environment.TickCount64, otherMods))
+                        onDoubleTap();
+                }
+
+                if (index >= 0)
+                {
+                    // Modifier state already updated above.
                 }
                 else if (released)
                 {

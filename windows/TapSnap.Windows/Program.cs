@@ -75,6 +75,7 @@ internal sealed class TapSnapHost : IDisposable
         hotkeyActions = new()
         {
             ["capture"] = ("截图", () => Select(CaptureAction.Edit)),
+            ["appSnapshot"] = ("应用快照（截取当前窗口）", CaptureAppSnapshot),
             ["quickCapture"] = ("极速截图（松手即输出）", () => Select(CaptureAction.QuickCapture)),
             ["repeatLastSelection"] = ("重截上次区域", RepeatLastSelection),
             ["capturePin"] = ("截图并贴图", () => Select(CaptureAction.Pin)),
@@ -139,6 +140,7 @@ internal sealed class TapSnapHost : IDisposable
         AddShortcutTo(menu.Items, "record", "record");
         AddSubmenu("更多截图与编辑", "moreCircle", sub =>
         {
+            AddShortcutTo(sub, "appSnapshot", "window", "应用快照");
             AddShortcutTo(sub, "quickCapture", "bolt");
             repeatLastItem = AddShortcutTo(sub, "repeatLastSelection", "repeat");
             AddSeparator(sub);
@@ -248,11 +250,20 @@ internal sealed class TapSnapHost : IDisposable
         conflicts.Clear();
         priorityHotkeys.Clear();
         for (int slot = 1; slot <= hotkeyActions.Count; slot++) shortcuts.Unbind(slot);
+        var snapshotTrigger = AppSnapshotCatalog.ParseTrigger(settings.AppSnapshotTrigger);
+        shortcuts.SetDoubleTap(snapshotTrigger, () => Invoke(CaptureAppSnapshot));
         int id = 0;
         foreach (var (key, definition) in hotkeyActions)
         {
             int slot = ++id;
             var (menuItem, baseTitle) = hotkeyMenu[key];
+            if (key == "appSnapshot" &&
+                snapshotTrigger is AppSnapshotTriggerKind.DoubleCtrl or AppSnapshotTriggerKind.DoubleAlt or AppSnapshotTriggerKind.DoubleShift)
+            {
+                menuItem.Text = baseTitle;
+                menuItem.ShortcutKeyDisplayString = AppSnapshotCatalog.TriggerTitle(snapshotTrigger);
+                continue;
+            }
             if (!settings.Hotkeys.TryGetValue(key, out var combination))
             {
                 menuItem.Text = baseTitle;
@@ -361,9 +372,85 @@ internal sealed class TapSnapHost : IDisposable
                     lastSelection = shot.ScreenRegion;
                     if (accept != null) accept(shot, dismiss);
                     else Complete(shot, dismissOverlay: dismiss);
-                });
+                },
+                onColorCopied: color => toast.Show($"已复制色值 {color}"));
         }
         finally { selecting = false; }
+    }
+
+    private async void CaptureAppSnapshot()
+    {
+        if (selecting) return;
+        if (Desktop.ForegroundWindow() is not { } target)
+        {
+            toast.Show("未找到可截取的活动应用窗口");
+            return;
+        }
+        selecting = true;
+        try
+        {
+            toast.Dismiss();
+            Desktop.Flush();
+            BitmapSource? native = null;
+            try { native = await GraphicsCapture.WindowAsync(target.Handle); }
+            catch { }
+            BitmapSource image = native is not null && native.PixelWidth > 1 && native.PixelHeight > 1
+                ? native
+                : Desktop.CaptureWindow(target.Handle, target.Bounds);
+
+            var capturedAt = DateTime.Now;
+            var outputMode = AppSnapshotCatalog.ParseOutput(settings.AppSnapshotOutput);
+            string appLabel = string.IsNullOrWhiteSpace(target.AppName) ? "当前窗口" : target.AppName!;
+            bool autoPrivacy = RecognitionService.ShouldScanAutomatically;
+
+            if (outputMode == AppSnapshotOutputKind.Copy && !autoPrivacy)
+            {
+                ++captureSequence;
+                recentEditor = null;
+                recentScreenshot = new EditorWindow.Draft(image, capturedAt, [], null);
+                if (settings.ShutterSound) SystemSounds.Asterisk.Play();
+                Images.Copy(image);
+                var bounds = target.Bounds;
+                var appName = target.AppName;
+                long seq = captureSequence;
+                toast.Show($"已截取 {appLabel}（已复制）", actionTitle: "编辑",
+                    onAction: () => OpenEditor(image, bounds, false, captureID: seq, capturedAt: capturedAt, sourceAppName: appName),
+                    durationSeconds: 3.5);
+                return;
+            }
+            if (outputMode == AppSnapshotOutputKind.Save && !autoPrivacy)
+            {
+                ++captureSequence;
+                recentEditor = null;
+                recentScreenshot = new EditorWindow.Draft(image, capturedAt, [], null);
+                if (settings.ShutterSound) SystemSounds.Asterisk.Play();
+                string stem = ResolvedFileName(settings.SaveFormat, target.AppName);
+                string savedPath = Images.SaveUnique(image, settings.OutputFolder, stem, settings.SaveFormat);
+                toast.Show($"已保存快照 {Path.GetFileName(savedPath)}");
+                return;
+            }
+
+            var mappedAction = outputMode switch
+            {
+                AppSnapshotOutputKind.Pin => CaptureAction.Pin,
+                AppSnapshotOutputKind.Edit => CaptureAction.Edit,
+                AppSnapshotOutputKind.Save => CaptureAction.Save,
+                _ => CaptureAction.Copy
+            };
+            Complete(new Selection(image, target.Bounds, mappedAction)
+            {
+                CapturedAt = capturedAt,
+                SourceAppName = target.AppName
+            });
+        }
+        catch (Exception error)
+        {
+            toast.Show($"应用快照失败：{error.Message}", durationSeconds: 3.0);
+        }
+        finally
+        {
+            selecting = false;
+        }
     }
 
     private void RepeatLastSelection()
@@ -580,7 +667,13 @@ internal sealed class TapSnapHost : IDisposable
                 if (Images.SaveWithDialog(i, settings.OutputFolder, fmt, ResolvedFileName(fmt, sourceAppName)))
                     toast.Show("已保存");
             }),
-            i => Invoke(() => pins.Add(i)), () => Transfer(r => StartLongShot(r, scan || editor.LocalScanCompleted), CaptureAction.LongShot),
+            i => Invoke(() =>
+            {
+                DrawingRect? pinnedRegion = region is { } r
+                    ? new DrawingRect(r.X + editor.PixelCrop.X, r.Y + editor.PixelCrop.Y, editor.PixelCrop.Width, editor.PixelCrop.Height)
+                    : null;
+                pins.Add(i, pinnedRegion);
+            }), () => Transfer(r => StartLongShot(r, scan || editor.LocalScanCompleted), CaptureAction.LongShot),
             () => Transfer(StartRecording, CaptureAction.Record), i => Scan(editor, i), settings.DarkTheme,
             settings.DefaultLineWidth, settings.DefaultFontSize, settings.DefaultMosaicBlockSize, settings.AutoMosaicFaces);
         editor.ApplyOperationHotkeys(settings.OperationHotkeys);
@@ -1366,8 +1459,41 @@ internal sealed class TapSnapHost : IDisposable
         Option(behavior, "自动复制到剪贴板", settings.CopyAfterConfirm, v => settings.CopyAfterConfirm = v);
         Option(behavior, "自动保存到文件", settings.SaveAfterConfirm, v => settings.SaveAfterConfirm = v);
         var assist = SettingsLayout.Group(captureOptions, "选区辅助");
-        Option(assist, "显示放大镜", settings.ShowMagnifier, v => settings.ShowMagnifier = v);
+        Option(assist, "自动吸附窗口与控件", settings.AutoSnapSelection, v => settings.AutoSnapSelection = v,
+            "待选状态下悬停自动识别窗口与界面元素，滚轮可放大或缩小范围，按 Tab 选中全屏");
+        Option(assist, "显示放大镜", settings.ShowMagnifier, v => settings.ShowMagnifier = v,
+            "待选状态下按 C 复制色值，按 Shift 切换 HEX / RGB / HSL / HSV");
         Option(assist, "显示选区尺寸", settings.ShowSelectionSize, v => settings.ShowSelectionSize = v);
+
+        var snapshotGroup = SettingsLayout.Group(captureOptions, "应用快照");
+        var triggerBox = new ComboBox
+        {
+            ItemsSource = AppSnapshotCatalog.Triggers.Select(t => t.Title).ToArray(),
+            SelectedItem = AppSnapshotCatalog.TriggerTitle(AppSnapshotCatalog.ParseTrigger(settings.AppSnapshotTrigger)),
+            Width = 152
+        };
+        triggerBox.SelectionChanged += (_, _) =>
+        {
+            if (triggerBox.SelectedIndex < 0 || triggerBox.SelectedIndex >= AppSnapshotCatalog.Triggers.Length) return;
+            settings.AppSnapshotTrigger = AppSnapshotCatalog.Triggers[triggerBox.SelectedIndex].Kind.ToString();
+            settings.Save();
+            BindHotkeys();
+            Refresh();
+        };
+        SettingsLayout.Row(snapshotGroup, "触发快捷键", triggerBox, "双击修饰键直接截取最前面应用窗口，也可在「快捷键」中自定义组合键");
+        var snapshotOutputBox = new ComboBox
+        {
+            ItemsSource = AppSnapshotCatalog.Outputs.Select(o => o.Title).ToArray(),
+            SelectedItem = AppSnapshotCatalog.OutputTitle(AppSnapshotCatalog.ParseOutput(settings.AppSnapshotOutput)),
+            Width = 152
+        };
+        snapshotOutputBox.SelectionChanged += (_, _) =>
+        {
+            if (snapshotOutputBox.SelectedIndex < 0 || snapshotOutputBox.SelectedIndex >= AppSnapshotCatalog.Outputs.Length) return;
+            settings.AppSnapshotOutput = AppSnapshotCatalog.Outputs[snapshotOutputBox.SelectedIndex].Kind.ToString();
+            settings.Save();
+        };
+        SettingsLayout.Row(snapshotGroup, "应用快照目标位置", snapshotOutputBox);
         var output = SettingsLayout.Group(captureOptions, "输出");
         var namingPreview = new TextBlock
         {
@@ -1528,7 +1654,11 @@ internal sealed class TapSnapHost : IDisposable
             {
                 var button = RecordingWindow.Button("录制", () => EditShortcut(id, operation: false));
                 AutomationProperties.SetName(button, $"录制{definition.Title}快捷键");
-                string displayed = settings.Hotkeys.TryGetValue(id, out var key) ? Shortcuts.Display(key) : "未分配";
+                var snapTrigger = AppSnapshotCatalog.ParseTrigger(settings.AppSnapshotTrigger);
+                string displayed = id == "appSnapshot" &&
+                    snapTrigger is AppSnapshotTriggerKind.DoubleCtrl or AppSnapshotTriggerKind.DoubleAlt or AppSnapshotTriggerKind.DoubleShift
+                    ? AppSnapshotCatalog.TriggerTitle(snapTrigger)
+                    : settings.Hotkeys.TryGetValue(id, out var key) ? Shortcuts.Display(key) : "未分配";
                 SettingsLayout.Row(bindings, definition.Title, button, displayed
                     + (conflicts.Contains(id) ? "（被系统或其他应用占用）" : priorityHotkeys.Contains(id) ? "（优先响应）" : ""));
             }
@@ -1544,7 +1674,9 @@ internal sealed class TapSnapHost : IDisposable
             {
                 settings.Hotkeys = Settings.Defaults();
                 settings.OperationHotkeys = null;
+                settings.AppSnapshotTrigger = nameof(AppSnapshotTriggerKind.DoubleCtrl);
                 settings.Save();
+                triggerBox.SelectedItem = AppSnapshotCatalog.TriggerTitle(AppSnapshotTriggerKind.DoubleCtrl);
                 BindHotkeys();
                 UpdateEditorShortcuts();
                 Refresh();
@@ -1556,6 +1688,7 @@ internal sealed class TapSnapHost : IDisposable
         void EditShortcut(string id, bool operation)
         {
             Hotkey? recorded;
+            shortcuts.SetDoubleTap(AppSnapshotTriggerKind.Off, null);
             for (int slot = 1; slot <= hotkeyActions.Count; slot++) shortcuts.Unbind(slot);
             try { recorded = Shortcuts.Record(window, allowsSingleKeys: operation); }
             finally { BindHotkeys(); }
@@ -1578,6 +1711,11 @@ internal sealed class TapSnapHost : IDisposable
                 : settings.Hotkeys;
             if (key.KeyCode == 0) bindings.Remove(id);
             else bindings[id] = key;
+            if (!operation && id == "appSnapshot" && key.KeyCode != 0)
+            {
+                settings.AppSnapshotTrigger = nameof(AppSnapshotTriggerKind.CustomShortcut);
+                triggerBox.SelectedItem = AppSnapshotCatalog.TriggerTitle(AppSnapshotTriggerKind.CustomShortcut);
+            }
             if (operation) settings.OperationHotkeys = bindings;
             settings.Save();
             if (operation) UpdateEditorShortcuts();

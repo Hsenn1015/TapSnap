@@ -156,26 +156,32 @@ internal sealed class PinManager
         Directory.CreateDirectory(folder);
         double width, height;
         int x, y;
+        double frameInset = PinWindow.FrameInset(preferences);
         if (screenRegion is { Width: > 0, Height: > 0 } rect)
         {
             double scale = Desktop.ScaleForMonitor(rect);
-            int pad = preferences.Shadow ? (int)Math.Round(12 * scale) : 0;
-            width = Math.Max(32, rect.Width / scale + (preferences.Shadow ? 24 : 0));
-            height = Math.Max(32, rect.Height / scale + (preferences.Shadow ? 24 : 0));
+            int pad = (int)Math.Round(frameInset * scale);
+            width = Math.Max(32, rect.Width / scale + frameInset * 2);
+            height = Math.Max(32, rect.Height / scale + frameInset * 2);
             x = rect.Left - pad;
             y = rect.Top - pad;
         }
         else
         {
             var cursor = Desktop.Cursor;
-            double logicalW = image.DpiX > 0 ? image.PixelWidth * 96d / image.DpiX : image.PixelWidth;
-            double logicalH = image.DpiY > 0 ? image.PixelHeight * 96d / image.DpiY : image.PixelHeight;
-            double fit = Math.Min(1, Math.Min(680d / Math.Max(1, logicalW), 540d / Math.Max(1, logicalH)));
-            int pad = preferences.Shadow ? 24 : 0;
-            width = Math.Max(32, logicalW * fit + pad);
-            height = Math.Max(32, logicalH * fit + pad);
-            x = cursor.X;
-            y = cursor.Y;
+            var screen = System.Windows.Forms.Screen.FromPoint(cursor).WorkingArea;
+            double scale = Desktop.ScaleForMonitor(screen);
+            double logicalW = image.DpiX > 0 ? image.PixelWidth * 96d / image.DpiX : image.PixelWidth / scale;
+            double logicalH = image.DpiY > 0 ? image.PixelHeight * 96d / image.DpiY : image.PixelHeight / scale;
+            double maxLogicalW = Math.Max(64, screen.Width / scale * 0.92 - frameInset * 2);
+            double maxLogicalH = Math.Max(64, screen.Height / scale * 0.92 - frameInset * 2);
+            double fit = Math.Min(1, Math.Min(maxLogicalW / Math.Max(1, logicalW), maxLogicalH / Math.Max(1, logicalH)));
+            width = Math.Max(32, logicalW * fit + frameInset * 2);
+            height = Math.Max(32, logicalH * fit + frameInset * 2);
+            int physW = Math.Max(32, (int)Math.Round(width * scale));
+            int physH = Math.Max(32, (int)Math.Round(height * scale));
+            x = Math.Clamp(cursor.X, screen.Left, Math.Max(screen.Left, screen.Right - physW));
+            y = Math.Clamp(cursor.Y, screen.Top, Math.Max(screen.Top, screen.Bottom - physH));
         }
         var item = new PinInfo(Guid.NewGuid(), "默认", x, y, width, height,
             preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes, SourceText: sourceText);
@@ -637,9 +643,13 @@ internal sealed class PinWindow : Window
         SourceInitialized += (_, _) =>
         {
             Desktop.DisableTransitions(this);
-            var bounds = new DrawingRect(info.X, info.Y, 1, 1);
-            if (!Desktop.Monitors().Any(d => d.Bounds.Contains(bounds.Location))) bounds.Location = Desktop.Cursor;
-            Desktop.Place(this, bounds, keepSize: true);
+            var location = new System.Drawing.Point(info.X, info.Y);
+            if (!Desktop.Monitors().Any(d => d.Bounds.Contains(location))) location = Desktop.Cursor;
+            var monitor = System.Windows.Forms.Screen.FromPoint(location).Bounds;
+            double scale = Desktop.ScaleForMonitor(monitor);
+            int physW = Math.Max(32, (int)Math.Round(info.Width * scale));
+            int physH = Math.Max(32, (int)Math.Round(info.Height * scale));
+            Desktop.Place(this, new DrawingRect(location.X, location.Y, physW, physH), keepSize: false);
             Desktop.Exclude(this);
             if (Info.ClickThrough) ApplyClickThrough(true);
         };
@@ -826,6 +836,19 @@ internal sealed class PinWindow : Window
             Opacity = updated.DefaultOpacity;
             Info = Info with { Opacity = Opacity };
         }
+    }
+
+    internal static double FrameInset(PinPreferences prefs)
+    {
+        if (!prefs.Shadow) return 0;
+        double spread = Math.Clamp(prefs.ShadowSpread, 0.6, 1.5);
+        double margin = Math.Round(12 * spread);
+        return PinShadowCatalog.Resolve(prefs.ShadowStyle) switch
+        {
+            "磨砂玻璃画框" => margin + 6,
+            "锐利纸片硬影" => margin + 1,
+            _ => margin
+        };
     }
 
     private void UpdateShadow()

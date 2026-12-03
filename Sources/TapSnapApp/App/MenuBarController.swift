@@ -78,6 +78,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
         menu.addItem(shortcutMenuItem("长截图", action: #selector(startLongShot), shortcut: .longShot, symbol: "rectangle.expand.vertical"))
         menu.addItem(shortcutMenuItem("屏幕录制", action: #selector(startRecording), shortcut: .recordScreen, symbol: "record.circle"))
         menu.addItem(submenuItem("更多截图与编辑", symbol: "ellipsis.circle") { sub in
+            sub.addItem(shortcutMenuItem("应用快照", action: #selector(startAppSnapshot), shortcut: .appSnapshot, symbol: "macwindow.on.rectangle"))
             sub.addItem(shortcutMenuItem("极速截图（松手即输出）", action: #selector(startQuickCapture), shortcut: .quickCapture, symbol: "bolt"))
             sub.addItem(shortcutMenuItem("重截上次区域", action: #selector(recaptureLastRegion), shortcut: .captureLastRegion, symbol: "arrow.counterclockwise"))
             sub.addItem(.separator())
@@ -285,6 +286,10 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
 
     @objc private func startCapture() {
         environment.captureCoordinator.start(.edit)
+    }
+
+    @objc private func startAppSnapshot() {
+        environment.captureCoordinator.captureFrontmostAppSnapshot()
     }
 
     @objc private func startQuickCapture() {

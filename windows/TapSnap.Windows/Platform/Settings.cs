@@ -69,6 +69,9 @@ internal sealed class Settings
     public bool HideDesktopIcons { get; set; }
     public bool ShowMagnifier { get; set; } = true;
     public bool ShowSelectionSize { get; set; } = true;
+    public bool AutoSnapSelection { get; set; } = true;
+    public string AppSnapshotTrigger { get; set; } = nameof(AppSnapshotTriggerKind.DoubleCtrl);
+    public string AppSnapshotOutput { get; set; } = nameof(AppSnapshotOutputKind.Copy);
     public bool AllowSelfCapture { get; set; }
     public bool IncludePinsInScreenshots { get; set; }
     public string SelectionBorder { get; set; } = "液态玻璃";

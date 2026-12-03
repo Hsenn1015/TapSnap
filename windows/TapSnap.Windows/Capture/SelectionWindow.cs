@@ -39,7 +39,18 @@ internal sealed class SelectionWindow : Window
     private readonly Path shade = new() { Fill = SnapTheme.Brush(0, 89), IsHitTestVisible = false };
     private readonly SelectionBorder border;
     private readonly TextBlock dimensions = new() { Foreground = Brushes.White, FontSize = 11 };
-    private readonly TextBlock hex = new() { Foreground = Brushes.White, FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center };
+    private readonly Border colorSwatch = new()
+    {
+        Width = 10, Height = 10, CornerRadius = new CornerRadius(2),
+        BorderThickness = new Thickness(0.8), BorderBrush = SnapTheme.Brush(0xffffffu, 170),
+        Margin = new Thickness(0, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
+    };
+    private readonly TextBlock hex = new() { Foreground = Brushes.White, FontSize = 10, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock colorHint = new()
+    {
+        Text = "C 复制 · Shift 切换", Foreground = SnapTheme.Brush(0xffffffu, 178), FontSize = 9,
+        HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 1, 0, 0)
+    };
     private readonly Border tag;
     private readonly Border toolbar;
     private readonly Panel buttons;
@@ -53,11 +64,21 @@ internal sealed class SelectionWindow : Window
     private readonly TextBox widthInput;
     private readonly TextBox heightInput;
     private readonly Border lens;
-    private readonly Image zoomed = new() { Width = 100, Height = 100, Stretch = Stretch.Fill };
+    private readonly Image zoomed = new() { Width = 108, Height = 108, Stretch = Stretch.Fill };
+    private static readonly int[] MagnifierSampleSides = [11, 15, 21, 31];
+    private int magnifierZoomIndex = 2;
     private readonly byte[] pixel = new byte[4];
+    private bool hasSampledPixel;
+    private DrawingPoint lastPointer;
     private DrawingPoint? start;
     private DrawingRect? region;
     private DrawingRect? original;
+    private DrawingRect? snapPreview;
+    private DrawingRect? pressedSnap;
+    private IReadOnlyList<DrawingRect> snapChain = [];
+    private int snapChainIndex = -1;
+    private DrawingPoint? wheelSnapAnchor;
+    private DrawingPoint? lastElementLookupPoint;
     private IntPtr selectedWindow;
     private int handle = -1;
     private bool locked;
@@ -195,8 +216,18 @@ internal sealed class SelectionWindow : Window
         zoomGrid.Children.Add(new Border { Height = 1, Background = crosshair, VerticalAlignment = VerticalAlignment.Center });
         var samples = new StackPanel();
         samples.Children.Add(new Border { Child = zoomGrid, BorderThickness = new Thickness(1), BorderBrush = Brushes.White });
-        samples.Children.Add(hex);
+        var colorRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            Margin = new Thickness(0, 3, 0, 0)
+        };
+        colorRow.Children.Add(colorSwatch);
+        colorRow.Children.Add(hex);
+        samples.Children.Add(colorRow);
+        samples.Children.Add(colorHint);
         lens = Badge(samples);
+        lens.Padding = new Thickness(5, 5, 5, 4);
         lens.IsHitTestVisible = false;
         RenderOptions.SetBitmapScalingMode(zoomed, BitmapScalingMode.NearestNeighbor);
         canvas.Children.Add(lens);
@@ -208,7 +239,19 @@ internal sealed class SelectionWindow : Window
             var handle = new WindowInteropHelper(this).Handle;
             HwndSource.FromHwnd(handle)?.AddHook(ActivateOnClick);
         };
-        Loaded += (_, _) => { Desktop.Place(this, monitor); Update(); };
+        Loaded += (_, _) =>
+        {
+            Desktop.Place(this, monitor);
+            var pointer = Desktop.Cursor;
+            if (monitor.Contains(pointer) && !locked)
+            {
+                lastPointer = pointer;
+                if (windowsOnly) SnapWindow(pointer);
+                else if (settings.AutoSnapSelection) UpdateHoverSnap(pointer);
+                if (settings.ShowMagnifier && !windowsOnly) ShowMagnifier(pointer);
+            }
+            Update();
+        };
         SizeChanged += (_, _) =>
         {
             image.Width = border.Width = ActualWidth;
@@ -219,6 +262,7 @@ internal sealed class SelectionWindow : Window
         canvas.MouseLeftButtonDown += Begin;
         canvas.MouseMove += Move;
         canvas.MouseLeftButtonUp += End;
+        PreviewMouseWheel += HandleMouseWheel;
         canvas.LostMouseCapture += (_, _) =>
         {
             if (!start.HasValue) return;
@@ -228,7 +272,15 @@ internal sealed class SelectionWindow : Window
             locked = region.HasValue;
             PublishSelection();
         };
-        canvas.MouseLeave += (_, _) => { lens.Visibility = Visibility.Collapsed; };
+        canvas.MouseLeave += (_, _) =>
+        {
+            lens.Visibility = Visibility.Collapsed;
+            if (!locked && !start.HasValue && !windowsOnly && snapPreview.HasValue)
+            {
+                ClearSnapPreview();
+                Update();
+            }
+        };
         PreviewMouseRightButtonDown += (_, e) =>
         {
             if (session.Finishing) return;
@@ -268,6 +320,52 @@ internal sealed class SelectionWindow : Window
             }
             if (start.HasValue || session.Finishing) return;
 
+            // 待选状态：按 Tab 一键选中当前屏幕全屏。
+            if (region is null && !locked && !windowsOnly && actualKey == Key.Tab && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                e.Handled = true;
+                ClearSnapPreview();
+                region = monitor;
+                locked = true;
+                PublishSelection();
+                if (ConfirmsOnRelease) _ = Finish(action);
+                return;
+            }
+
+            // 待选状态：按 Shift 切换取色格式（HEX / RGB / HSL / HSV），按 C 复制当前色值并结束。
+            if (region is null && !locked && !windowsOnly)
+            {
+                if (actualKey is Key.LeftShift or Key.RightShift && !e.IsRepeat)
+                {
+                    e.Handled = true;
+                    session.ColorFormat = SelectionColorPicker.Next(session.ColorFormat);
+                    var currentCursor = Desktop.Cursor;
+                    if (monitor.Contains(currentCursor))
+                        ShowMagnifier(currentCursor);
+                    else if (hasSampledPixel)
+                        UpdateColorDisplay();
+                    return;
+                }
+                if (actualKey == Key.C && Keyboard.Modifiers == ModifierKeys.None && !e.IsRepeat)
+                {
+                    var currentCursor = Desktop.Cursor;
+                    if (monitor.Contains(currentCursor))
+                    {
+                        SamplePixelAt(currentCursor);
+                        string formatted = SelectionColorPicker.Format(pixel[2], pixel[1], pixel[0], session.ColorFormat);
+                        try
+                        {
+                            Clipboard.SetText(formatted);
+                            session.CopiedColor = formatted;
+                        }
+                        catch (ExternalException) { }
+                        e.Handled = true;
+                        session.End();
+                        return;
+                    }
+                }
+            }
+
             // 尚未框选时按 R 恢复上次选区（已有选区后再按 R 仍走矩形标注快捷键）。
             if (region is null && !windowsOnly && !ConfirmsOnRelease &&
                 actualKey == Key.R && Keyboard.Modifiers == ModifierKeys.None &&
@@ -278,6 +376,7 @@ internal sealed class SelectionWindow : Window
                 if (restored.Width >= 2 && restored.Height >= 2)
                 {
                     e.Handled = true;
+                    ClearSnapPreview();
                     region = restored;
                     locked = true;
                     PublishSelection();
@@ -327,9 +426,12 @@ internal sealed class SelectionWindow : Window
     {
         public readonly DispatcherFrame Frame = new();
         public readonly List<SelectionWindow> Windows = [];
+        public IReadOnlyList<(IntPtr Handle, DrawingRect Bounds)> VisibleWindows = [];
         public DrawingRect Bounds;
         public DrawingRect? LastSelection;
         public string? SourceAppName;
+        public ColorCopyFormat ColorFormat = ColorCopyFormat.Hex;
+        public string? CopiedColor;
         public readonly DateTime CapturedAt = DateTime.Now;
         public Selection? Result;
         public bool Finishing;
@@ -349,19 +451,21 @@ internal sealed class SelectionWindow : Window
                 window.CloseSizeEditor();
                 window.region = null;
                 window.locked = false;
-                window.snapGeneration++;
+                window.ClearSnapPreview();
                 window.Update();
             }
         }
     }
 
     public static Selection? Select(CaptureAction action, Settings settings, bool windowsOnly = false, bool preset = false,
-        DrawingRect? lastSelection = null, string? sourceAppName = null, Action<Selection, Action>? handoff = null)
+        DrawingRect? lastSelection = null, string? sourceAppName = null, Action<Selection, Action>? handoff = null,
+        Action<string>? onColorCopied = null)
     {
         var session = new CaptureSession { LastSelection = lastSelection, SourceAppName = sourceAppName };
         var screens = Desktop.Monitors();
         if (screens.Count == 0) return null;
         session.Bounds = screens.Select(screen => screen.Bounds).Aggregate(DrawingRect.Union);
+        session.VisibleWindows = Desktop.VisibleWindows(IntPtr.Zero);
         bool includePins = settings.IncludePinsInScreenshots && action is not (CaptureAction.LongShot or CaptureAction.Record);
         var images = Desktop.CaptureDesktop(screens.Select(screen => screen.Bounds).ToArray(), settings.HideDesktopIcons, includePins);
         bool dismissed = false;
@@ -387,6 +491,12 @@ internal sealed class SelectionWindow : Window
             active.Activate();
             Keyboard.Focus(active);
             Dispatcher.PushFrame(session.Frame);
+            if (session.CopiedColor is { Length: > 0 } copied)
+            {
+                Dismiss();
+                onColorCopied?.Invoke(copied);
+                return null;
+            }
             if (session.Result is { } result && handoff is not null)
             {
                 deferredDismiss = true;
@@ -430,6 +540,8 @@ internal sealed class SelectionWindow : Window
         start = pointer;
         handle = locked ? HandleAt(pointer) : -1;
         original = region is { } r && locked && (handle >= 0 || Outline(r).Contains(Local(pointer))) ? r : null;
+        pressedSnap = !original.HasValue && snapPreview is { } preview && preview.Contains(pointer) ? preview : null;
+        ClearSnapPreview();
         if (!original.HasValue)
         {
             region = null;
@@ -449,6 +561,7 @@ internal sealed class SelectionWindow : Window
     {
         if (session.Finishing) return;
         var pointer = Desktop.Cursor;
+        lastPointer = pointer;
         if (start is { } origin)
         {
             UpdateDrag(origin, pointer);
@@ -458,6 +571,10 @@ internal sealed class SelectionWindow : Window
         {
             SnapWindow(pointer);
             Update();
+        }
+        else if (!locked && region is null && settings.AutoSnapSelection && monitor.Contains(pointer))
+        {
+            UpdateHoverSnap(pointer);
         }
 
         canvas.Cursor = (start is null && locked && !windowsOnly ? HandleAt(pointer) : -1) switch
@@ -481,24 +598,41 @@ internal sealed class SelectionWindow : Window
         canvas.ReleaseMouseCapture();
         bool creating = !original.HasValue;
         original = null;
+        var snappedAtPress = pressedSnap;
+        pressedSnap = null;
         args.Handled = true;
         int generation = ++snapGeneration;
         double scale = Desktop.ScaleForMonitor(monitor);
         if (creating && Math.Abs(pointer.X - anchor.X) < 4 * scale && Math.Abs(pointer.Y - anchor.Y) < 4 * scale)
         {
+            if (snappedAtPress is { Width: > 1, Height: > 1 } chosen)
+            {
+                region = chosen;
+                locked = true;
+                PublishSelection();
+                if (ConfirmsOnRelease && chosen is { Width: >= 4, Height: >= 4 })
+                    _ = Finish(action);
+                return;
+            }
             SnapWindow(pointer);
             locked = region.HasValue;
             Update();
             var target = selectedWindow;
             if (target != IntPtr.Zero && region is { } windowBounds)
             {
-                var search = Task.Run(() => ElementAt(target, pointer, windowBounds));
+                var search = Task.Run(() => ElementHierarchyAt(target, pointer, windowBounds, monitor));
                 var done = await Task.WhenAny(search, Task.Delay(300));
-                if (done == search && !closed && !session.Ended && generation == snapGeneration && await search is { } element)
+                if (done == search && !closed && !session.Ended && generation == snapGeneration)
                 {
-                    region = element;
-                    locked = true;
-                    Update();
+                    var chain = await search;
+                    if (chain.Count > 0)
+                    {
+                        region = chain[0];
+                        locked = true;
+                        PublishSelection();
+                        if (ConfirmsOnRelease && region is { Width: >= 4, Height: >= 4 })
+                            _ = Finish(action);
+                    }
                 }
             }
         }
@@ -509,6 +643,126 @@ internal sealed class SelectionWindow : Window
             if (ConfirmsOnRelease && region is { Width: >= 4, Height: >= 4 })
                 _ = Finish(action);
         }
+    }
+
+    private void HandleMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (session.Finishing || start.HasValue || locked || region is not null || windowsOnly) return;
+        var pointer = Desktop.Cursor;
+        if (!monitor.Contains(pointer)) return;
+
+        // Ctrl + 滚轮调节放大镜倍率；直接滚轮在待选态逐级放大/缩小自动吸附选中范围。
+        if (Keyboard.Modifiers.HasFlag(ModifierKeys.Control))
+        {
+            int next = Math.Clamp(magnifierZoomIndex + (e.Delta > 0 ? -1 : 1), 0, MagnifierSampleSides.Length - 1);
+            if (next != magnifierZoomIndex)
+            {
+                magnifierZoomIndex = next;
+                if (settings.ShowMagnifier) ShowMagnifier(pointer);
+            }
+            e.Handled = true;
+            return;
+        }
+
+        if (snapChain.Count == 0)
+        {
+            var fallback = new List<DrawingRect>();
+            if (WindowAt(pointer) is { } match)
+                fallback.Add(match.Bounds);
+            snapChain = SelectionSnapHierarchy.Build(fallback, monitor);
+            snapChainIndex = 0;
+        }
+        if (snapChain.Count == 0) return;
+
+        int nextIndex = SelectionSnapHierarchy.Step(snapChainIndex, snapChain.Count, e.Delta);
+        snapChainIndex = nextIndex;
+        wheelSnapAnchor = pointer;
+        snapPreview = snapChain[nextIndex];
+        Update();
+        e.Handled = true;
+    }
+
+    private void ClearSnapPreview()
+    {
+        snapGeneration++;
+        snapPreview = null;
+        snapChain = [];
+        snapChainIndex = -1;
+        wheelSnapAnchor = null;
+        lastElementLookupPoint = null;
+    }
+
+    private (IntPtr Handle, DrawingRect Bounds)? WindowAt(DrawingPoint pointer)
+    {
+        foreach (var entry in session.VisibleWindows)
+            if (entry.Bounds.Contains(pointer))
+                return entry;
+        return null;
+    }
+
+    private void UpdateHoverSnap(DrawingPoint pointer)
+    {
+        // 如果用户刚用滚轮调整了选中层级，小幅移动鼠标不打断当前层级；移出选区或大幅移动后恢复自动吸附。
+        if (wheelSnapAnchor is { } anchor && snapPreview is { } currentPreview)
+        {
+            long dx = pointer.X - anchor.X, dy = pointer.Y - anchor.Y;
+            if (currentPreview.Contains(pointer) && dx * dx + dy * dy <= 24 * 24)
+                return;
+            wheelSnapAnchor = null;
+        }
+
+        var win = WindowAt(pointer);
+        DrawingRect? winRect = win is { } match ? DrawingRect.Intersect(monitor, match.Bounds) : null;
+        if (winRect is not { Width: > 1, Height: > 1 }) winRect = null;
+
+        // 鼠标仍在已查出的最内层控件内时无需重复查 UI Automation。
+        if (snapChain.Count > 0 && snapChainIndex >= 0 && snapChainIndex < snapChain.Count &&
+            snapChain[0].Contains(pointer) && win?.Handle == selectedWindow)
+            return;
+
+        selectedWindow = win?.Handle ?? IntPtr.Zero;
+        if (winRect is { } wb)
+        {
+            snapChain = SelectionSnapHierarchy.Build([wb], monitor);
+            snapChainIndex = 0;
+            snapPreview = snapChain[0];
+        }
+        else
+        {
+            snapChain = SelectionSnapHierarchy.Build([], monitor);
+            snapChainIndex = 0;
+            snapPreview = monitor;
+        }
+        Update();
+
+        if (win is not { } targetWin || winRect is not { } windowBounds) return;
+        if (lastElementLookupPoint is { } prev)
+        {
+            long dx = pointer.X - prev.X, dy = pointer.Y - prev.Y;
+            if (dx * dx + dy * dy < 16) return;
+        }
+
+        lastElementLookupPoint = pointer;
+        int generation = ++snapGeneration;
+        IntPtr targetHandle = targetWin.Handle;
+        _ = RefreshElementHierarchyAsync(targetHandle, pointer, windowBounds, generation);
+    }
+
+    private async Task RefreshElementHierarchyAsync(IntPtr windowHandle, DrawingPoint pointer, DrawingRect windowBounds, int generation)
+    {
+        await Task.Delay(55);
+        if (closed || session.Ended || generation != snapGeneration || start.HasValue || locked || region is not null)
+            return;
+        var chain = await Task.Run(() => ElementHierarchyAt(windowHandle, pointer, windowBounds, monitor));
+        if (closed || session.Ended || generation != snapGeneration || start.HasValue || locked || region is not null || wheelSnapAnchor.HasValue)
+            return;
+        if (chain.Count == 0 || !chain[0].Contains(lastPointer))
+            return;
+
+        snapChain = chain;
+        snapChainIndex = 0;
+        snapPreview = chain[0];
+        Update();
     }
 
     private void OpenSizeEditor(DrawingRect current)
@@ -592,42 +846,48 @@ internal sealed class SelectionWindow : Window
         region = SelectionGeometry.Create(origin, pointer, bounds);
     }
 
-    private static DrawingRect? ElementAt(IntPtr window, DrawingPoint point, DrawingRect bounds)
+    private static IReadOnlyList<DrawingRect> ElementHierarchyAt(IntPtr window, DrawingPoint point, DrawingRect bounds, DrawingRect screenMonitor)
     {
+        var collected = new List<DrawingRect> { bounds };
         try
         {
             // FromPoint would return our overlay. Walk the visible descendants of the underlying window instead.
             var walker = TreeWalker.ControlViewWalker;
             var current = AutomationElement.FromHandle(window);
-            DrawingRect? best = null;
             long bestArea = (long)bounds.Width * bounds.Height;
             var watch = System.Diagnostics.Stopwatch.StartNew();
-            for (int depth = 0; depth < 12 && current is not null && watch.ElapsedMilliseconds < 225; depth++)
+            for (int depth = 0; depth < 12 && current is not null && watch.ElapsedMilliseconds < 200; depth++)
             {
                 AutomationElement? childAtPoint = null;
+                DrawingRect? levelBest = null;
+                long levelArea = bestArea;
                 int visited = 0;
                 for (var child = walker.GetFirstChild(current); child != null; child = walker.GetNextSibling(child))
                 {
-                    if (++visited > 140 || watch.ElapsedMilliseconds >= 225) break;
+                    if (++visited > 140 || watch.ElapsedMilliseconds >= 200) break;
                     var information = child.Current;
                     var box = information.BoundingRectangle;
                     if (information.IsOffscreen || box.IsEmpty || !box.Contains(point.X, point.Y)) continue;
                     var clipped = DrawingRect.Intersect(bounds, DrawingRect.FromLTRB((int)Math.Floor(box.Left),
                         (int)Math.Floor(box.Top), (int)Math.Ceiling(box.Right), (int)Math.Ceiling(box.Bottom)));
                     long area = (long)clipped.Width * clipped.Height;
-                    if (clipped.Width <= 4 || clipped.Height <= 4 || area > bestArea) continue;
+                    if (clipped.Width <= 6 || clipped.Height <= 6 || area > levelArea) continue;
                     childAtPoint = child;
-                    best = clipped;
-                    bestArea = area;
+                    levelBest = clipped;
+                    levelArea = area;
+                }
+                if (levelBest is { } matched)
+                {
+                    collected.Add(matched);
+                    bestArea = levelArea;
                 }
                 current = childAtPoint;
             }
-            return best;
         }
         catch (Exception error) when (error is COMException or InvalidOperationException or ArgumentException or ElementNotAvailableException)
         {
-            return null;
         }
+        return SelectionSnapHierarchy.Build(collected, screenMonitor);
     }
 
     private int HandleAt(DrawingPoint pointer)
@@ -644,24 +904,42 @@ internal sealed class SelectionWindow : Window
 
     private void SnapWindow(DrawingPoint pointer)
     {
-        var window = Desktop.WindowUnder(pointer, new WindowInteropHelper(this).Handle);
+        var window = WindowAt(pointer) ?? Desktop.WindowUnder(pointer, new WindowInteropHelper(this).Handle);
         region = window is { } match ? DrawingRect.Intersect(monitor, match.Bounds) : null;
         selectedWindow = window?.Handle ?? IntPtr.Zero;
         if (region is not { Width: > 1, Height: > 1 }) region = null;
     }
 
+    private void SamplePixelAt(DrawingPoint pointer)
+    {
+        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, screenshot.PixelWidth - 1));
+        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, screenshot.PixelHeight - 1));
+        screenshot.CopyPixels(new Int32Rect(px, py, 1, 1), pixel, 4, 0);
+        hasSampledPixel = true;
+    }
+
+    private void UpdateColorDisplay()
+    {
+        colorSwatch.Background = new SolidColorBrush(Color.FromRgb(pixel[2], pixel[1], pixel[0]));
+        hex.Text = SelectionColorPicker.Format(pixel[2], pixel[1], pixel[0], session.ColorFormat);
+    }
+
     private void ShowMagnifier(DrawingPoint pointer)
     {
-        int px = pointer.X - monitor.X, py = pointer.Y - monitor.Y;
-        const int side = 21;
+        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, screenshot.PixelWidth - 1));
+        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, screenshot.PixelHeight - 1));
+        int side = MagnifierSampleSides[Math.Clamp(magnifierZoomIndex, 0, MagnifierSampleSides.Length - 1)];
         int x = Math.Clamp(px - side / 2, 0, Math.Max(0, screenshot.PixelWidth - side));
         int y = Math.Clamp(py - side / 2, 0, Math.Max(0, screenshot.PixelHeight - side));
         zoomed.Source = new CroppedBitmap(screenshot, new Int32Rect(x, y, Math.Min(side, screenshot.PixelWidth), Math.Min(side, screenshot.PixelHeight)));
-        screenshot.CopyPixels(new Int32Rect(px, py, 1, 1), pixel, 4, 0);
-        hex.Text = $"#{pixel[2]:X2}{pixel[1]:X2}{pixel[0]:X2}";
+        SamplePixelAt(pointer);
+        UpdateColorDisplay();
         var local = Local(pointer);
-        Canvas.SetLeft(lens, ClampPosition(local.X + 24 + 104 <= ActualWidth - 8 ? local.X + 24 : local.X - 128, ActualWidth, 104));
-        Canvas.SetTop(lens, ClampPosition(local.Y + 24 + 120 <= ActualHeight - 8 ? local.Y + 24 : local.Y - 144, ActualHeight, 120));
+        lens.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        double lensW = Math.Max(120, lens.DesiredSize.Width);
+        double lensH = Math.Max(148, lens.DesiredSize.Height);
+        Canvas.SetLeft(lens, ClampPosition(local.X + 24 + lensW <= ActualWidth - 8 ? local.X + 24 : local.X - lensW - 24, ActualWidth, lensW));
+        Canvas.SetTop(lens, ClampPosition(local.Y + 24 + lensH <= ActualHeight - 8 ? local.Y + 24 : local.Y - lensH - 24, ActualHeight, lensH));
         lens.Visibility = Visibility.Visible;
     }
 
@@ -671,7 +949,9 @@ internal sealed class SelectionWindow : Window
         var full = new Rect(0, 0, ActualWidth, ActualHeight);
         tag.Visibility = toolbar.Visibility = Visibility.Collapsed;
         if (locked || windowsOnly) lens.Visibility = Visibility.Collapsed;
-        if (region is not { } r)
+        bool isSnapPreview = region is null && snapPreview.HasValue;
+        DrawingRect? activeRect = region ?? snapPreview;
+        if (activeRect is not { } r)
         {
             shade.Data = new RectangleGeometry(full);
             border.Update(Rect.Empty, false);
@@ -681,19 +961,23 @@ internal sealed class SelectionWindow : Window
         var rect = new Rect(Local(new DrawingPoint(r.Left, r.Top)), Local(new DrawingPoint(r.Right, r.Bottom)));
         var rim = Outline(r);
         shade.Data = new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(full), new RectangleGeometry(rect));
-        border.Update(rim, locked && !windowsOnly && !ConfirmsOnRelease);
-        dimensions.Text = $"{r.Width:N0} × {r.Height:N0}";
+        border.Update(rim, !isSnapPreview && locked && !windowsOnly && !ConfirmsOnRelease);
+        dimensions.Text = isSnapPreview && snapChain.Count > 1
+            ? $"{r.Width:N0} × {r.Height:N0} · 滚轮调整 · Tab 全屏"
+            : isSnapPreview
+                ? $"{r.Width:N0} × {r.Height:N0} · Tab 全屏"
+                : $"{r.Width:N0} × {r.Height:N0}";
         if (rim.IsEmpty) rim = rect;
         if (settings.ShowSelectionSize && showsToolbar)
         {
             tag.Visibility = Visibility.Visible;
-            tag.IsHitTestVisible = CanEditSizeLabel;
-            tag.Cursor = CanEditSizeLabel ? Cursors.Hand : Cursors.Cross;
+            tag.IsHitTestVisible = !isSnapPreview && CanEditSizeLabel;
+            tag.Cursor = !isSnapPreview && CanEditSizeLabel ? Cursors.Hand : Cursors.Cross;
             tag.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
             Canvas.SetLeft(tag, ClampPosition(rim.Left, ActualWidth, tag.DesiredSize.Width));
             Canvas.SetTop(tag, ClampPosition(rim.Top - 24, ActualHeight, tag.DesiredSize.Height));
         }
-        if (!locked || !showsToolbar || ConfirmsOnRelease) return;
+        if (isSnapPreview || !locked || !showsToolbar || ConfirmsOnRelease) return;
         rim.Intersect(full);
         if (rim.IsEmpty) return;
         Rect available = full;

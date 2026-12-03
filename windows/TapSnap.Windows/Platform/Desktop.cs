@@ -50,7 +50,8 @@ internal static class Desktop
         var data = bitmap.LockBits(new Rectangle(Point.Empty, bitmap.Size), ImageLockMode.ReadOnly, bitmap.PixelFormat);
         try
         {
-            var source = BitmapSource.Create(region.Width, region.Height, 96, 96,
+            double dpi = 96d * ScaleForMonitor(region);
+            var source = BitmapSource.Create(region.Width, region.Height, dpi, dpi,
                 System.Windows.Media.PixelFormats.Bgr32, null, data.Scan0, data.Stride * data.Height, data.Stride);
             source.Freeze();
             return source;
@@ -137,8 +138,9 @@ internal static class Desktop
         return image;
     }
 
-    public static (IntPtr Handle, Rectangle Bounds)? WindowUnder(Point point, IntPtr excluded)
+    public static IReadOnlyList<(IntPtr Handle, Rectangle Bounds)> VisibleWindows(IntPtr excluded)
     {
+        var list = new List<(IntPtr, Rectangle)>();
         for (IntPtr window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero; window = GetWindow(window, 2))
         {
             if (window == excluded || !IsWindowVisible(window) || IsIconic(window) ||
@@ -147,10 +149,52 @@ internal static class Desktop
                 GetWindowThreadProcessId(window, out uint pid) == 0 || pid == Environment.ProcessId)
                 continue;
             var bounds = WindowBounds(window, 9);
-            if (bounds is { Width: > 2, Height: > 2 } rect && rect.Contains(point))
-                return (window, rect);
+            if (bounds is { Width: > 2, Height: > 2 } rect)
+                list.Add((window, rect));
         }
+        return list;
+    }
+
+    public static (IntPtr Handle, Rectangle Bounds)? WindowUnder(Point point, IntPtr excluded)
+    {
+        foreach (var entry in VisibleWindows(excluded))
+            if (entry.Bounds.Contains(point))
+                return entry;
         return null;
+    }
+
+    public static (IntPtr Handle, Rectangle Bounds, string? AppName)? ForegroundWindow()
+    {
+        IntPtr window = GetForegroundWindow();
+        if (window == IntPtr.Zero || !IsWindowVisible(window) || IsIconic(window) ||
+            GetWindowThreadProcessId(window, out uint pid) == 0 || pid == Environment.ProcessId)
+            return null;
+        if (DwmGetWindowAttribute(window, 14, out int cloaked, 4) == 0 && cloaked != 0)
+            return null;
+        var bounds = WindowBounds(window, 9);
+        if (bounds is not { Width: > 2, Height: > 2 } rect)
+            return null;
+        string? appName = null;
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById((int)pid);
+            if (!string.IsNullOrWhiteSpace(process.ProcessName))
+                appName = process.ProcessName;
+        }
+        catch { }
+        return (window, rect, appName);
+    }
+
+    public static System.Drawing.Size GetWindowChromePixels(Window window)
+    {
+        IntPtr handle = new WindowInteropHelper(window).Handle;
+        if (handle != IntPtr.Zero && GetWindowRect(handle, out var outer) && GetClientRect(handle, out var client))
+        {
+            int chromeW = Math.Max(0, (outer.Right - outer.Left) - (client.Right - client.Left));
+            int chromeH = Math.Max(0, (outer.Bottom - outer.Top) - (client.Bottom - client.Top));
+            return new System.Drawing.Size(chromeW, chromeH);
+        }
+        return System.Drawing.Size.Empty;
     }
 
     private static Rectangle? WindowBounds(IntPtr window, int attribute)
@@ -289,6 +333,8 @@ internal static class Desktop
     private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")]
     private static extern bool GetWindowRect(IntPtr window, out NativeRect rect);
+    [DllImport("user32.dll")]
+    private static extern bool GetClientRect(IntPtr window, out NativeRect rect);
     [DllImport("user32.dll")]
     private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")]

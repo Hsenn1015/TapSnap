@@ -5,6 +5,7 @@ import TapSnapSystem
 /// 设置中可绑定快捷键的动作。
 public enum ShortcutAction: String, Codable, CaseIterable, Sendable {
     case screenshot
+    case appSnapshot
     case quickCapture
     case captureLastRegion
     case screenshotAndPin
@@ -22,6 +23,7 @@ public enum ShortcutAction: String, Codable, CaseIterable, Sendable {
     public var displayName: String {
         switch self {
         case .screenshot: return "截图"
+        case .appSnapshot: return "应用快照（截取当前窗口）"
         case .quickCapture: return "极速截图（松手即输出）"
         case .captureLastRegion: return "重截上次区域"
         case .screenshotAndPin: return "截图并贴图"

@@ -245,6 +245,56 @@ Check(styleRoundTrip.ToolStyles is not null &&
       savedArrow.Arrow == "Open",
     "Windows 标注工具上次使用样式可正确序列化持久化");
 
+Check(SelectionColorPicker.Format(0x1A, 0x2B, 0x3C, ColorCopyFormat.Hex) == "#1A2B3C" &&
+      SelectionColorPicker.Format(0x1A, 0x2B, 0x3C, ColorCopyFormat.Rgb) == "rgb(26, 43, 60)" &&
+      SelectionColorPicker.Format(0x1A, 0x2B, 0x3C, ColorCopyFormat.Hsl) == "hsl(210, 40%, 17%)" &&
+      SelectionColorPicker.Format(0x1A, 0x2B, 0x3C, ColorCopyFormat.Hsv) == "hsv(210, 57%, 24%)" &&
+      SelectionColorPicker.Next(ColorCopyFormat.Hex) == ColorCopyFormat.Rgb &&
+      SelectionColorPicker.Next(ColorCopyFormat.Hsv) == ColorCopyFormat.Hex,
+    "取色器支持 HEX / RGB / HSL / HSV 格式化与循环切换");
+
+var snapMonitor = new Rectangle(0, 0, 1920, 1080);
+var hierarchy = SelectionSnapHierarchy.Build([
+    new Rectangle(100, 100, 80, 32),
+    new Rectangle(101, 101, 79, 31),
+    new Rectangle(80, 80, 400, 300),
+    new Rectangle(50, 50, 900, 700)
+], snapMonitor);
+Check(hierarchy.Count == 4 &&
+      hierarchy[0] == new Rectangle(100, 100, 80, 32) &&
+      hierarchy[3] == snapMonitor &&
+      SelectionSnapHierarchy.Step(0, hierarchy.Count, +120) == 1 &&
+      SelectionSnapHierarchy.Step(3, hierarchy.Count, +120) == 3 &&
+      SelectionSnapHierarchy.Step(1, hierarchy.Count, -120) == 0 &&
+      SelectionSnapHierarchy.Step(0, hierarchy.Count, -120) == 0,
+    "自动吸附层级去重按面积排序，并支持滚轮逐级放大/缩小到全屏");
+
+var detector = new DoubleTapDetector(AppSnapshotTriggerKind.DoubleCtrl);
+Check(!detector.Feed(0xA2, isKeyUp: false, 1000, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: true, 1080, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: false, 1200, otherModifiersHeld: false) &&
+      detector.Feed(0xA2, isKeyUp: true, 1280, otherModifiersHeld: false),
+    "干净双击 Ctrl 触发应用快照");
+
+Check(!detector.Feed(0xA2, isKeyUp: false, 2000, otherModifiersHeld: false) &&
+      !detector.Feed(0x43, isKeyUp: false, 2040, otherModifiersHeld: false) &&
+      !detector.Feed(0x43, isKeyUp: true, 2070, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: true, 2100, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: false, 2180, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: true, 2240, otherModifiersHeld: false),
+    "Ctrl+C 后再轻按 Ctrl 不会误触发应用快照");
+
+Check(!detector.Feed(0xA2, isKeyUp: false, 3000, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: true, 3500, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: false, 3600, otherModifiersHeld: false) &&
+      !detector.Feed(0xA2, isKeyUp: true, 3680, otherModifiersHeld: false),
+    "长按修饰键超过阈值不会误触发应用快照");
+
+Check(oldSettings.AutoSnapSelection &&
+      AppSnapshotCatalog.ParseTrigger(oldSettings.AppSnapshotTrigger) == AppSnapshotTriggerKind.DoubleCtrl &&
+      AppSnapshotCatalog.ParseOutput(oldSettings.AppSnapshotOutput) == AppSnapshotOutputKind.Copy,
+    "自动吸附与应用快照默认配置正确");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

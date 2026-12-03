@@ -85,6 +85,12 @@ final class SelectionOverlayView: NSView {
     /// 后台检测出来的界面元素框（视图坐标）。
     var snapRegions: [SelectionSnapRegion] = [] { didSet { refreshSnapPreview() } }
     var accessibilitySnapLookup: (@Sendable (CGPoint) -> CGRect?)?
+    var accessibilitySnapHierarchyLookup: (@Sendable (CGPoint) -> [CGRect])?
+    var onCopyColor: ((String) -> Void)?
+    var colorFormat: ColorCopyFormat = .hex { didSet { needsDisplay = true } }
+    private static let magnifierSamples: [CGFloat] = [12, 16, 24, 34]
+    private var magnifierZoomIndex = 2
+    private var wasShiftPressed = false
     /// 窗口模式使用系统给出的前后顺序，不能按面积选到后方窗口。
     var windowRegions: [CGRect] = []
     var selectsWindows = false { didSet { updateResizeHandleVisibility() } }
@@ -122,6 +128,10 @@ final class SelectionOverlayView: NSView {
     private var mouseTracking: NSTrackingArea?
     private var snapPointer: CGPoint?
     private var accessibilitySnap: CGRect?
+    private var accessibilityHierarchy: [CGRect] = []
+    private var snapHierarchy: [CGRect] = []
+    private var snapHierarchyIndex: Int = -1
+    private var wheelSnapAnchor: CGPoint?
     private var snapLookupPoint: CGPoint?
     private var snapLookupTask: Task<Void, Never>?
     private(set) var snapPreview: CGRect? { didSet { if oldValue != snapPreview { needsDisplay = true } } }
@@ -304,20 +314,37 @@ final class SelectionOverlayView: NSView {
             clearSnapPreview()
             return
         }
+        if let anchor = wheelSnapAnchor, let currentPreview = snapPreview {
+            if currentPreview.contains(point), anchor.distance(to: point) <= 24 {
+                return
+            }
+            wheelSnapAnchor = nil
+        }
         snapPointer = point
-        if accessibilitySnap?.contains(point) != true { accessibilitySnap = nil }
+        if accessibilitySnap?.contains(point) != true {
+            accessibilitySnap = nil
+            accessibilityHierarchy = []
+        }
         refreshSnapPreview()
-        guard accessibilitySnap == nil, let lookup = accessibilitySnapLookup,
+        let hasLookup = accessibilitySnapHierarchyLookup != nil || accessibilitySnapLookup != nil
+        guard accessibilitySnap == nil, hasLookup,
               snapLookupPoint.map({ $0.distance(to: point) > 3 }) ?? true else { return }
 
         snapLookupPoint = point
+        let hierarchyLookup = accessibilitySnapHierarchyLookup
+        let singleLookup = accessibilitySnapLookup
         snapLookupTask?.cancel()
         snapLookupTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(70))
             guard !Task.isCancelled else { return }
-            let result = await Task.detached(priority: .userInitiated) { lookup(point) }.value
-            guard !Task.isCancelled, let self, let pointer = self.snapPointer,
-                  let frame = result, frame.contains(pointer) else { return }
+            let frames: [CGRect] = await Task.detached(priority: .userInitiated) {
+                if let hierarchyLookup { return hierarchyLookup(point) }
+                if let singleLookup, let frame = singleLookup(point) { return [frame] }
+                return []
+            }.value
+            guard !Task.isCancelled, let self, self.wheelSnapAnchor == nil, let pointer = self.snapPointer,
+                  let frame = frames.first, frame.contains(pointer) else { return }
+            self.accessibilityHierarchy = frames
             self.accessibilitySnap = frame
             self.refreshSnapPreview()
         }
@@ -325,7 +352,29 @@ final class SelectionOverlayView: NSView {
 
     private func refreshSnapPreview() {
         guard let point = snapPointer else { return }
-        snapPreview = accessibilitySnap ?? snapTarget(at: point)
+        let chain = SelectionSnap.hierarchy(
+            at: point,
+            in: bounds,
+            windows: windowRegions,
+            detected: snapRegions,
+            accessibilityFrames: accessibilityHierarchy
+        )
+        snapHierarchy = chain
+        if wheelSnapAnchor != nil, snapHierarchyIndex >= 0, snapHierarchyIndex < chain.count {
+            snapPreview = chain[snapHierarchyIndex]
+            return
+        }
+        let target = accessibilitySnap ?? snapTarget(at: point)
+        if let target, let matchIndex = chain.firstIndex(where: {
+            abs($0.minX - target.minX) <= 4 && abs($0.minY - target.minY) <= 4 &&
+            abs($0.maxX - target.maxX) <= 4 && abs($0.maxY - target.maxY) <= 4
+        }) {
+            snapHierarchyIndex = matchIndex
+            snapPreview = chain[matchIndex]
+        } else {
+            snapHierarchyIndex = chain.isEmpty ? -1 : 0
+            snapPreview = target ?? chain.first
+        }
     }
 
     private func snapTarget(at point: CGPoint) -> CGRect? {
@@ -338,6 +387,10 @@ final class SelectionOverlayView: NSView {
         snapLookupPoint = nil
         snapPointer = nil
         accessibilitySnap = nil
+        accessibilityHierarchy = []
+        snapHierarchy = []
+        snapHierarchyIndex = -1
+        wheelSnapAnchor = nil
         snapPreview = nil
     }
 
@@ -503,6 +556,50 @@ final class SelectionOverlayView: NSView {
         return handleDockShortcut(event) || super.performKeyEquivalent(with: event)
     }
 
+    override func scrollWheel(with event: NSEvent) {
+        guard pendingAction == nil, !isEditingSize, selection == nil, !isDragging, !selectsWindows else {
+            super.scrollWheel(with: event)
+            return
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(point) else { return }
+        cursor = point
+        let delta = event.scrollingDeltaY
+        guard abs(delta) > 0.01 else { return }
+
+        if event.modifierFlags.contains(.control) {
+            let step = delta > 0 ? -1 : 1
+            let next = min(max(0, magnifierZoomIndex + step), Self.magnifierSamples.count - 1)
+            if next != magnifierZoomIndex {
+                magnifierZoomIndex = next
+                needsDisplay = true
+            }
+            return
+        }
+
+        if snapHierarchy.isEmpty {
+            snapPointer = point
+            refreshSnapPreview()
+        }
+        guard !snapHierarchy.isEmpty else { return }
+        let nextIndex = SelectionSnap.step(index: snapHierarchyIndex, count: snapHierarchy.count, deltaY: delta)
+        snapHierarchyIndex = nextIndex
+        wheelSnapAnchor = point
+        snapPreview = snapHierarchy[nextIndex]
+        needsDisplay = true
+    }
+
+    override func flagsChanged(with event: NSEvent) {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let isBareShift = mods == .shift
+        if isBareShift, !wasShiftPressed, pendingAction == nil, !isEditingSize,
+           selection == nil, !isDragging, !selectsWindows, quickTranslateStyle == nil {
+            colorFormat = colorFormat.next
+        }
+        wasShiftPressed = isBareShift
+        super.flagsChanged(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
         guard pendingAction == nil else { return }
         if isEditingSize {
@@ -511,8 +608,20 @@ final class SelectionOverlayView: NSView {
             return
         }
         if handleArrowKey(event) { return }
+        let cleanMods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // 待选状态按 C 复制光标处色值（按当前 HEX/RGB/HSL/HSV 格式）。
+        if selection == nil, !isDragging, !selectsWindows, quickTranslateStyle == nil,
+           cleanMods.isEmpty, event.keyCode == 8, !event.isARepeat,
+           bounds.contains(cursor), let color = pixelColor(at: cursor) {
+            let text = color.formatted(as: colorFormat)
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(text, forType: .string)
+            onCopyColor?(text)
+            return
+        }
         if selection == nil, !isDragging, !selectsWindows, !confirmsOnRelease, quickTranslateStyle == nil,
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty,
+           cleanMods.isEmpty,
            event.keyCode == 15, let last = lastSelectionRect {
             let restored = Self.clamp(last, to: dragBounds)
             if restored.width >= 2, restored.height >= 2 {
@@ -525,9 +634,17 @@ final class SelectionOverlayView: NSView {
         }
         if handleDockShortcut(event) { return }
         switch event.keyCode {
-        case 48: // Tab — 截图秒译期间快速切换目标语言
+        case 48: // Tab — 截图秒译期间切换目标语言；普通待选态一键选中全屏
             if quickTranslateStyle != nil, let updated = onCycleQuickTranslateLanguage?() {
                 quickTranslateTargetLanguage = updated
+                return
+            }
+            if selection == nil, !isDragging, !selectsWindows, cleanMods.isEmpty {
+                clearSnapPreview()
+                selection = bounds
+                onSelectionChange?(selection, cursor, false)
+                needsDisplay = true
+                if confirmsOnRelease { performBarAction(.confirm) }
                 return
             }
             super.keyDown(with: event)
@@ -1174,7 +1291,8 @@ final class SelectionOverlayView: NSView {
         let box = CGRect(origin: origin, size: CGSize(width: side, height: side))
 
         let scale = CGFloat(image.width) / max(1, bounds.width)
-        let samplePixels = Self.magnifierSample * scale
+        let sample = Self.magnifierSamples[min(max(0, magnifierZoomIndex), Self.magnifierSamples.count - 1)]
+        let samplePixels = sample * scale
         let sourceRect = CGRect(
             x: point.x * scale - samplePixels / 2,
             y: (bounds.height - point.y) * scale - samplePixels / 2,
@@ -1199,28 +1317,41 @@ final class SelectionOverlayView: NSView {
         context.stroke(CGRect(x: box.minX, y: box.midY, width: box.width, height: 0))
 
         if let color = pixelColor(at: point) {
-            drawHexLabel(color.hex, below: box, context: context)
+            drawHexLabel(color.formatted(as: colorFormat), color: color, below: box, context: context)
         }
     }
 
-    private func drawHexLabel(_ hex: String, below box: CGRect, context: CGContext) {
-        let measured = measure(hex, fontSize: 10, color: .white)
-        let origin = CGPoint(
-            x: min(max(8, box.midX - measured.width / 2), bounds.maxX - measured.width - 12),
-            y: max(8, box.minY - measured.height - 6)
-        )
-        NSColor.black.withAlphaComponent(0.6).setFill()
-        NSBezierPath(
-            roundedRect: CGRect(
-                x: origin.x - 4,
-                y: origin.y - 2,
-                width: measured.width + 8,
-                height: measured.height + 4
-            ),
-            xRadius: 3,
-            yRadius: 3
-        ).fill()
-        drawText(hex, at: origin, fontSize: 10, color: .white, context: context)
+    private func drawHexLabel(_ label: String, color: RGBAColor, below box: CGRect, context: CGContext) {
+        let hint = "C 复制 · Shift 切换"
+        let measuredValue = measure(label, fontSize: 10, color: .white)
+        let measuredHint = measure(hint, fontSize: 8.5, color: .white)
+        let swatchSize: CGFloat = 8
+        let valueRowWidth = swatchSize + 4 + measuredValue.width
+        let contentWidth = max(valueRowWidth, measuredHint.width)
+        let contentHeight = measuredValue.height + 2 + measuredHint.height
+        let boxWidth = contentWidth + 10
+        let boxHeight = contentHeight + 6
+        let pillX = min(max(8, box.midX - boxWidth / 2), bounds.maxX - boxWidth - 8)
+        let pillY = max(8, box.minY - boxHeight - 4)
+        let pill = CGRect(x: pillX, y: pillY, width: boxWidth, height: boxHeight)
+        NSColor.black.withAlphaComponent(0.72).setFill()
+        NSBezierPath(roundedRect: pill, xRadius: 4, yRadius: 4).fill()
+
+        let valueY = pill.maxY - 3 - measuredValue.height
+        let valueX = pill.midX - valueRowWidth / 2
+        let swatch = CGRect(x: valueX, y: valueY + (measuredValue.height - swatchSize) / 2, width: swatchSize, height: swatchSize)
+        context.saveGState()
+        context.setFillColor(color.cgColor)
+        context.fill(swatch)
+        context.setStrokeColor(NSColor.white.withAlphaComponent(0.7).cgColor)
+        context.setLineWidth(0.75)
+        context.stroke(swatch)
+        context.restoreGState()
+
+        drawText(label, at: CGPoint(x: valueX + swatchSize + 4, y: valueY), fontSize: 10, color: .white, context: context)
+        let hintX = pill.midX - measuredHint.width / 2
+        drawText(hint, at: CGPoint(x: hintX, y: pill.minY + 3), fontSize: 8.5,
+                 color: NSColor.white.withAlphaComponent(0.72), context: context)
     }
 
     // MARK: - 布局与命中

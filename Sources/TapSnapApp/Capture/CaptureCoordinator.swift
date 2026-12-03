@@ -185,6 +185,19 @@ final class CaptureCoordinator {
                     else { return nil }
                     return Self.viewRect(for: target, on: screen)
                 }
+                view.accessibilitySnapHierarchyLookup = { point in
+                    let global = CGPoint(x: screen.frame.minX + point.x, y: screen.frame.maxY - point.y)
+                    guard let front = windows.first(where: { $0.bounds.contains(global) }),
+                          let processID = front.processID
+                    else { return [] }
+                    return SelectionAccessibilityTarget.hierarchy(at: global, in: front.bounds, processID: processID)
+                        .compactMap { Self.viewRect(for: $0, on: screen) }
+                }
+            }
+            view.onCopyColor = { [weak self] colorText in
+                guard let self, self.session?.id == id else { return }
+                self.cancel()
+                self.environment.toast.success("已复制色值 \(colorText)")
             }
             view.borderConfiguration = captureSettings.selectionBorderConfiguration
             view.showsMagnifier = captureSettings.showMagnifier
@@ -542,6 +555,63 @@ final class CaptureCoordinator {
                 cancel()
                 handleCaptureFailure(error, resuming: .init(outcome: outcome,
                     options: outputOptions, forcePrivacy: forcePrivacy, rect: clipped, displayID: screen.id))
+            }
+        }
+    }
+
+    /// 应用快照：一键直接截取当前最前面应用的主窗口，按用户配置的目标动作立即输出。
+    func captureFrontmostAppSnapshot() {
+        guard session == nil else { return }
+        let windows = Self.visibleWindows(excludingCurrentApplication: true)
+        let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let targetWindow = (frontPID.flatMap { pid in windows.first(where: { $0.processID == pid }) }) ?? windows.first
+        guard let targetWindow else {
+            environment.toast.info("未找到可截取的活动应用窗口")
+            return
+        }
+        let screens = ScreenLayout.current()
+        let intersecting = screens.filter { !$0.frame.intersection(targetWindow.bounds).isEmpty }
+        guard let primary = screens.first(where: { $0.frame.contains(targetWindow.bounds) }) ?? intersecting.first else {
+            environment.toast.warning("活动窗口不在当前显示器内")
+            return
+        }
+
+        let outputMode = environment.config.settings.capture.appSnapshotOutput
+        let mappedOutcome: Outcome
+        switch outputMode {
+        case .copy: mappedOutcome = .copy
+        case .pin: mappedOutcome = .pin
+        case .edit: mappedOutcome = .edit
+        case .save: mappedOutcome = .save
+        }
+
+        let bounds = targetWindow.bounds.intersection(primary.frame)
+        guard !bounds.isNull, bounds.width >= 2, bounds.height >= 2 else {
+            environment.toast.warning("活动窗口尺寸无效")
+            return
+        }
+
+        var pending = ScreenshotSession(mode: .window)
+        pending.selectionRect = bounds
+        pending.targetScreen = primary
+        session = pending
+        sessionWindows = windows
+        outcome = mappedOutcome
+        forcePrivacy = false
+        let id = pending.id
+
+        Task { @MainActor in
+            do {
+                let frame = try await withCaptureOptions(for: mappedOutcome) { options in
+                    try await environment.capture.capture(screen: primary, options: options)
+                }
+                guard session?.id == id else { return }
+                pending.frames = [frame]
+                complete(pending, outcome: mappedOutcome)
+            } catch {
+                guard session?.id == id else { return }
+                cancel()
+                handleCaptureFailure(error, resuming: .init(outcome: mappedOutcome, mode: .window, rect: bounds, displayID: primary.id))
             }
         }
     }

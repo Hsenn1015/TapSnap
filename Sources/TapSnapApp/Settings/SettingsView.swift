@@ -665,9 +665,37 @@ private struct CaptureSettings: View {
             }
 
             SnapSettingGroup("选区辅助", theme: theme) {
-                row("显示放大镜", bind(\.capture.showMagnifier))
+                SnapSettingRow("显示放大镜", subtitle: "待选状态按 C 复制色值，按 Shift 切换 HEX / RGB / HSL / HSV", theme: theme) {
+                    SnapToggle(isOn: bind(\.capture.showMagnifier), theme: theme)
+                }
                 SnapRowDivider(theme: theme)
-                row("显示选区尺寸", bind(\.capture.showSelectionSize))
+                SnapSettingRow("显示选区尺寸", subtitle: "待选状态支持滚轮放大/缩小吸附范围，按 Tab 一键选中全屏", theme: theme) {
+                    SnapToggle(isOn: bind(\.capture.showSelectionSize), theme: theme)
+                }
+            }
+
+            SnapSettingGroup("应用快照", theme: theme) {
+                SnapSettingRow("触发快捷键", subtitle: "双击修饰键直接截取最前面应用窗口，也可在「快捷键」中自定义组合键", theme: theme) {
+                    Picker("触发快捷键", selection: bind(\.capture.appSnapshotTrigger)) {
+                        ForEach(AppSnapshotTrigger.allCases, id: \.self) { trigger in
+                            Text(trigger.displayName).tag(trigger)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 152)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("应用快照目标位置", theme: theme) {
+                    Picker("应用快照目标位置", selection: bind(\.capture.appSnapshotOutput)) {
+                        ForEach(AppSnapshotOutput.allCases, id: \.self) { output in
+                            Text(output.displayName).tag(output)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 152)
+                }
             }
 
             SnapSettingGroup("输出", theme: theme) {

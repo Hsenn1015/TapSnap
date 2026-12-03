@@ -28,7 +28,9 @@ final class ShortcutCenter: ObservableObject {
     private let reportFailure: (String) -> Void
     private var shortcuts: [ShortcutAction: ShortcutRegistration] = [:]
     private var registeredBindings: [ShortcutAction: KeyBinding] = [:]
+    private let doubleTapMonitor = DoubleTapModifierMonitor()
     private var observation: AnyCancellable?
+    private var doubleTapObservation: AnyCancellable?
     private var dispatchGeneration = UUID()
     private(set) var isRecording = false
     @Published private(set) var registrationFailures: [ShortcutAction: String] = [:]
@@ -64,6 +66,22 @@ final class ShortcutCenter: ObservableObject {
                 // @Published 在 willSet 时发送，必须使用发出的值，不能回读 config。
                 self?.apply(bindings)
             }
+        doubleTapObservation = config.$settings
+            .map(\.capture.appSnapshotTrigger)
+            .removeDuplicates()
+            .sink { [weak self] trigger in
+                self?.applyDoubleTap(trigger)
+            }
+    }
+
+    private func applyDoubleTap(_ trigger: AppSnapshotTrigger) {
+        doubleTapMonitor.stop()
+        guard !isRecording, let modifier = trigger.doubleTapModifier else { return }
+        let generation = dispatchGeneration
+        doubleTapMonitor.start(modifier: modifier) { [weak self] in
+            guard let self, !self.isRecording, self.dispatchGeneration == generation else { return }
+            self.performAction(.appSnapshot)
+        }
     }
 
     private func apply(_ bindings: [String: KeyBinding]) {
@@ -160,6 +178,7 @@ final class ShortcutCenter: ObservableObject {
     func beginRecording() {
         guard !isRecording else { return }
         isRecording = true
+        doubleTapMonitor.stop()
         releaseRegistrations()
     }
 
@@ -167,6 +186,7 @@ final class ShortcutCenter: ObservableObject {
         guard isRecording else { return }
         isRecording = false
         if observation != nil { apply(config.settings.shortcuts) }
+        if doubleTapObservation != nil { applyDoubleTap(config.settings.capture.appSnapshotTrigger) }
     }
 
     /// 先验证系统能否接收组合键，成功后才保存。失败不覆盖原绑定。
@@ -194,6 +214,9 @@ final class ShortcutCenter: ObservableObject {
             }
         }
         config.setBinding(binding, for: action)
+        if action == .appSnapshot, binding != nil {
+            config.update { $0.capture.appSnapshotTrigger = .customShortcut }
+        }
         return nil
     }
 
@@ -224,6 +247,9 @@ final class ShortcutCenter: ObservableObject {
     func unregisterAll() {
         observation?.cancel()
         observation = nil
+        doubleTapObservation?.cancel()
+        doubleTapObservation = nil
+        doubleTapMonitor.stop()
         isRecording = false
         releaseRegistrations()
         if !registrationFailures.isEmpty {
@@ -239,6 +265,8 @@ final class ShortcutCenter: ObservableObject {
         switch action {
         case .screenshot:
             environment.captureCoordinator.start(.edit)
+        case .appSnapshot:
+            environment.captureCoordinator.captureFrontmostAppSnapshot()
         case .quickCapture:
             environment.captureCoordinator.start(.quickCapture)
         case .captureLastRegion:

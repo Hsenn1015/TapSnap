@@ -43,6 +43,19 @@ internal sealed class Shortcuts : IDisposable
         priority?.Remove(id);
     }
 
+    public void SetDoubleTap(AppSnapshotTriggerKind trigger, Action? run)
+    {
+        bool needsHook = run is not null &&
+            trigger is AppSnapshotTriggerKind.DoubleCtrl or AppSnapshotTriggerKind.DoubleAlt or AppSnapshotTriggerKind.DoubleShift;
+        if (!needsHook)
+        {
+            priority?.SetDoubleTap(AppSnapshotTriggerKind.Off, null);
+            return;
+        }
+        priority ??= new PriorityHotkeys();
+        priority.SetDoubleTap(trigger, () => source.Dispatcher.BeginInvoke(run!));
+    }
+
     private IntPtr Dispatch(IntPtr hwnd, int message, IntPtr w, IntPtr l, ref bool handled)
     {
         if (message == 0x0312 && handlers.TryGetValue(w.ToInt32(), out var run))

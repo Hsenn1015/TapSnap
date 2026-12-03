@@ -50,6 +50,45 @@ public struct RGBAColor: Codable, Hashable, Sendable {
             : String(format: "#%02X%02X%02X%02X", r, g, b, a)
     }
 
+    public func formatted(as format: ColorCopyFormat) -> String {
+        let r = Int((red * 255).rounded())
+        let g = Int((green * 255).rounded())
+        let b = Int((blue * 255).rounded())
+        switch format {
+        case .hex:
+            return String(format: "#%02X%02X%02X", r, g, b)
+        case .rgb:
+            return "rgb(\(r), \(g), \(b))"
+        case .hsl:
+            let rf = Double(r) / 255.0, gf = Double(g) / 255.0, bf = Double(b) / 255.0
+            let maxV = max(rf, max(gf, bf)), minV = min(rf, min(gf, bf))
+            let l = (maxV + minV) / 2.0
+            let d = maxV - minV
+            var h = 0.0, s = 0.0
+            if d > 1e-6 {
+                s = l > 0.5 ? d / (2.0 - maxV - minV) : d / (maxV + minV)
+                if abs(maxV - rf) < 1e-9 { h = (gf - bf) / d + (gf < bf ? 6.0 : 0.0) }
+                else if abs(maxV - gf) < 1e-9 { h = (bf - rf) / d + 2.0 }
+                else { h = (rf - gf) / d + 4.0 }
+                h *= 60.0
+            }
+            return "hsl(\(Int(h.rounded())), \(Int((s * 100).rounded()))%, \(Int((l * 100).rounded()))%)"
+        case .hsv:
+            let rf = Double(r) / 255.0, gf = Double(g) / 255.0, bf = Double(b) / 255.0
+            let maxV = max(rf, max(gf, bf)), minV = min(rf, min(gf, bf))
+            let d = maxV - minV
+            var h = 0.0
+            let s = maxV > 1e-6 ? d / maxV : 0.0
+            if d > 1e-6 {
+                if abs(maxV - rf) < 1e-9 { h = (gf - bf) / d + (gf < bf ? 6.0 : 0.0) }
+                else if abs(maxV - gf) < 1e-9 { h = (bf - rf) / d + 2.0 }
+                else { h = (rf - gf) / d + 4.0 }
+                h *= 60.0
+            }
+            return "hsv(\(Int(h.rounded())), \(Int((s * 100).rounded()))%, \(Int((maxV * 100).rounded()))%)"
+        }
+    }
+
     public init?(hex: String) {
         var text = hex.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         if text.hasPrefix("#") { text.removeFirst() }
@@ -69,6 +108,29 @@ public struct RGBAColor: Codable, Hashable, Sendable {
             )
         default:
             return nil
+        }
+    }
+}
+
+/// 取色器支持的复制格式。
+public enum ColorCopyFormat: String, CaseIterable, Codable, Hashable, Sendable {
+    case hex, rgb, hsl, hsv
+
+    public var next: ColorCopyFormat {
+        switch self {
+        case .hex: return .rgb
+        case .rgb: return .hsl
+        case .hsl: return .hsv
+        case .hsv: return .hex
+        }
+    }
+
+    public var label: String {
+        switch self {
+        case .hex: return "HEX"
+        case .rgb: return "RGB"
+        case .hsl: return "HSL"
+        case .hsv: return "HSV"
         }
     }
 }
