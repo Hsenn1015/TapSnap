@@ -313,6 +313,15 @@ internal sealed class RecordingMarkupEditor : FrameworkElement
         dc.Pop();
         dc.Pop();
     }
+    internal bool HasAnnotationAt(Point editorPoint)
+    {
+        if (!Picture.Contains(editorPoint)) return false;
+        Point point = SourcePoint(editorPoint);
+        if (Selection >= 0 && Items[Selection].Active(time) && (Items[Selection].Shape.Bounds.BottomRight - point).Length <= 8 / Scale)
+            return true;
+        return Array.FindLastIndex(Items, m => m.Active(time) && m.Shape.Hit(point, 5 / Scale)) >= 0;
+    }
+
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         var mouse = e.GetPosition(this);

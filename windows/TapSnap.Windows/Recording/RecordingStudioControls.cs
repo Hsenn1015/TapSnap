@@ -413,11 +413,22 @@ internal sealed class RecordingFocusReticleOverlay : FrameworkElement
 {
     private double focusX = 0.5, focusY = 0.5;
     internal event Action<double, double>? FocusChanged;
+    internal Func<Point, bool>? ShouldPassThrough;
 
     public RecordingFocusReticleOverlay()
     {
         Cursor = Cursors.Cross;
         Visibility = Visibility.Collapsed;
+    }
+
+    protected override HitTestResult? HitTestCore(PointHitTestParameters hitTestParameters)
+    {
+        Point p = hitTestParameters.HitPoint;
+        double px = focusX * ActualWidth, py = focusY * ActualHeight;
+        bool onReticleRing = (new Point(px, py) - p).Length <= 24;
+        if (!onReticleRing && ShouldPassThrough?.Invoke(p) == true)
+            return null;
+        return base.HitTestCore(hitTestParameters);
     }
 
     internal void SetFocus(double x, double y)

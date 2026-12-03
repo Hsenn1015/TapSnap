@@ -903,6 +903,11 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                 applyStudioSettings(next)
             }
         }
+        stageView.shouldPassReticleHitThrough = { [weak self] pointInMediaClip in
+            guard let self else { return false }
+            let ptInTransform = stageView.mediaTransformContainer.convert(pointInMediaClip, from: stageView.mediaClipView)
+            return annotationCanvas.hitTest(ptInTransform) === annotationCanvas
+        }
     }
 
     private func currentActiveZoomID() -> UUID? {
@@ -1472,6 +1477,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             dismissStyleEditor()
             if seek { selectTool(nil) }
             selectedAnnotationID = id
+            inspectorModel.selectedTab = .annotate
+            updateFocusReticleVisibility()
             refreshAnnotations()
         }
         if seek { revealAnnotation(in: annotation.range, near: annotation.range.start) }

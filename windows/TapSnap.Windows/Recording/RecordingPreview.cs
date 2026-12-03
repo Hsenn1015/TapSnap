@@ -290,6 +290,12 @@ internal sealed partial class RecordingPreview : IDisposable
         scene.Children.Add(ink);
 
         var focusReticle = new RecordingFocusReticleOverlay();
+        focusReticle.ShouldPassThrough = pointInReticle =>
+        {
+            if (ink.ActualWidth < 1 || ink.ActualHeight < 1) return false;
+            Point ptInInk = focusReticle.TranslatePoint(pointInReticle, ink);
+            return ink.HasAnnotationAt(ptInInk);
+        };
         var cardContent = new Grid();
         cardContent.Children.Add(scene);
         cardContent.Children.Add(focusReticle);

@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreGraphics
 import ImageIO
@@ -5,6 +6,7 @@ import os
 import TapSnapCore
 import TapSnapMedia
 import XCTest
+@testable import TapSnapApp
 
 final class RecordingStudioTests: XCTestCase {
     func testAutoZoomPlannerClustersNearbyClicksAndAvoidsOverlap() {
@@ -176,5 +178,44 @@ final class RecordingStudioTests: XCTestCase {
             try encoder.append(frame, at: Double(i) * 0.1)
         }
         _ = try await encoder.finish(endingAt: 1.6)
+    }
+
+    @MainActor
+    func testZoomedStageViewHitTestsAnnotationAtVisualCoordinatesAndThroughReticle() throws {
+        let stage = RecordingStudioStageView(frame: CGRect(x: 0, y: 0, width: 640, height: 360))
+        stage.videoNaturalSize = CGSize(width: 1280, height: 720)
+        var settings = RecordingStudioSettings.raw
+        settings.autoZoomEnabled = true
+        stage.settings = settings
+
+        let canvas = RecordingAnnotationCanvas()
+        canvas.videoSize = CGSize(width: 1280, height: 720)
+        canvas.isInteractionEnabled = true
+        let range = try RecordingTimeRange(start: 0, end: 5)
+        let box = RecordingAnnotation(
+            kind: .rectangle,
+            startPoint: CGPoint(x: 0.65, y: 0.25),
+            endPoint: CGPoint(x: 0.85, y: 0.45),
+            range: range
+        )
+        canvas.visibleAnnotations = [box]
+        stage.mediaTransformContainer.addSubview(canvas)
+        stage.shouldPassReticleHitThrough = { [weak stage, weak canvas] ptInClip in
+            guard let stage, let canvas else { return false }
+            let ptInTransform = stage.mediaTransformContainer.convert(ptInClip, from: stage.mediaClipView)
+            return canvas.hitTest(ptInTransform) === canvas
+        }
+
+        let zoomSeg = RecordingZoomSegment(start: 0, end: 5, scale: 1.5, focusX: 0.75, focusY: 0.35)
+        stage.cameraState = RecordingStudioCamera.evaluate(at: 2.5, segments: [zoomSeg], enabled: true, easing: settings.zoomEasing)
+        stage.showsFocusReticle = true
+        stage.focusPoint = CGPoint(x: 0.20, y: 0.80)
+        stage.layoutSubtreeIfNeeded()
+
+        // 计算标注中心 (0.75, 0.35) 在缩放后 stage 坐标系中的真实视觉位置
+        let canvasPoint = CGPoint(x: 0.75 * canvas.bounds.width, y: 0.35 * canvas.bounds.height)
+        let stagePoint = stage.convert(canvasPoint, from: canvas)
+        XCTAssertTrue(stage.hitTest(stagePoint) === canvas,
+                      "Zoomed annotation must be hit-testable at its visually zoomed stage coordinates even with reticle active")
     }
 }

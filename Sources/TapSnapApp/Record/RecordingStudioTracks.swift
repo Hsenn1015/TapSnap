@@ -472,6 +472,9 @@ final class RecordingStudioStageView: NSView {
     var onChangeFocusPoint: ((CGPoint) -> Void)? {
         didSet { reticleOverlay.onChangeFocus = onChangeFocusPoint }
     }
+    var shouldPassReticleHitThrough: ((NSPoint) -> Bool)? {
+        didSet { reticleOverlay.shouldPassThrough = shouldPassReticleHitThrough }
+    }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -493,6 +496,7 @@ final class RecordingStudioStageView: NSView {
         backdropHost.addSubview(cardShadowHost)
 
         mediaClipView.wantsLayer = true
+        mediaClipView.clipsToBounds = true
         mediaClipView.layer?.masksToBounds = true
         cardShadowHost.addSubview(mediaClipView)
 
@@ -615,10 +619,6 @@ final class RecordingStudioStageView: NSView {
                                       cornerHeight: max(0, clampedR - 0.5), transform: nil)
 
         mediaTransformContainer.layer?.transform = CATransform3DIdentity
-        mediaTransformContainer.frame = mediaClipView.bounds
-        for sub in mediaTransformContainer.subviews {
-            sub.frame = mediaTransformContainer.bounds
-        }
         reticleOverlay.frame = mediaClipView.bounds
         CATransaction.commit()
         applyCameraTransform()
@@ -631,37 +631,67 @@ final class RecordingStudioStageView: NSView {
         let h = mediaClipView.bounds.height
         guard w > 1, h > 1 else { return }
 
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
+        // 使用真实 NSView.frame 缩放而非 CALayer.transform：
+        // AppKit 的 hitTest / convert(_:from:) 会忽略 CALayer.transform，
+        // 改为驱动 frame 缩放后，放大态下的标注点选、拖动、缩放与新建全部像素级精准对齐。
+        let targetFrame: CGRect
         if !s.autoZoomEnabled || cam.scale <= 1.002 {
-            mediaTransformContainer.layer?.transform = CATransform3DIdentity
+            targetFrame = mediaClipView.bounds
         } else {
             let scale = CGFloat(cam.scale)
-            // 在 AppKit 默认左下原点层坐标里，focusY 是左上原点 (0=顶, 1=底)
+            // 在 AppKit 默认左下原点坐标里，focusY 是左上原点 (0=顶, 1=底)
             let desiredOffsetX = (0.5 - CGFloat(cam.focusX)) * w * scale
             let desiredOffsetY = (CGFloat(cam.focusY) - 0.5) * h * scale
             let maxShiftX = (w * scale - w) / 2
             let maxShiftY = (h * scale - h) / 2
             let tx = min(max(-maxShiftX, desiredOffsetX), maxShiftX)
             let ty = min(max(-maxShiftY, desiredOffsetY), maxShiftY)
+            let scaledW = w * scale
+            let scaledH = h * scale
+            targetFrame = CGRect(
+                x: (w - scaledW) / 2 + tx,
+                y: (h - scaledH) / 2 + ty,
+                width: scaledW,
+                height: scaledH
+            )
+        }
 
-            var transform = CATransform3DIdentity
-            transform = CATransform3DTranslate(transform, w / 2 + tx, h / 2 + ty, 0)
-            transform = CATransform3DScale(transform, scale, scale, 1)
-            transform = CATransform3DTranslate(transform, -w / 2, -h / 2, 0)
-            mediaTransformContainer.layer?.transform = transform
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mediaTransformContainer.layer?.transform = CATransform3DIdentity
+        if mediaTransformContainer.frame != targetFrame {
+            mediaTransformContainer.frame = targetFrame
+        }
+        let targetBounds = mediaTransformContainer.bounds
+        for sub in mediaTransformContainer.subviews where sub.frame != targetBounds {
+            sub.frame = targetBounds
         }
         CATransaction.commit()
     }
 }
 
-/// 缩放焦点可视化靶心：用户处于「缩放」面板时点击/拖动画布即可直改放大焦点。
+/// 缩放焦点可视化靶心：用户处于「缩放」面板时点击/拖动画布即可直改放大焦点；
+/// 若点中下方已有标注（且不在靶心圆环内），自动穿透给标注画布，避免遮挡标注选中与编辑。
 @MainActor
 private final class ZoomFocusReticleView: NSView {
     var focusPoint = CGPoint(x: 0.5, y: 0.5) { didSet { needsDisplay = true } }
     var onChangeFocus: ((CGPoint) -> Void)?
+    var shouldPassThrough: ((NSPoint) -> Bool)?
 
     override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        let px = focusPoint.x * bounds.width
+        let py = focusPoint.y * bounds.height
+        let onReticleRing = hypot(local.x - px, local.y - py) <= 24
+        if !onReticleRing, shouldPassThrough?(point) == true {
+            return nil
+        }
+        return self
+    }
 
     override func draw(_ dirtyRect: NSRect) {
         guard bounds.width > 10, bounds.height > 10 else { return }
