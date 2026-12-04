@@ -20,10 +20,17 @@ internal static partial class Program
                 SnapTheme.Initialize(app, false);
                 CheckLongShotTiles();
                 await CheckHorizontalLongShotImmediateFinish();
+                await CheckLongShotAcrossMonitorSeam();
+                CheckFrozenDesktopCrop();
                 CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
                 CheckDetachedCropReleasesSource();
                 await CheckPinActions();
+                if (!FindMonitorSeam(640, 320).IsEmpty)
+                {
+                    using var host = new TapSnapHost(app);
+                    await CheckSelection(host);
+                }
                 app.Shutdown(0);
             }
             catch (Exception error)
@@ -33,6 +40,35 @@ internal static partial class Program
             }
         };
         return app.Run();
+    }
+
+    private static void CheckFrozenDesktopCrop()
+    {
+        BitmapSource Tile(int dpi, byte red)
+        {
+            var pixels = new byte[4 * 4 * 4];
+            for (int i = 0; i < 16; i++)
+            {
+                pixels[i * 4 + 1] = (byte)i;
+                pixels[i * 4 + 2] = red;
+                pixels[i * 4 + 3] = 255;
+            }
+            return BitmapSource.Create(4, 4, dpi, dpi, PixelFormats.Bgr32, null, pixels, 16);
+        }
+        var shot = Images.CropDesktop(new DrawingRect(-2, -1, 5, 3),
+            [(new DrawingRect(-4, -2, 4, 4), Tile(144, 120)), (new DrawingRect(0, 0, 4, 4), Tile(96, 200))]);
+        var bytes = new byte[5 * 3 * 4];
+        new FormatConvertedBitmap(shot, PixelFormats.Bgra32, null, 0).CopyPixels(bytes, 5 * 4, 0);
+        for (int y = 0; y < 3; y++)
+            for (int x = 0; x < 5; x++)
+            {
+                int i = (y * 5 + x) * 4;
+                int green = x < 2 ? (y + 1) * 4 + x + 2 : y == 0 ? 0 : (y - 1) * 4 + x - 2;
+                int red = x < 2 ? 120 : y == 0 ? 0 : 200;
+                Require(bytes[i] == 0 && bytes[i + 1] == green && bytes[i + 2] == red && bytes[i + 3] == 255,
+                    $"Unexpected desktop pixel at {x},{y} across the staggered, mixed-DPI seam.");
+            }
+        Console.WriteLine("PASS frozen screenshot preserves both monitors' physical pixels and fills desktop gaps.");
     }
 
     private static void CheckDetachedCropReleasesSource()
@@ -94,6 +130,43 @@ internal static partial class Program
                 EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Rectangle) && !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Number) &&
                 !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Polygon) && !EditorWindow.AllowsDoubleClickCopy(AnnotationTool.Text),
             "Editor double-click copy should allow drag/idle tools and stay out of single-click or polygon tools.");
+
+        var acrossGap = new DrawingRect(-8, -20, 200, 80);
+        Require(PinWindow.FrameInset(new PinPreferences(ShadowStyle: "电光聚焦微晕")) == 13,
+            "The focus-glow border occupies a DIP in addition to its shadow margin.");
+        foreach (var dpi in new[] { 1d, 1.25, 1.5, 2 })
+        {
+            int pad = (int)Math.Round(12 * dpi);
+            var outer = PinWindow.CaptureBounds(acrossGap, 12, dpi, singleMonitor: false);
+            Require(DrawingRect.Inflate(outer, -pad, -pad) == acrossGap,
+                "The capture stays in its physical coordinates even when its shadow starts in a monitor gap.");
+        }
+        var thin = new DrawingRect(-3, -10, 6, 40);
+        Require(PinWindow.CaptureBounds(thin, 0, 2, singleMonitor: false) == thin &&
+                PinWindow.CaptureBounds(thin, 0, 2, singleMonitor: true).Width == 64,
+            "A thin cross-screen pin preserves its source pixels, and single-screen pins retain their minimum size.");
+
+        var upper = Desktop.Monitors().OrderBy(m => m.Bounds.Top).First().Bounds;
+        var edge = new DrawingRect(upper.Left + 1, upper.Top + 1, 200, 100);
+        foreach (var capture in new[] { edge, FindMonitorSeam(200, 100) }.Where(r => !r.IsEmpty))
+        {
+            var bitmap = BitmapSource.Create(capture.Width, capture.Height, 96, 96, PixelFormats.Bgr32, null,
+                new byte[capture.Width * capture.Height * 4], capture.Width * 4);
+            var pinned = new PinWindow(new PinInfo(Guid.NewGuid(), "test", 0, 0, 200, 100, 1, false, false,
+                SourceText: "placement test"), bitmap, new PinPreferences(), new StatusToast(), captured: capture);
+            try
+            {
+                pinned.Show();
+                await pinned.Dispatcher.InvokeAsync(() => pinned.UpdateLayout(), DispatcherPriority.ApplicationIdle);
+                var view = Descendants<Image>(pinned).Single();
+                var topLeft = view.PointToScreen(new Point(0, 0));
+                var bottomRight = view.PointToScreen(new Point(view.ActualWidth, view.ActualHeight));
+                Require(Math.Abs(topLeft.X - capture.Left) <= 1 && Math.Abs(topLeft.Y - capture.Top) <= 1 &&
+                        Math.Abs(bottomRight.X - capture.Right) <= 1 && Math.Abs(bottomRight.Y - capture.Bottom) <= 1,
+                    $"Pinned image {topLeft}..{bottomRight} departed from the source capture {capture}.");
+            }
+            finally { pinned.Close(); }
+        }
 
         var screen = Desktop.CursorMonitor;
         var info = new PinInfo(Guid.NewGuid(), "test", screen.Left + 40, screen.Top + 40, 200, 100, 1, true, false);

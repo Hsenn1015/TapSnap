@@ -156,15 +156,18 @@ internal sealed class PinManager
         Directory.CreateDirectory(folder);
         double width, height;
         int x, y;
+        DrawingRect? captured = null;
         double frameInset = PinWindow.FrameInset(preferences);
         if (screenRegion is { Width: > 0, Height: > 0 } rect)
         {
-            double scale = Desktop.ScaleForMonitor(rect);
-            int pad = (int)Math.Round(frameInset * scale);
-            width = Math.Max(32, rect.Width / scale + frameInset * 2);
-            height = Math.Max(32, rect.Height / scale + frameInset * 2);
-            x = rect.Left - pad;
-            y = rect.Top - pad;
+            var monitor = System.Windows.Forms.Screen.FromRectangle(rect).Bounds;
+            double scale = Desktop.ScaleForMonitor(monitor);
+            var frame = PinWindow.CaptureBounds(rect, frameInset, scale, monitor.Contains(rect));
+            x = frame.X;
+            y = frame.Y;
+            width = frame.Width / scale;
+            height = frame.Height / scale;
+            if (monitor.IntersectsWith(rect)) captured = rect;
         }
         else
         {
@@ -186,7 +189,7 @@ internal sealed class PinManager
         var item = new PinInfo(Guid.NewGuid(), "默认", x, y, width, height,
             preferences.DefaultOpacity, preferences.DefaultTopmost, false, bytes, SourceText: sourceText);
         MakeRoom(bytes);
-        var pin = Show(item, image, activate: true, onPresented: onPresented);
+        var pin = Show(item, image, activate: true, onPresented: onPresented, captured: captured);
         void Persist()
         {
             try
@@ -324,10 +327,11 @@ internal sealed class PinManager
         window.Show();
     }
 
-    private PinWindow Show(PinInfo info, BitmapSource image, bool activate = false, Action? onPresented = null)
+    private PinWindow Show(PinInfo info, BitmapSource image, bool activate = false, Action? onPresented = null,
+                           DrawingRect? captured = null)
     {
         var pin = new PinWindow(info, image, preferences, toast, style =>
-            SetPreferences(preferences with { Shadow = true, ShadowStyle = style }));
+            SetPreferences(preferences with { Shadow = true, ShadowStyle = style }), captured);
         open.Add(pin);
         pin.Changed += Save;
         pin.Closed += (_, _) =>
@@ -603,7 +607,8 @@ internal sealed class PinWindow : Window
     private double anchorScreenX, anchorScreenY;
     private long lastZoomTick;
 
-    public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, StatusToast toast, Action<string>? selectShadowStyle = null)
+    public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, StatusToast toast,
+                     Action<string>? selectShadowStyle = null, DrawingRect? captured = null)
     {
         Info = info;
         this.preferences = preferences;
@@ -650,13 +655,40 @@ internal sealed class PinWindow : Window
         SourceInitialized += (_, _) =>
         {
             Desktop.DisableTransitions(this);
-            var location = new System.Drawing.Point(info.X, info.Y);
-            if (!Desktop.Monitors().Any(d => d.Bounds.Contains(location))) location = Desktop.Cursor;
-            var monitor = System.Windows.Forms.Screen.FromPoint(location).Bounds;
-            double scale = Desktop.ScaleForMonitor(monitor);
-            int physW = Math.Max(32, (int)Math.Round(info.Width * scale));
-            int physH = Math.Max(32, (int)Math.Round(info.Height * scale));
-            Desktop.Place(this, new DrawingRect(location.X, location.Y, physW, physH), keepSize: false);
+            var region = captured.GetValueOrDefault();
+            var screen = captured.HasValue ? System.Windows.Forms.Screen.FromRectangle(region).Bounds : DrawingRect.Empty;
+            if (screen.IntersectsWith(region))
+            {
+                // A valid screenshot can have its transparent shadow corner in a desktop gap.
+                void PlaceCapture(double dpi)
+                {
+                    var frame = CaptureBounds(region, FrameInset(this.preferences), dpi, screen.Contains(region));
+                    MinWidth = Math.Min(32, frame.Width / dpi);
+                    MinHeight = Math.Min(32, frame.Height / dpi);
+                    Width = frame.Width / dpi;
+                    Height = frame.Height / dpi;
+                    if (!Desktop.TryWindowBounds(this, out var actual) || actual != frame) Desktop.Place(this, frame);
+                    Info = Info with { X = frame.X, Y = frame.Y, Width = Width, Height = Height };
+                }
+                PlaceCapture(Desktop.ScaleForMonitor(screen));
+                // WM_DPICHANGED can adjust the suggested bounds when the HWND first crosses the seam.
+                void AlignAfterDpiChange(object sender, RoutedEventArgs args)
+                {
+                    Loaded -= AlignAfterDpiChange;
+                    PlaceCapture(VisualTreeHelper.GetDpi(this).DpiScaleX);
+                }
+                Loaded += AlignAfterDpiChange;
+            }
+            else
+            {
+                var location = new System.Drawing.Point(info.X, info.Y);
+                if (!Desktop.Monitors().Any(d => d.Bounds.Contains(location))) location = Desktop.Cursor;
+                var monitor = System.Windows.Forms.Screen.FromPoint(location).Bounds;
+                double scale = Desktop.ScaleForMonitor(monitor);
+                int physW = Math.Max(32, (int)Math.Round(info.Width * scale));
+                int physH = Math.Max(32, (int)Math.Round(info.Height * scale));
+                Desktop.Place(this, new DrawingRect(location.X, location.Y, physW, physH));
+            }
             Desktop.Exclude(this);
             if (Info.ClickThrough) ApplyClickThrough(true);
         };
@@ -854,9 +886,17 @@ internal sealed class PinWindow : Window
         return PinShadowCatalog.Resolve(prefs.ShadowStyle) switch
         {
             "磨砂玻璃画框" => margin + 6,
-            "锐利纸片硬影" => margin + 1,
+            "锐利纸片硬影" or "电光聚焦微晕" => margin + 1,
             _ => margin
         };
+    }
+
+    internal static DrawingRect CaptureBounds(DrawingRect capture, double frameInset, double dpi, bool singleMonitor)
+    {
+        int pad = (int)Math.Round(frameInset * dpi);
+        int minimum = singleMonitor ? (int)Math.Ceiling(32 * dpi) : 1;
+        return new DrawingRect(capture.Left - pad, capture.Top - pad,
+            Math.Max(minimum, capture.Width + 2 * pad), Math.Max(minimum, capture.Height + 2 * pad));
     }
 
     private void UpdateShadow()

@@ -227,6 +227,71 @@ internal static partial class Program
         }
     }
 
+    private static System.Drawing.Rectangle FindMonitorSeam(int width, int height)
+    {
+        var monitors = Desktop.Monitors();
+        System.Drawing.Rectangle seam = default;
+        int best = -1;
+        foreach (var (_, a) in monitors)
+            foreach (var (_, b) in monitors)
+            {
+                int top = Math.Max(a.Top, b.Top), bottom = Math.Min(a.Bottom, b.Bottom);
+                int left = Math.Max(a.Left, b.Left), right = Math.Min(a.Right, b.Right);
+                System.Drawing.Rectangle region;
+                if (a.Right == b.Left && bottom - top >= height)
+                    region = new(a.Right - width / 2, top + (bottom - top - height) / 2, width, height);
+                else if (a.Bottom == b.Top && right - left >= width)
+                    region = new(left + (right - left - width) / 2, a.Bottom - height / 2, width, height);
+                else continue;
+                int priority = (Desktop.ScaleForMonitor(a) != Desktop.ScaleForMonitor(b) ? 2 : 0)
+                    + (region.X < 0 || region.Y < 0 ? 1 : 0);
+                if (priority <= best) continue;
+                best = priority;
+                seam = region;
+            }
+        return seam;
+    }
+
+    private static async Task<RecordingPreview?> RecordAcrossMonitorSeam(BitmapSource fixture)
+    {
+        Window? marker = null;
+        RecordingWindow? recorder = null;
+        try
+        {
+            int w = fixture.PixelWidth, h = fixture.PixelHeight;
+            var seam = FindMonitorSeam(w, h);
+            if (seam.IsEmpty)
+            {
+                Console.WriteLine("SKIP live cross-monitor recording: no adjacent extended displays.");
+                return null;
+            }
+            Require(!Desktop.Monitors().Any(screen => screen.Bounds.Contains(seam)), "Test region must cross the monitor seam.");
+            marker = new Window
+            {
+                WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize, ShowActivated = false,
+                Topmost = true, ShowInTaskbar = false, Content = new Image { Source = fixture, Stretch = Stretch.Fill }
+            };
+            marker.Show();
+            Desktop.Place(marker, seam);
+            await marker.Dispatcher.InvokeAsync(() => marker.UpdateLayout(), DispatcherPriority.ApplicationIdle);
+            // WM_DPICHANGED may have resized the fixture when it moved from the primary screen.
+            Desktop.Place(marker, seam);
+            Desktop.Flush();
+            var result = new TaskCompletionSource<RecordingPreview>();
+            recorder = new RecordingWindow(seam, new Settings { RecordCursor = false, RecordFrameRate = 60 },
+                preview => result.TrySetResult(preview));
+            recorder.Show();
+            await Task.Delay(600);
+            recorder.Finish();
+            return await result.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        finally
+        {
+            if (recorder?.IsVisible == true) recorder.Close();
+            marker?.Close();
+        }
+    }
+
     private static async Task CheckRecordingOrientation()
     {
         // Use an odd selection so that the MP4's even-size crop is exercised too.
@@ -261,8 +326,10 @@ internal static partial class Program
             }
         }
 
+        using var live = await RecordAcrossMonitorSeam(image);
+        var recording = live ?? preview;
         string gifPath = Path.Combine(frames.Folder, "orientation.gif");
-        preview.SaveGif(gifPath, 0, .5, 10, width, CancellationToken.None, []);
+        recording.SaveGif(gifPath, 0, .5, 10, width, CancellationToken.None, []);
         using (var gif = new MagickImageCollection(gifPath))
         using (var gifPixels = gif[0].GetPixels())
         {
@@ -274,7 +341,7 @@ internal static partial class Program
             });
         }
         string mp4Path = Path.Combine(frames.Folder, "orientation.mp4");
-        await preview.SaveMp4(mp4Path, 0, .5, CancellationToken.None);
+        await recording.SaveMp4(mp4Path, 0, .5, CancellationToken.None);
         var movie = new MediaComposition();
         var clip = await MediaClip.CreateFromFileAsync(await StorageFile.GetFileFromPathAsync(mp4Path));
         var video = clip.GetVideoEncodingProperties();
@@ -290,7 +357,9 @@ internal static partial class Program
             int offset = (y * 160 + x) * 4;
             return Color.FromRgb(decoded[offset + 2], decoded[offset + 1], decoded[offset]);
         });
-        Console.WriteLine("PASS four distinct corner colors in the exported Windows MP4 and GIF at 60 fps capture.");
+        Console.WriteLine(live == null
+            ? "PASS four distinct corner colors in the exported Windows MP4 and GIF at 60 fps capture."
+            : "PASS live cross-monitor recording: colors on both displays survived Windows MP4 and GIF export.");
     }
 
     private static async Task CheckStaticFrameEdits(string folder)

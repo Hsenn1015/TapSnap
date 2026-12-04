@@ -26,6 +26,7 @@ internal sealed class LongShotWindow : Window
 {
     private readonly PixelRect selection;
     private readonly bool horizontal;
+    private readonly bool trackFromFirstFrame;
     private string Forward => horizontal ? "向右" : "向下";
     private string Backward => horizontal ? "向左" : "向上";
     private readonly Func<PixelRect, BitmapSource> capture;
@@ -103,6 +104,7 @@ internal sealed class LongShotWindow : Window
                           Settings? settings = null, BitmapSource? initialImage = null, bool horizontal = false)
     {
         this.horizontal = horizontal;
+        trackFromFirstFrame = horizontal || System.Windows.Forms.Screen.AllScreens.Count(screen => screen.Bounds.IntersectsWith(physicalRegion)) > 1;
         if (horizontal)
         {
             scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
@@ -288,7 +290,9 @@ internal sealed class LongShotWindow : Window
             {
                 frameOverlay = new LongShotFrameOverlay(selection);
                 frameOverlay.Show();
-                stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync(), horizontal);
+                var firstFrame = initialImage != null && initialImage.PixelWidth == selection.Width && initialImage.PixelHeight == selection.Height
+                    ? ToScrollFrame(initialImage) : ReadFrameSync();
+                stitcher = new ScrollStitcher(firstFrame, horizontal);
                 lock (frameQueueLock) lastCapturedFrame = stitcher.FirstFrame;
                 UpdatePreview(ToBitmap(stitcher.Preview()), stitcher.Width, stitcher.Height);
                 input = new ScrollInput(horizontal,
@@ -305,9 +309,9 @@ internal sealed class LongShotWindow : Window
                 captureWorker = Task.Run(() => RunCaptureLoopAsync(pipelineCts.Token));
                 _ = Task.Run(() => RunStitchLoopAsync(pipelineCts.Token));
                 timer.Start();
-                if (startAutomatically || horizontal)
+                if (startAutomatically || trackFromFirstFrame)
                 {
-                    var center = new WinPoint(selection.Left + selection.Width / 2.0, selection.Top + selection.Height / 2.0);
+                    var center = VisibleCenter(selection);
                     initialViewportResolution = ResolveViewport(center, triggeredByUserScroll: false);
                 }
             }
@@ -394,13 +398,13 @@ internal sealed class LongShotWindow : Window
                 }
 
                 long lastActivity = Volatile.Read(ref lastScrollActivityTick);
-                if (!horizontal && !viewportReady && lastActivity == 0)
+                if (!trackFromFirstFrame && !viewportReady && lastActivity == 0)
                 {
                     await Task.Delay(40, token);
                     continue;
                 }
 
-                var frame = ToScrollFrame(capture(selection));
+                var frame = CaptureSelection();
                 EnqueueFrame(frame);
 
                 bool active = Environment.TickCount64 - Volatile.Read(ref lastScrollActivityTick) < 900;
@@ -620,7 +624,7 @@ internal sealed class LongShotWindow : Window
                 {
                     result = await Task.Run(() =>
                     {
-                        var frame = ToScrollFrame(capture(selection));
+                        var frame = CaptureSelection();
                         var outcome = activeStitcher.Append(frame);
                         var preview = outcome == ScrollAppendStatus.Added
                             ? ToBitmap(activeStitcher.Preview()) : null;
@@ -940,7 +944,8 @@ internal sealed class LongShotWindow : Window
         double overlap = double.IsFinite(settings.LongShotOverlap) ? Math.Clamp(settings.LongShotOverlap, 0.35, 0.9) : 0.4;
         int length = horizontal ? region.Width : region.Height;
         double scrollPixels = Math.Clamp(desired, 40, Math.Max(40, Math.Floor(length * (1 - overlap))));
-        var point = target?.Point ?? new WinPoint(region.Left + region.Width / 2.0, region.Top + region.Height / 2.0);
+        var center = VisibleCenter(region);
+        var point = target?.Point ?? center;
         if (target != null)
         {
             try
@@ -954,8 +959,8 @@ internal sealed class LongShotWindow : Window
         }
 
         // SendInput(MOUSEEVENTF_WHEEL) works reliably across Chromium, Edge, WeChat, Electron, PDF, and Win32 windows.
-        int targetX = region.Left + region.Width / 2;
-        int targetY = region.Top + region.Height / 2;
+        int targetX = (int)center.X;
+        int targetY = (int)center.Y;
         var targetPoint = new Native.Point { X = targetX, Y = targetY };
         if (OverPanel(targetPoint))
             return false;
@@ -1061,7 +1066,7 @@ internal sealed class LongShotWindow : Window
         complete.IsEnabled = false;
         var activeStitcher = stitcher;
 
-        if (horizontal)
+        if (trackFromFirstFrame)
         {
             autoScroll.IsEnabled = select.IsEnabled = false;
             if (scrollAtFinish != null)
@@ -1077,7 +1082,7 @@ internal sealed class LongShotWindow : Window
         try
         {
             if (finished || stitcher == null) return;
-            if (horizontal && !viewportReady)
+            if (trackFromFirstFrame && !viewportReady)
             {
                 // A UIA lookup finishing after Complete records the target but skips normal session setup.
                 SetViewport(target?.Bounds ?? selection);
@@ -1100,25 +1105,25 @@ internal sealed class LongShotWindow : Window
                     });
                 }
             }
-            if (horizontal && !finished)
+            if (trackFromFirstFrame && !finished)
             {
                 // Capture on the UI thread so overlapping controls can be hidden and restored.
                 var latest = ReadFrameSync();
                 var outcome = await Task.Run(() => activeStitcher.Append(latest));
                 if (activeStitcher.AddedPixels == 0 && outcome is ScrollAppendStatus.Mismatch or ScrollAppendStatus.Reversed)
                 {
-                    ResumeHorizontalCapture(outcome == ScrollAppendStatus.Reversed
-                        ? "检测到向左回滚，请回到起点后继续向右滚动。"
-                        : "末帧与首屏未能匹配，请向左回滚到有重叠内容的位置，再继续向右滚动。");
+                    ResumeCapture(outcome == ScrollAppendStatus.Reversed
+                        ? $"检测到{Backward}回滚，请回到起点后继续{Forward}滚动。"
+                        : $"末帧与首屏未能匹配，请{Backward}回滚到有重叠内容的位置，再继续{Forward}滚动。");
                     return;
                 }
             }
             if (!finished)
                 FinishImage();
         }
-        catch (Exception error) when (horizontal)
+        catch (Exception error) when (trackFromFirstFrame)
         {
-            ResumeHorizontalCapture($"无法完成横向长截：{error.Message}");
+            ResumeCapture($"无法完成长截图：{error.Message}");
         }
         finally
         {
@@ -1126,7 +1131,7 @@ internal sealed class LongShotWindow : Window
         }
     }
 
-    private void ResumeHorizontalCapture(string message)
+    private void ResumeCapture(string message)
     {
         if (finished) return;
         finalizing = false;
@@ -1150,7 +1155,7 @@ internal sealed class LongShotWindow : Window
         }
         catch (Exception error)
         {
-            if (horizontal) ResumeHorizontalCapture($"无法生成长图：{error.Message}");
+            if (trackFromFirstFrame) ResumeCapture($"无法生成长图：{error.Message}");
             else if (!finished)
             {
                 finalizing = false;
@@ -1182,13 +1187,21 @@ internal sealed class LongShotWindow : Window
         }
         try
         {
-            return ToScrollFrame(capture(selection));
+            return CaptureSelection();
         }
         finally
         {
             if (hide)
                 Native.ShowWindow(hwnd, 4);
         }
+    }
+
+    private ScrollFrame CaptureSelection()
+    {
+        var frame = capture(selection);
+        if (frame.PixelWidth != selection.Width || frame.PixelHeight != selection.Height)
+            throw new InvalidOperationException("抓取画面与桌面选区尺寸不一致。");
+        return ToScrollFrame(frame);
     }
 
     private static ScrollFrame ToScrollFrame(BitmapSource bitmap)
@@ -1281,67 +1294,20 @@ internal sealed class LongShotWindow : Window
 
     private void PlaceWindow()
     {
-        if (VisibleWindowBounds() is not { Width: > 0, Height: > 0 } frame)
-            return;
-        int width = frame.Width;
-        int height = frame.Height;
-        PixelRect best = default;
-        long minOverlap = long.MaxValue;
-        var monitors = System.Windows.Forms.Screen.AllScreens.OrderByDescending(screen => Overlap(screen.Bounds, selection)).ToArray();
-        void Consider(int x, int y, int w, int h)
-        {
-            var candidate = new PixelRect(x, y, w, h);
-            long area = Overlap(candidate, selection);
-            if (area < minOverlap)
-            {
-                minOverlap = area;
-                best = candidate;
-            }
-        }
-        foreach (var monitor in monitors)
-        {
-            var work = monitor.WorkingArea;
-            int left = work.Left + 12, top = work.Top + 12;
-            int right = Math.Max(left, work.Right - width - 12);
-            int bottom = Math.Max(top, work.Bottom - height - 12);
-            int alignedY = Math.Clamp(selection.Top, top, bottom);
-            if (selection.Right + 16 + width <= work.Right) Consider(selection.Right + 16, alignedY, width, height);
-            if (selection.Left - 16 - width >= work.Left) Consider(selection.Left - 16 - width, alignedY, width, height);
-            foreach (int x in new[] { right, left })
-                foreach (int y in new[] { bottom, top })
-                    Consider(x, y, width, height);
-        }
-        if (minOverlap > 0 && monitors.Length > 0)
-        {
-            var work = monitors[0].WorkingArea;
-            double scale = Desktop.ScaleForMonitor(work);
-            int minW = (int)Math.Ceiling(MinWidth * scale);
-            int rightSpace = work.Right - selection.Right - 28;
-            int leftSpace = selection.Left - work.Left - 28;
-            int alignedY = Math.Clamp(selection.Top, work.Top + 12, Math.Max(work.Top + 12, work.Bottom - height - 12));
-            if (rightSpace >= minW)
-            {
-                int fitW = Math.Min(width, rightSpace);
-                Width = Math.Floor(fitW / scale);
-                Desktop.Place(this, new PixelRect(selection.Right + 16, alignedY, fitW, height), keepSize: false);
-                return;
-            }
-            if (leftSpace >= minW)
-            {
-                int fitW = Math.Min(width, leftSpace);
-                Width = Math.Floor(fitW / scale);
-                Desktop.Place(this, new PixelRect(selection.Left - 16 - fitW, alignedY, fitW, height), keepSize: false);
-                return;
-            }
-        }
-        if (minOverlap != long.MaxValue)
-            Desktop.Place(this, best, keepSize: true);
+        var screens = System.Windows.Forms.Screen.AllScreens.Select(screen =>
+            (screen.WorkingArea, Desktop.ScaleForMonitor(screen.Bounds)));
+        var best = LongShotDisplayLayout.PlacePanel(selection, screens, Width, Height, MinWidth);
+        if (best.IsEmpty) return;
+        double scale = Desktop.ScaleForMonitor(System.Windows.Forms.Screen.FromRectangle(best).Bounds);
+        MinWidth = Math.Min(MinWidth, best.Width / scale);
+        MinHeight = Math.Min(MinHeight, best.Height / scale);
+        Desktop.Place(this, best);
     }
 
-    private static long Overlap(PixelRect first, PixelRect second)
+    private static WinPoint VisibleCenter(PixelRect region)
     {
-        var overlap = PixelRect.Intersect(first, second);
-        return (long)overlap.Width * overlap.Height;
+        var point = LongShotDisplayLayout.VisibleCenter(region, System.Windows.Forms.Screen.AllScreens.Select(screen => screen.Bounds));
+        return new WinPoint(point.X, point.Y);
     }
 
     private bool OverPanel(Native.Point point) => Native.GetWindowRect(hwnd, out var bounds) &&

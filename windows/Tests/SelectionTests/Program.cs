@@ -2,6 +2,7 @@ using System.Drawing;
 using System.Text.Json;
 using TapSnap.Windows;
 
+EditorPlacementTests.Run();
 var leftMonitor = new Rectangle(-2560, -180, 2560, 1440);
 var selected = new Rectangle(-1900, 10, 500, 250);
 var rightMonitor = new Rectangle(0, 0, 3840, 2160);
@@ -10,11 +11,16 @@ Check(SelectionGeometry.Create(new(-1400, 260), new(-1900, 10), leftMonitor) == 
 Check(SelectionGeometry.OffsetToImage(selected, leftMonitor) == new Rectangle(660, 190, 500, 250),
     "左侧扩展屏负坐标转换成抓屏像素");
 Check(SelectionGeometry.Create(new(-45, 360), new(700, 260), leftMonitor) == new Rectangle(-45, 260, 45, 100),
-    "限定单屏的滚动截图和录屏保留屏幕内选区");
+    "框选限制为单块显示器时裁到它的右边缘");
 var desktop = Rectangle.Union(leftMonitor, rightMonitor);
 var across = Rectangle.FromLTRB(-45, 260, 700, 360);
 Check(SelectionGeometry.Create(new(-45, 360), new(700, 260), desktop) == across &&
       SelectionGeometry.Create(new(700, 260), new(-45, 360), desktop) == across, "左右屏双向拖动得到同一物理像素选区");
+Check(SelectionGeometry.IsOnDesktop(across, [leftMonitor, rightMonitor]) &&
+      SelectionGeometry.IsOnDesktop(selected, [leftMonitor]) &&
+      !SelectionGeometry.IsOnDesktop(across, [leftMonitor]) &&
+      !SelectionGeometry.IsOnDesktop(new Rectangle(0, -100, 20, 60), [leftMonitor, rightMonitor]),
+    "编辑器沿用完整跨屏裁剪，拔掉显示器或裁剪只落在桌面空隙时重新框选");
 var above = new Rectangle(300, -1440, 2560, 1440);
 var vertical = Rectangle.Union(above, rightMonitor);
 Check(SelectionGeometry.Create(new(400, -80), new(520, 100), vertical) == Rectangle.FromLTRB(400, -80, 520, 100),
@@ -49,24 +55,17 @@ var fullScreenControls = SelectionGeometry.PlaceRecordingControls(largeWorkArea,
 Check(fullScreenControls == new Rectangle(-2164, -2060, 488, 116),
     "录满显示器时，录屏按钮完整地留在录制显示器内");
 
-foreach (bool singleScreen in new[] { true, false })
 foreach (bool copies in new[] { true, false })
 foreach (int width in new[] { 240, 396, 760, 1600 })
 {
     int slots = SelectionToolbarModel.Slots(width);
-    var dock = SelectionToolbarModel.Layout(slots, singleScreen, copies);
+    var dock = SelectionToolbarModel.Layout(slots, copies);
     var all = dock.Tools.Concat(dock.Outputs).Concat(dock.More).ToList();
     Check(all.Distinct().Count() == all.Count && dock.Tools.Length + dock.Outputs.Length <= slots &&
         SelectionToolbarModel.DrawingTools.All(all.Contains), "框选工具栏缩窄时完整保留标注工具且不重复");
-    Check(all.Any(i => i.Action == CaptureAction.Record) == singleScreen &&
-          all.Any(i => i.Action == CaptureAction.LongShot) == singleScreen &&
-          all.Any(i => i.Action == CaptureAction.HorizontalLongShot) == singleScreen, "跨屏选区从主栏和更多中同时移除单屏录制动作");
-    if (singleScreen)
-    {
-        int longShot = Array.FindIndex(dock.Outputs, item => item.Action == CaptureAction.LongShot);
-        Check(longShot >= 0 && dock.Outputs[longShot + 1].Action == CaptureAction.HorizontalLongShot,
-            "横向长截紧邻原长截图，直接出现在默认框选工具栏");
-    }
+    Check(dock.Outputs.Take(3).Select(item => item.Action).SequenceEqual(new[] {
+        CaptureAction.LongShot, CaptureAction.HorizontalLongShot, CaptureAction.Record }),
+        "所有选区的默认工具栏均直接显示纵向长截、横向长截和录屏");
     Check(all.Any(i => i.Action == CaptureAction.Edit && i.Tool == null) == copies &&
           all.Any(i => i.Action == CaptureAction.Copy) != copies, "普通截图以勾选复制，预设或隐私截图保留编辑确认");
 }
@@ -86,20 +85,22 @@ var oldSettings = JsonSerializer.Deserialize<Settings>("{}")!;
 Check(oldSettings.SelectionToolbarActions is null, "旧配置继续采用默认框选工具栏");
 oldSettings.SelectionToolbarActions = ["action:Text", "tool:Text", "action:Pin", "action:Record", "action:Text", "unknown", "action:Copy"];
 var configured = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(oldSettings))!;
-var custom = SelectionToolbarModel.Layout(3, true, true, configured.SelectionToolbarActions);
+var custom = SelectionToolbarModel.Layout(3, true, configured.SelectionToolbarActions);
 Check(custom.Outputs.Select(item => item.Id).SequenceEqual(new[] { "action:Text", "tool:Text", "action:Pin" }) &&
       custom.More[0].Action == CaptureAction.Record &&
       custom.Outputs.Concat(custom.More).ToHashSet().SetEquals(SelectionToolbarModel.AvailableActions) &&
       custom.Outputs.Length + custom.More.Length == SelectionToolbarModel.AvailableActions.Length,
     "自定义顺序持久化，区分文字识别和文字标注，其余项目收进更多且无重复");
-var cross = SelectionToolbarModel.Layout(10, false, true, configured.SelectionToolbarActions);
-Check(!cross.Outputs.Concat(cross.More).Any(item => item.Action is CaptureAction.Record or CaptureAction.LongShot),
-    "跨屏框选从自定义工具栏和更多中移除录屏与长截图");
-var minimal = SelectionToolbarModel.Layout(10, true, true, []);
-var presetDock = SelectionToolbarModel.Layout(10, true, false, configured.SelectionToolbarActions);
+var wide = SelectionToolbarModel.Layout(10, true, configured.SelectionToolbarActions);
+Check(wide.Outputs.Any(item => item.Action == CaptureAction.Record) &&
+      wide.More.Any(item => item.Action == CaptureAction.LongShot) &&
+      wide.More.Any(item => item.Action == CaptureAction.HorizontalLongShot),
+    "自定义工具栏优先展示固定的录屏按钮，并在更多里保留两个长截方向");
+var minimal = SelectionToolbarModel.Layout(10, true, []);
+var presetDock = SelectionToolbarModel.Layout(10, false, configured.SelectionToolbarActions);
 Check(minimal.Outputs.Length == 0 && minimal.Tools.Length == 0 &&
       minimal.More.Length == SelectionToolbarModel.AvailableActions.Length &&
-      presetDock.Outputs.SequenceEqual(SelectionToolbarModel.Layout(10, true, false).Outputs),
+      presetDock.Outputs.SequenceEqual(SelectionToolbarModel.Layout(10, false).Outputs),
     "允许只显示固定操作，预设截图保留自己的确认流程");
 Check(OperationShortcut.Pin.Binding(oldSettings.OperationHotkeys) == new Hotkey(4, 'P'),
     "旧配置自动使用默认操作键位");
@@ -266,7 +267,7 @@ var hierarchy = SelectionSnapHierarchy.Build([
     new Rectangle(101, 101, 79, 31),
     new Rectangle(80, 80, 400, 300),
     new Rectangle(50, 50, 900, 700)
-], snapMonitor);
+], snapMonitor, snapMonitor);
 Check(hierarchy.Count == 4 &&
       hierarchy[0] == new Rectangle(100, 100, 80, 32) &&
       hierarchy[3] == snapMonitor &&
@@ -275,6 +276,9 @@ Check(hierarchy.Count == 4 &&
       SelectionSnapHierarchy.Step(1, hierarchy.Count, -120) == 0 &&
       SelectionSnapHierarchy.Step(0, hierarchy.Count, -120) == 0,
     "自动吸附层级去重按面积排序，并支持滚轮逐级放大/缩小到全屏");
+var spanningWindow = new Rectangle(-1450, 40, 2800, 1200);
+Check(SelectionSnapHierarchy.Build([spanningWindow, across], rightMonitor, desktop)
+    .SequenceEqual(new[] { across, spanningWindow, rightMonitor }), "吸附到跨屏窗口时保留另一侧的窗口像素");
 
 var detector = new DoubleTapDetector(AppSnapshotTriggerKind.DoubleCtrl);
 Check(!detector.Feed(0xA2, isKeyUp: false, 1000, otherModifiersHeld: false) &&

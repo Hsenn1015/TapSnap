@@ -76,7 +76,7 @@ internal sealed class SelectionToolbarSettingsWindow : Window
     private void Refresh()
     {
         var identifiers = pinned?.Select(item => item.Id).ToArray();
-        var dock = SelectionToolbarModel.Layout(SelectionToolbarModel.Slots(396), true, true, identifiers);
+        var dock = SelectionToolbarModel.Layout(SelectionToolbarModel.Slots(396), true, identifiers);
         var items = pinned ?? [.. dock.Tools, .. dock.Outputs];
         preview.Children.Clear();
         foreach (var item in dock.Tools) preview.Children.Add(ToolbarGlyph.CreateButton(item.Title, item.Symbol, palette));

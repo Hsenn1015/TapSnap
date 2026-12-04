@@ -83,17 +83,15 @@ internal static class SelectionToolbarModel
         identifiers.Select(id => Array.Find(AvailableActions, item => item.Id == id)).OfType<ToolbarItem>().Distinct().ToArray();
 
     internal static (ToolbarItem[] Tools, ToolbarItem[] Outputs, ToolbarItem[] More) Layout(
-        int slots, bool singleScreen, bool copyOnConfirm, string[]? pinned = null)
+        int slots, bool copyOnConfirm, string[]? pinned = null)
     {
         if (copyOnConfirm && pinned is not null)
         {
-            var available = singleScreen ? AvailableActions : AvailableActions.Except(Modes).ToArray();
-            var chosen = PinnedActions(pinned).Where(available.Contains).ToArray();
-            return ([], chosen.Take(slots).ToArray(), [.. chosen.Skip(slots), .. available.Except(chosen)]);
+            var chosen = PinnedActions(pinned);
+            return ([], chosen.Take(slots).ToArray(), [.. chosen.Skip(slots), .. AvailableActions.Except(chosen)]);
         }
 
-        var outputs = new List<ToolbarItem>();
-        if (singleScreen) outputs.AddRange(Modes);
+        var outputs = new List<ToolbarItem>(Modes);
         if (copyOnConfirm) outputs.Add(Edit);
         outputs.Add(Privacy);
         outputs.Add(Crop);

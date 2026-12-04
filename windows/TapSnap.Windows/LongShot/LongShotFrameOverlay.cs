@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
@@ -17,7 +18,8 @@ internal sealed class LongShotFrameOverlay : Window
 
     public LongShotFrameOverlay(PixelRect selection)
     {
-        double scale = Desktop.ScaleForMonitor(selection);
+        double scale = System.Windows.Forms.Screen.AllScreens.Where(screen => screen.Bounds.IntersectsWith(selection))
+            .Select(screen => Desktop.ScaleForMonitor(screen.Bounds)).DefaultIfEmpty(1).Max();
         int pad = Math.Max(6, (int)Math.Ceiling(6 * scale));
         outerBounds = new PixelRect(
             selection.X - pad,
@@ -61,6 +63,10 @@ internal sealed class LongShotFrameOverlay : Window
             Desktop.Place(this, outerBounds, keepSize: false, raiseTopmost: true);
         };
         Loaded += (_, _) => Desktop.Place(this, outerBounds, keepSize: false, raiseTopmost: true);
+        DpiChanged += (_, _) => Dispatcher.InvokeAsync(() =>
+        {
+            if (IsLoaded) Desktop.Place(this, outerBounds, raiseTopmost: true);
+        });
     }
 
     public void SetState(bool autoScrolling, bool warning)

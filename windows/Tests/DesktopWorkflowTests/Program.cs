@@ -253,23 +253,29 @@ internal static partial class Program
         finally { editor.Close(); }
     }
 
-    private static async Task CheckSelection(TapSnapHost host, string output)
+    private static async Task CheckSelection(TapSnapHost host, string? output = null)
     {
         var shortcuts = (Dictionary<string, (string Title, Action Action)>)typeof(TapSnapHost).GetField("hotkeyActions", Private)!.GetValue(host)!;
+        var screen = Desktop.Monitors().First().Bounds;
+        var seam = FindMonitorSeam(640, 320);
+        var region = seam.IsEmpty ? System.Drawing.Rectangle.FromLTRB(screen.Left + 60, screen.Top + 80,
+            screen.Left + screen.Width * 2 / 3, screen.Top + screen.Height / 2) : seam;
         async Task<(SelectionWindow Overlay, Task Opening)> DrawSelection(string shortcut = "capture")
         {
             var opening = Application.Current.Dispatcher.InvokeAsync(shortcuts[shortcut].Action);
             await Until(() => Application.Current.Windows.OfType<SelectionWindow>().Any(w => w.IsVisible), "selection window");
-            var overlay = Application.Current.Windows.OfType<SelectionWindow>().First(w => w.IsVisible);
-            var screen = Desktop.Monitors().First().Bounds;
+            SelectionWindow At(int x, int y) => Application.Current.Windows.OfType<SelectionWindow>()
+                .Single(w => w.IsVisible && Desktop.TryWindowBounds(w, out var bounds) && bounds.Contains(x, y));
+            var overlay = At(region.Left, region.Top);
             var canvas = (Canvas)overlay.Content;
-            Require(SetCursorPos(screen.Left + 60, screen.Top + 80), "Cannot set cursor on the capture desktop.");
+            Require(SetCursorPos(region.Left, region.Top), "Cannot set cursor on the capture desktop.");
             canvas.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
                 { RoutedEvent = UIElement.MouseLeftButtonDownEvent });
-            Require(SetCursorPos(screen.Left + screen.Width * 2 / 3, screen.Top + screen.Height / 2), "Cannot move cursor.");
+            Require(SetCursorPos(region.Right, region.Bottom), "Cannot move cursor.");
             canvas.RaiseEvent(new MouseEventArgs(Mouse.PrimaryDevice, Environment.TickCount) { RoutedEvent = Mouse.MouseMoveEvent });
             canvas.RaiseEvent(new MouseButtonEventArgs(Mouse.PrimaryDevice, Environment.TickCount, MouseButton.Left)
                 { RoutedEvent = UIElement.MouseLeftButtonUpEvent });
+            overlay = At(region.Right, region.Bottom);
             overlay.UpdateLayout();
             return (overlay, opening.Task);
         }
@@ -282,22 +288,31 @@ internal static partial class Program
         foreach (var name in new[] { "箭头", "编辑 ↵", "长截图", "横向长截", "录屏", "更多工具与操作", "复制 Ctrl+C" })
             Require(buttons.ContainsKey(name), "Missing first-stage button " + name);
         Require(buttons["箭头"].ToolTip is ToolTip { Content: "箭头 A" }, "Arrow button does not show its key.");
-        var size = new Size(Math.Ceiling(dock.ActualWidth), Math.Ceiling(dock.ActualHeight));
-        var visual = new DrawingVisual();
-        using (var graphics = visual.RenderOpen()) graphics.DrawRectangle(new VisualBrush(dock), null, new Rect(size));
-        var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32);
-        bitmap.Render(visual);
-        var png = new PngBitmapEncoder();
-        png.Frames.Add(BitmapFrame.Create(bitmap));
-        using (var file = File.Create(Path.Combine(output, "selection-toolbar.png"))) png.Save(file);
+        if (output != null)
+        {
+            var size = new Size(Math.Ceiling(dock.ActualWidth), Math.Ceiling(dock.ActualHeight));
+            var visual = new DrawingVisual();
+            using (var graphics = visual.RenderOpen()) graphics.DrawRectangle(new VisualBrush(dock), null, new Rect(size));
+            var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            var png = new PngBitmapEncoder();
+            png.Frames.Add(BitmapFrame.Create(bitmap));
+            using var file = File.Create(Path.Combine(output, "selection-toolbar.png"));
+            png.Save(file);
+        }
         Invoke(buttons["箭头"]);
         await Until(() => Application.Current.Windows.OfType<EditorWindow>().Any(w => w.IsVisible), "editor after selecting arrow");
         await opening;
         var editor = Application.Current.Windows.OfType<EditorWindow>().Single(w => w.IsVisible);
+        Require(editor.PixelCrop == new Int32Rect(0, 0, region.Width, region.Height), "Editor lost part of the selected image.");
+        if (!seam.IsEmpty)
+            Require(Desktop.TryWindowBounds(editor, out var frame) &&
+                Desktop.Monitors().Count(screen => screen.Bounds.IntersectsWith(frame)) >= 2,
+                "The screenshot editor jumped to one monitor.");
         Require(Equals(typeof(EditorWindow).GetField("tool", Private)!.GetValue(editor), AnnotationTool.Arrow),
             "Editor did not start with arrow selected.");
         editor.Close();
-        Console.WriteLine("PASS native screenshot action, drag, first-stage toolbar PNG, editor with arrow selected.");
+        Console.WriteLine("PASS native screenshot action, drag, first-stage toolbar and editor with arrow selected.");
 
         var (shortcutOverlay, shortcutOpening) = await DrawSelection();
         Press(shortcutOverlay, Key.W);
@@ -318,8 +333,20 @@ internal static partial class Program
         await Until(() => Application.Current.Windows.OfType<LongShotWindow>().Any(w => w.IsVisible), "horizontal long-shot from shortcut");
         await longShotOpening;
         var longShot = Application.Current.Windows.OfType<LongShotWindow>().Single(w => w.IsVisible);
-        Require(longShot.Title.Contains("横向"), "Direct horizontal choice did not open the rightward session.");
+        Require(longShot.Title.Contains("横向") && Equals(typeof(LongShotWindow).GetField("selection", Private)!.GetValue(longShot), region),
+            "Direct horizontal choice did not retain the selected desktop region.");
         longShot.Close();
+
+        if (!seam.IsEmpty)
+        {
+            var (recordOverlay, recordOpening) = await DrawSelection("record");
+            Invoke(Descendants<Button>(recordOverlay).Single(b => b.IsVisible && Equals(b.Tag, CaptureAction.Record)));
+            await recordOpening;
+            var recorder = Application.Current.Windows.OfType<RecordingWindow>().Single(w => w.IsVisible);
+            Require(Equals(typeof(RecordingWindow).GetField("captureRegion", Private)!.GetValue(recorder), region),
+                "Recording shortcut lost part of the cross-monitor selection.");
+            recorder.Close();
+        }
     }
 
     private static async Task CheckClipboard(RecordingPreview preview, string saved)

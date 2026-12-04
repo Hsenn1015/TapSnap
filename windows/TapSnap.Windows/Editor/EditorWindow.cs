@@ -298,7 +298,8 @@ public sealed partial class EditorWindow : Window
     public void AnchorToCapture(ScreenRect captured, bool opensWithPrivacyScan)
     {
         var screen = System.Windows.Forms.Screen.FromRectangle(captured);
-        var visible = screen.WorkingArea;
+        var placement = new EditorPlacement(captured,
+            System.Windows.Forms.Screen.AllScreens.Select(m => (m.Bounds, m.WorkingArea)), screen.WorkingArea);
         double dpi = Desktop.ScaleForMonitor(screen.Bounds);
         if (opensWithPrivacyScan)
         {
@@ -310,22 +311,16 @@ public sealed partial class EditorWindow : Window
         double padding = 2 * AnnotationSurface.Padding;
         double frameWidth = SystemParameters.ResizeFrameVerticalBorderWidth * 2 + 12;
         double titleHeight = SystemParameters.WindowCaptionHeight + SystemParameters.ResizeFrameHorizontalBorderHeight * 2 + 12;
-        double maxWidth = visible.Width / dpi;
-        double maxHeight = visible.Height / dpi;
-        double imageWidth = source.PixelWidth / dpi;
-        double imageHeight = source.PixelHeight / dpi;
-        double fit = Math.Max(0.001, Math.Min(1, Math.Min(
-            Math.Max(1, maxWidth - padding - frameWidth) / Math.Max(1, imageWidth),
-            Math.Max(1, maxHeight - padding - toolbar - titleHeight) / Math.Max(1, imageHeight))));
-        Width = Math.Min(maxWidth, Math.Max(Math.Min(MinWidth, maxWidth), imageWidth * fit + padding + frameWidth));
-        Height = Math.Min(maxHeight, Math.Max(Math.Min(MinHeight, maxHeight), imageHeight * fit + padding + toolbar + titleHeight));
+        var image = new System.Drawing.Size(source.PixelWidth, source.PixelHeight);
+        ScreenRect Fit(double scale, double chromeWidth, double chromeHeight) => placement.Fit(captured, image,
+            new System.Drawing.Size((int)Math.Round(MinWidth * scale), (int)Math.Round(MinHeight * scale)),
+            new System.Drawing.Size((int)Math.Ceiling(padding * scale + chromeWidth),
+                                    (int)Math.Ceiling((padding + toolbar) * scale + chromeHeight)));
+        var rough = Fit(dpi, frameWidth * dpi, titleHeight * dpi);
+        Width = rough.Width / dpi;
+        Height = rough.Height / dpi;
         WindowStartupLocation = WindowStartupLocation.Manual;
 
-        int width = Math.Clamp((int)Math.Round(Width * dpi), 1, visible.Width);
-        int height = Math.Clamp((int)Math.Round(Height * dpi), 1, visible.Height);
-        var rough = new ScreenRect(
-            Math.Clamp(captured.Left + (captured.Width - width) / 2, visible.Left, visible.Right - width),
-            Math.Clamp(captured.Top + (captured.Height - height) / 2, visible.Top, visible.Bottom - height), width, height);
         SourceInitialized += (_, _) => Desktop.Place(this, rough);
         RoutedEventHandler? loaded = null;
         loaded = (_, _) =>
@@ -335,32 +330,20 @@ public sealed partial class EditorWindow : Window
             var chrome = Desktop.GetWindowChromePixels(this);
             double actualDpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
             if (actualDpi <= 0) actualDpi = dpi;
-            double exactFit = Math.Max(0.001, Math.Min(1, Math.Min(
-                Math.Max(1, visible.Width - chrome.Width - padding * actualDpi) / Math.Max(1, source.PixelWidth),
-                Math.Max(1, visible.Height - chrome.Height - (padding + toolbar) * actualDpi) / Math.Max(1, source.PixelHeight))));
-            int targetPhysW = Math.Clamp(
-                (int)Math.Ceiling(source.PixelWidth * exactFit + padding * actualDpi) + chrome.Width,
-                Math.Min(visible.Width, (int)Math.Round(MinWidth * actualDpi)),
-                visible.Width);
-            int targetPhysH = Math.Clamp(
-                (int)Math.Ceiling(source.PixelHeight * exactFit + (padding + toolbar) * actualDpi) + chrome.Height,
-                Math.Min(visible.Height, (int)Math.Round(MinHeight * actualDpi)),
-                visible.Height);
-            if (Math.Abs(targetPhysW - bounds.Width) > 2 || Math.Abs(targetPhysH - bounds.Height) > 2)
+            var target = Fit(actualDpi, chrome.Width, chrome.Height);
+            if (Math.Abs(target.Width - bounds.Width) > 2 || Math.Abs(target.Height - bounds.Height) > 2)
             {
-                int centeredX = Math.Clamp(captured.Left + (captured.Width - targetPhysW) / 2, visible.Left, Math.Max(visible.Left, visible.Right - targetPhysW));
-                int centeredY = Math.Clamp(captured.Top + (captured.Height - targetPhysH) / 2, visible.Top, Math.Max(visible.Top, visible.Bottom - targetPhysH));
-                Desktop.Place(this, new ScreenRect(centeredX, centeredY, targetPhysW, targetPhysH), keepSize: false);
+                Desktop.Place(this, target);
                 UpdateLayout();
                 if (!Desktop.TryWindowBounds(this, out bounds)) return;
             }
             var current = canvas.PointToScreen(new Point(canvas.ActualWidth / 2, canvas.ActualHeight / 2));
             int x = (int)Math.Round(bounds.Left + captured.Left + captured.Width / 2d - current.X);
             int y = (int)Math.Round(bounds.Top + captured.Top + captured.Height / 2d - current.Y);
-            Desktop.Place(this, new ScreenRect(
-                Math.Clamp(x, visible.Left, Math.Max(visible.Left, visible.Right - bounds.Width)),
-                Math.Clamp(y, visible.Top, Math.Max(visible.Top, visible.Bottom - bounds.Height)),
-                bounds.Width, bounds.Height), keepSize: true);
+            int titleY = (int)Math.Round(SystemParameters.WindowCaptionHeight * actualDpi / 2);
+            int toolbarY = (int)Math.Round(toolbarDock.PointToScreen(new Point(0, toolbarDock.ActualHeight / 2)).Y) - bounds.Top;
+            Desktop.Place(this, placement.Align(new ScreenRect(x, y, bounds.Width, bounds.Height), titleY, toolbarY),
+                          keepSize: true);
         };
         Loaded += loaded;
     }

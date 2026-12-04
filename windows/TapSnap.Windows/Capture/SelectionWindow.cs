@@ -57,7 +57,7 @@ internal sealed class SelectionWindow : Window
     private readonly Panel buttons;
     private readonly SnapPalette palette;
     private readonly bool copyOnConfirm;
-    private (int Slots, bool SingleScreen)? dockLayout;
+    private int dockSlots = -1;
     private bool ShowsEditorDock => action is CaptureAction.Edit or CaptureAction.Privacy;
     private bool ConfirmsOnRelease => action is CaptureAction.QuickCapture or CaptureAction.QuickOcr or CaptureAction.QuickTranslate;
     private bool CanEditSizeLabel => settings.ShowSelectionSize && locked && !windowsOnly && !ConfirmsOnRelease;
@@ -84,7 +84,6 @@ internal sealed class SelectionWindow : Window
     private int handle = -1;
     private bool locked;
     private bool showsToolbar = true;
-    private bool CanSpan => !windowsOnly && action is not (CaptureAction.LongShot or CaptureAction.HorizontalLongShot or CaptureAction.Record);
     private bool closed;
     private bool rightClickCancel;
     private int snapGeneration;
@@ -389,8 +388,7 @@ internal sealed class SelectionWindow : Window
                 actualKey == Key.R && Keyboard.Modifiers == ModifierKeys.None &&
                 session.LastSelection is { Width: >= 2, Height: >= 2 } previous)
             {
-                var bounds = CanSpan ? session.Bounds : monitor;
-                var restored = DrawingRect.Intersect(bounds, previous);
+                var restored = DrawingRect.Intersect(session.Bounds, previous);
                 if (restored.Width >= 2 && restored.Height >= 2)
                 {
                     e.Handled = true;
@@ -410,8 +408,7 @@ internal sealed class SelectionWindow : Window
                 bool resize = Keyboard.Modifiers.HasFlag(ModifierKeys.Alt);
                 int dx = actualKey == Key.Left ? -step : actualKey == Key.Right ? step : 0;
                 int dy = actualKey == Key.Up ? -step : actualKey == Key.Down ? step : 0;
-                var bounds = CanSpan ? session.Bounds : monitor;
-                region = SelectionGeometry.Nudge(currentRect, bounds, dx, dy, resize);
+                region = SelectionGeometry.Nudge(currentRect, session.Bounds, dx, dy, resize);
                 e.Handled = true;
                 PublishSelection();
                 return;
@@ -557,7 +554,7 @@ internal sealed class SelectionWindow : Window
         {
             SnapWindow(pointer);
             locked = region.HasValue;
-            Update();
+            PublishSelection();
             args.Handled = true;
             return;
         }
@@ -641,11 +638,11 @@ internal sealed class SelectionWindow : Window
             }
             SnapWindow(pointer);
             locked = region.HasValue;
-            Update();
+            PublishSelection();
             var target = selectedWindow;
             if (target != IntPtr.Zero && region is { } windowBounds)
             {
-                var search = Task.Run(() => ElementHierarchyAt(target, pointer, windowBounds, monitor));
+                var search = Task.Run(() => ElementHierarchyAt(target, pointer, windowBounds));
                 var done = await Task.WhenAny(search, Task.Delay(300));
                 if (done == search && !closed && !session.Ended && generation == snapGeneration)
                 {
@@ -694,7 +691,7 @@ internal sealed class SelectionWindow : Window
             var fallback = new List<DrawingRect>();
             if (WindowAt(pointer) is { } match)
                 fallback.Add(match.Bounds);
-            snapChain = SelectionSnapHierarchy.Build(fallback, monitor);
+            snapChain = SelectionSnapHierarchy.Build(fallback, monitor, session.Bounds);
             snapChainIndex = 0;
         }
         if (snapChain.Count == 0) return;
@@ -737,7 +734,7 @@ internal sealed class SelectionWindow : Window
         }
 
         var win = WindowAt(pointer);
-        DrawingRect? winRect = win is { } match ? DrawingRect.Intersect(monitor, match.Bounds) : null;
+        DrawingRect? winRect = win is { } match ? DrawingRect.Intersect(session.Bounds, match.Bounds) : null;
         if (winRect is not { Width: > 1, Height: > 1 }) winRect = null;
 
         // 鼠标仍在已查出的最内层控件内时无需重复查 UI Automation。
@@ -748,13 +745,13 @@ internal sealed class SelectionWindow : Window
         selectedWindow = win?.Handle ?? IntPtr.Zero;
         if (winRect is { } wb)
         {
-            snapChain = SelectionSnapHierarchy.Build([wb], monitor);
+            snapChain = SelectionSnapHierarchy.Build([wb], monitor, session.Bounds);
             snapChainIndex = 0;
             snapPreview = snapChain[0];
         }
         else
         {
-            snapChain = SelectionSnapHierarchy.Build([], monitor);
+            snapChain = SelectionSnapHierarchy.Build([], monitor, session.Bounds);
             snapChainIndex = 0;
             snapPreview = monitor;
         }
@@ -778,7 +775,7 @@ internal sealed class SelectionWindow : Window
         await Task.Delay(55);
         if (closed || session.Ended || generation != snapGeneration || start.HasValue || locked || region is not null)
             return;
-        var chain = await Task.Run(() => ElementHierarchyAt(windowHandle, pointer, windowBounds, monitor));
+        var chain = await Task.Run(() => ElementHierarchyAt(windowHandle, pointer, windowBounds));
         if (closed || session.Ended || generation != snapGeneration || start.HasValue || locked || region is not null || wheelSnapAnchor.HasValue)
             return;
         if (chain.Count == 0 || !chain[0].Contains(lastPointer))
@@ -813,8 +810,7 @@ internal sealed class SelectionWindow : Window
             int.TryParse(heightInput.Text.Trim(), out int h) &&
             w >= 2 && h >= 2)
         {
-            var bounds = CanSpan ? session.Bounds : monitor;
-            region = SelectionGeometry.ApplyPixelSize(current, bounds, w, h);
+            region = SelectionGeometry.ApplyPixelSize(current, session.Bounds, w, h);
             locked = true;
             CloseSizeEditor();
             PublishSelection();
@@ -844,14 +840,17 @@ internal sealed class SelectionWindow : Window
 
     private void PublishSelection()
     {
-        if (!CanSpan) { Update(); return; }
-        var owner = session.Windows.FirstOrDefault(w => w.monitor.Contains(Desktop.Cursor)) ?? this;
+        var pointer = Desktop.Cursor;
+        var owner = session.Windows.FirstOrDefault(w => w.monitor.Contains(pointer)) ?? this;
+        if (region is { } selected && !owner.monitor.IntersectsWith(selected))
+            owner = session.Windows.FirstOrDefault(w => w.monitor.IntersectsWith(selected)) ?? this;
         foreach (var window in session.Windows)
         {
             if (window != this)
             {
                 window.region = region is { } rect && window.monitor.IntersectsWith(rect) ? rect : null;
                 window.locked = locked && window.region.HasValue;
+                if (windowsOnly) window.selectedWindow = selectedWindow;
             }
             window.showsToolbar = window == owner;
             window.Update();
@@ -860,7 +859,7 @@ internal sealed class SelectionWindow : Window
 
     private void UpdateDrag(DrawingPoint origin, DrawingPoint pointer)
     {
-        var bounds = CanSpan ? session.Bounds : monitor;
+        var bounds = session.Bounds;
         if (original is { } initial)
         {
             int dx = pointer.X - origin.X, dy = pointer.Y - origin.Y;
@@ -871,7 +870,7 @@ internal sealed class SelectionWindow : Window
         region = SelectionGeometry.Create(origin, pointer, bounds);
     }
 
-    private static IReadOnlyList<DrawingRect> ElementHierarchyAt(IntPtr window, DrawingPoint point, DrawingRect bounds, DrawingRect screenMonitor)
+    private IReadOnlyList<DrawingRect> ElementHierarchyAt(IntPtr window, DrawingPoint point, DrawingRect bounds)
     {
         var collected = new List<DrawingRect> { bounds };
         try
@@ -912,7 +911,7 @@ internal sealed class SelectionWindow : Window
         catch (Exception error) when (error is COMException or InvalidOperationException or ArgumentException or ElementNotAvailableException)
         {
         }
-        return SelectionSnapHierarchy.Build(collected, screenMonitor);
+        return SelectionSnapHierarchy.Build(collected, monitor, session.Bounds);
     }
 
     private int HandleAt(DrawingPoint pointer)
@@ -930,7 +929,7 @@ internal sealed class SelectionWindow : Window
     private void SnapWindow(DrawingPoint pointer)
     {
         var window = WindowAt(pointer) ?? Desktop.WindowUnder(pointer, new WindowInteropHelper(this).Handle);
-        region = window is { } match ? DrawingRect.Intersect(monitor, match.Bounds) : null;
+        region = window is { } match ? DrawingRect.Intersect(session.Bounds, match.Bounds) : null;
         selectedWindow = window?.Handle ?? IntPtr.Zero;
         if (region is not { Width: > 1, Height: > 1 }) region = null;
     }
@@ -1025,7 +1024,7 @@ internal sealed class SelectionWindow : Window
         if (ShowsEditorDock)
         {
             double limit = Math.Min(available.Width - 16, Math.Max(rim.Width, 44 * 9));
-            UpdateDock(SelectionToolbarModel.Slots(limit), monitor.Contains(r));
+            UpdateDock(SelectionToolbarModel.Slots(limit));
         }
         else buttons.MaxWidth = Math.Max(1, available.Width - 28);
         toolbar.Visibility = Visibility.Visible;
@@ -1038,12 +1037,12 @@ internal sealed class SelectionWindow : Window
         Canvas.SetTop(toolbar, available.Top + ClampPosition(top - available.Top, available.Height, height));
     }
 
-    private void UpdateDock(int slots, bool singleScreen)
+    private void UpdateDock(int slots)
     {
-        if (dockLayout == (slots, singleScreen)) return;
-        dockLayout = (slots, singleScreen);
+        if (dockSlots == slots) return;
+        dockSlots = slots;
         buttons.Children.Clear();
-        var layout = SelectionToolbarModel.Layout(slots, singleScreen, copyOnConfirm, settings.SelectionToolbarActions);
+        var layout = SelectionToolbarModel.Layout(slots, copyOnConfirm, settings.SelectionToolbarActions);
         Button Add(string title, string symbol, Action run, string? shortcut = null)
         {
             var button = ToolbarGlyph.CreateButton(title, symbol, palette, shortcut);
@@ -1114,16 +1113,7 @@ internal sealed class SelectionWindow : Window
             }
             else
             {
-                var visual = new DrawingVisual();
-                using (var drawing = visual.RenderOpen())
-                    foreach (var window in session.Windows.Where(w => w.monitor.IntersectsWith(rect)))
-                        if (window.screenshot is { } windowShot)
-                            drawing.DrawImage(windowShot, new Rect(window.monitor.X - rect.X, window.monitor.Y - rect.Y,
-                                window.monitor.Width, window.monitor.Height));
-                var combined = new RenderTargetBitmap(rect.Width, rect.Height, 96, 96, PixelFormats.Pbgra32);
-                combined.Render(visual);
-                combined.Freeze();
-                image = combined;
+                image = Images.CropDesktop(rect, session.Windows.Select(w => (w.monitor, w.screenshot!)));
             }
             session.Result = new Selection(image, rect, act)
             {

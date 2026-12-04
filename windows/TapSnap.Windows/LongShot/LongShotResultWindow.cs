@@ -61,7 +61,7 @@ internal sealed class LongShotResultWindow : Window
         Func<BitmapSource, bool> onSave,
         Action<BitmapSource> onPin,
         Action<BitmapSource> onEdit,
-        bool horizontal = false)
+        bool horizontal = false, System.Drawing.Rectangle? sourceRegion = null)
     {
         this.horizontal = horizontal;
         if (horizontal)
@@ -84,6 +84,22 @@ internal sealed class LongShotResultWindow : Window
         MinWidth = 520;
         MinHeight = 420;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+        if (sourceRegion is { } region && !System.Windows.Forms.Screen.FromRectangle(region).Bounds.Contains(region))
+        {
+            var screen = System.Windows.Forms.Screen.FromRectangle(region);
+            var work = screen.WorkingArea;
+            double dpi = Desktop.ScaleForMonitor(screen.Bounds);
+            Width = Math.Min(Width, work.Width / dpi);
+            Height = Math.Min(Height, work.Height / dpi);
+            MinWidth = Math.Min(MinWidth, Width);
+            MinHeight = Math.Min(MinHeight, Height);
+            var size = new System.Drawing.Size((int)Math.Round(Width * dpi), (int)Math.Round(Height * dpi));
+            var frame = new System.Drawing.Rectangle(work.Left + (work.Width - size.Width) / 2,
+                work.Top + (work.Height - size.Height) / 2, size.Width, size.Height);
+            WindowStartupLocation = WindowStartupLocation.Manual;
+            SourceInitialized += (_, _) => Desktop.Place(this, frame);
+            Loaded += (_, _) => Desktop.Place(this, frame);
+        }
         UseLayoutRounding = true;
         SetResourceReference(BackgroundProperty, "Snap.SettingsCanvas");
         SnapTheme.StyleWindow(this);

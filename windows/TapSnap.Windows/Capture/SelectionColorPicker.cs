@@ -78,21 +78,20 @@ internal static class SelectionColorPicker
 
 internal static class SelectionSnapHierarchy
 {
-    public static IReadOnlyList<Rectangle> Build(IEnumerable<Rectangle> nestedCandidates, Rectangle monitor)
+    public static IReadOnlyList<Rectangle> Build(IEnumerable<Rectangle> nestedCandidates, Rectangle monitor, Rectangle desktop)
     {
         var list = new List<Rectangle>();
         foreach (var raw in nestedCandidates)
         {
-            var clipped = Rectangle.Intersect(monitor, raw);
+            var clipped = Rectangle.Intersect(desktop, raw);
             if (clipped.Width < 8 || clipped.Height < 8)
                 continue;
             if (!list.Any(existing => NearEqual(existing, clipped)))
                 list.Add(clipped);
         }
+        list.Sort((a, b) => ((long)a.Width * a.Height).CompareTo((long)b.Width * b.Height));
         if (monitor.Width >= 8 && monitor.Height >= 8 && !list.Any(existing => NearEqual(existing, monitor)))
             list.Add(monitor);
-
-        list.Sort((a, b) => ((long)a.Width * a.Height).CompareTo((long)b.Width * b.Height));
         return list;
     }
 

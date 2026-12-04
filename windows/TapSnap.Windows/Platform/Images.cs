@@ -1,8 +1,11 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Windows;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
+using DrawingRect = System.Drawing.Rectangle;
 
 namespace TapSnap.Windows;
 
@@ -115,6 +118,25 @@ internal static class Images
         var bitmap = BitmapFrame.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         bitmap.Freeze();
         return bitmap;
+    }
+
+    internal static BitmapSource CropDesktop(DrawingRect region, IEnumerable<(DrawingRect Bounds, BitmapSource Image)> screens)
+    {
+        // Desktop.Capture supplies Bgr32 frames in physical pixels. Zeroes are opaque black
+        // for the uncovered gaps between staggered displays.
+        int stride = checked(region.Width * 4);
+        var pixels = new byte[checked(stride * region.Height)];
+        foreach (var (bounds, image) in screens)
+        {
+            if (!bounds.IntersectsWith(region)) continue;
+            var part = DrawingRect.Intersect(bounds, region);
+            var source = new Int32Rect(part.X - bounds.X, part.Y - bounds.Y, part.Width, part.Height);
+            int offset = (part.Y - region.Y) * stride + (part.X - region.X) * 4;
+            image.CopyPixels(source, pixels, stride, offset);
+        }
+        var result = BitmapSource.Create(region.Width, region.Height, 96, 96, PixelFormats.Bgr32, null, pixels, stride);
+        result.Freeze();
+        return result;
     }
 
     /// 将子区域像素独立拷贝为新的冻结 BitmapSource，彻底断开对原整屏/大图（CroppedBitmap.Source）的强引用。

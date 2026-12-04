@@ -8,7 +8,7 @@ using System.Windows.Shapes;
 using PixelRect = System.Drawing.Rectangle;
 using WinButton = System.Windows.Controls.Button;
 using WinImage = System.Windows.Controls.Image;
-using WinPoint = System.Windows.Point;
+using PixelPoint = System.Drawing.Point;
 using WinShape = System.Windows.Shapes.Rectangle;
 
 namespace TapSnap.Windows;
@@ -26,8 +26,8 @@ internal sealed class ScrollViewportPicker : Window
     };
     private readonly WinButton apply = new() { Content = "确认滚动区域", IsDefault = true, IsEnabled = false, Padding = new Thickness(10, 4, 10, 4) };
     private readonly bool horizontal;
-    private readonly BitmapSource source;
-    private WinPoint? anchor;
+    private readonly PixelRect placement;
+    private PixelPoint? anchor;
     private bool rightClickCancel;
 
     public PixelRect? Selection { get; private set; }
@@ -35,7 +35,7 @@ internal sealed class ScrollViewportPicker : Window
     public ScrollViewportPicker(BitmapSource source, PixelRect placement, string style, bool horizontal = false)
     {
         this.horizontal = horizontal;
-        this.source = source;
+        this.placement = placement;
         Title = "选择会滚动的部分";
         WindowStartupLocation = WindowStartupLocation.Manual;
         WindowStyle = WindowStyle.None;
@@ -45,6 +45,7 @@ internal sealed class ScrollViewportPicker : Window
         SizeToContent = SizeToContent.Manual;
         SourceInitialized += (_, _) => Desktop.Place(this, placement);
         Loaded += (_, _) => Desktop.Place(this, placement);
+        DpiChanged += (_, _) => Dispatcher.InvokeAsync(() => { if (IsLoaded) Desktop.Place(this, placement); });
         var image = new WinImage { Source = source, Stretch = Stretch.Fill, IsHitTestVisible = false };
         var outline = new SelectionBorder(style);
         SizeChanged += (_, _) =>
@@ -68,20 +69,20 @@ internal sealed class ScrollViewportPicker : Window
         {
             if (canvas.CaptureMouse())
             {
-                anchor = e.GetPosition(canvas);
+                anchor = Desktop.Cursor;
                 UpdateSelection(anchor.Value);
             }
         };
         canvas.MouseMove += (_, e) =>
         {
             if (anchor.HasValue)
-                UpdateSelection(e.GetPosition(canvas));
+                UpdateSelection(Desktop.Cursor);
         };
         canvas.MouseLeftButtonUp += (_, e) =>
         {
             if (!anchor.HasValue)
                 return;
-            UpdateSelection(e.GetPosition(canvas));
+            UpdateSelection(Desktop.Cursor);
             anchor = null;
             canvas.ReleaseMouseCapture();
         };
@@ -99,11 +100,18 @@ internal sealed class ScrollViewportPicker : Window
         var footer = new Border { Background = SelectionBorder.BrushFor(0x151720, .92), Padding = new Thickness(6),
             CornerRadius = new CornerRadius(8), Child = controls, HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(8) };
+        // Keep the controls on a physical screen when the rectangle includes a desktop gap.
+        var visible = PixelRect.Intersect(placement, System.Windows.Forms.Screen.FromRectangle(placement).WorkingArea);
+        if (visible.Width < 1 || visible.Height < 1) visible = placement;
         SizeChanged += (_, _) =>
         {
-            hint.Visibility = ActualWidth >= 270 ? Visibility.Visible : Visibility.Collapsed;
-            footer.Margin = ActualWidth >= 190 ? new Thickness(8) : new Thickness(1);
-            footer.Padding = ActualWidth >= 190 ? new Thickness(6) : new Thickness(1);
+            double sx = ActualWidth / placement.Width, sy = ActualHeight / placement.Height;
+            double visibleWidth = visible.Width * sx;
+            hint.Visibility = visibleWidth >= 270 ? Visibility.Visible : Visibility.Collapsed;
+            double pad = visibleWidth >= 190 ? 8 : 1;
+            footer.Margin = new Thickness((visible.Left - placement.Left) * sx + pad, pad,
+                (placement.Right - visible.Right) * sx + pad, (placement.Bottom - visible.Bottom) * sy + pad);
+            footer.Padding = new Thickness(visibleWidth >= 190 ? 6 : 1);
         };
         var layout = new Grid();
         layout.Children.Add(canvas);
@@ -129,25 +137,19 @@ internal sealed class ScrollViewportPicker : Window
 
     private event Action<Rect>? SelectionChanged;
 
-    private void UpdateSelection(WinPoint cursor)
+    private void UpdateSelection(PixelPoint cursor)
     {
         if (anchor is not { } start)
             return;
-        var end = new WinPoint(Math.Clamp(cursor.X, 0, canvas.ActualWidth), Math.Clamp(cursor.Y, 0, canvas.ActualHeight));
-        var area = new Rect(start, end);
+        var pixels = LongShotDisplayLayout.Viewport(placement, start, cursor);
+        double sx = canvas.ActualWidth / placement.Width, sy = canvas.ActualHeight / placement.Height;
+        var area = new Rect(pixels.X * sx, pixels.Y * sy, pixels.Width * sx, pixels.Height * sy);
         Canvas.SetLeft(selectionBox, area.Left);
         Canvas.SetTop(selectionBox, area.Top);
         selectionBox.Width = area.Width;
         selectionBox.Height = area.Height;
         selectionBox.Visibility = Visibility.Visible;
 
-        double scaleX = source.PixelWidth / canvas.ActualWidth;
-        double scaleY = source.PixelHeight / canvas.ActualHeight;
-        var pixels = PixelRect.FromLTRB(
-            (int)Math.Floor(area.Left * scaleX),
-            (int)Math.Floor(area.Top * scaleY),
-            Math.Min(source.PixelWidth, (int)Math.Ceiling(area.Right * scaleX)),
-            Math.Min(source.PixelHeight, (int)Math.Ceiling(area.Bottom * scaleY)));
         Selection = ScrollStitcher.FitsViewport(pixels.Width, pixels.Height, horizontal) ? pixels : null;
         apply.IsEnabled = Selection.HasValue;
         SelectionChanged?.Invoke(area);

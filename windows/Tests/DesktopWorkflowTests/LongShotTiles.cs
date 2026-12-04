@@ -80,6 +80,78 @@ internal static partial class Program
         }
     }
 
+    internal static async Task CheckLongShotAcrossMonitorSeam()
+    {
+        var region = FindMonitorSeam(320, 180);
+        if (region.IsEmpty)
+        {
+            Console.WriteLine("SKIP cross-monitor long-shot pixels: two adjacent monitors are required.");
+            return;
+        }
+        // Exclude rounded window corners and shadow from the physical source rectangle.
+        var outer = System.Drawing.Rectangle.Inflate(region, 16, 16);
+        const int shift = 48;
+        foreach (bool horizontal in new[] { false, true })
+        {
+            int w = outer.Width + (horizontal ? shift : 0);
+            int h = outer.Height + (horizontal ? 0 : shift);
+            var pixels = new byte[w * h * 4];
+            new Random(127).NextBytes(pixels);
+            for (int i = 3; i < pixels.Length; i += 4) pixels[i] = 255;
+            var source = BitmapSource.Create(w, h, 96, 96, PixelFormats.Bgra32, null, pixels, w * 4);
+            BitmapSource At(int offset) => Images.CropDetached(source,
+                new Int32Rect(horizontal ? offset : 0, horizontal ? 0 : offset, outer.Width, outer.Height));
+            var image = new Image { Source = At(0), Stretch = Stretch.Fill };
+            RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.NearestNeighbor);
+            var sheet = new Window { Content = image, WindowStyle = WindowStyle.None, ResizeMode = ResizeMode.NoResize,
+                Topmost = true, ShowInTaskbar = false, WindowStartupLocation = WindowStartupLocation.Manual };
+            LongShotWindow? panel = null;
+            try
+            {
+                sheet.Show();
+                Desktop.Place(sheet, outer);
+                await sheet.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Desktop.Flush();
+                var first = Desktop.Capture(region);
+                // A single-monitor-sized handoff must be repaired using a full desktop acquisition.
+                var partial = Images.CropDetached(first, new Int32Rect(0, 0, region.Width / 2, region.Height));
+                var completed = new TaskCompletionSource<BitmapSource>();
+                panel = new LongShotWindow(region, bounds =>
+                {
+                    Require(bounds == region, "Every frame must request the complete physical selection.");
+                    return Desktop.Capture(bounds);
+                }, bitmap => completed.TrySetResult(bitmap), new Settings { LongShotAutoScroll = false }, partial, horizontal);
+                panel.Show();
+                image.Source = At(shift);
+                await sheet.Dispatcher.InvokeAsync(() => { }, System.Windows.Threading.DispatcherPriority.ApplicationIdle);
+                Desktop.Flush();
+                var latest = Desktop.Capture(region);
+                ButtonNamed(panel, "完成").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                var output = await completed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(output.PixelWidth == region.Width + (horizontal ? shift : 0) &&
+                        output.PixelHeight == region.Height + (horizontal ? 0 : shift), "Cross-monitor long-shot was clipped.");
+                // Compare both ends of the original view and the newly exposed strip against actual desktop pixels.
+                foreach (int y in new[] { 12, output.PixelHeight - 12 })
+                    foreach (int x in new[] { 12, output.PixelWidth - 12 })
+                    {
+                        bool fromFirst = (horizontal ? x : y) < shift;
+                        int dx = !fromFirst && horizontal ? shift : 0, dy = !fromFirst && !horizontal ? shift : 0;
+                        byte[] actual = new byte[4], expected = new byte[4];
+                        output.CopyPixels(new Int32Rect(x, y, 1, 1), actual, 4, 0);
+                        (fromFirst ? first : latest).CopyPixels(new Int32Rect(x - dx, y - dy, 1, 1), expected, 4, 0);
+                        Require(actual.AsSpan(0, 3).SequenceEqual(expected.AsSpan(0, 3)),
+                            "Pixels from both physical displays must survive stitching.");
+                    }
+            }
+            finally
+            {
+                if (panel?.IsVisible == true) panel.Close();
+                sheet.Close();
+            }
+        }
+        Console.WriteLine("PASS real cross-monitor vertical and horizontal long-shot frames.");
+    }
+
     internal static void CheckScrollStitcherDisambiguation()
     {
         const int width = 320, height = 240, cardHeight = 40;

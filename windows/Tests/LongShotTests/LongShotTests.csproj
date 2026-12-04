@@ -5,6 +5,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../TapSnap.Windows/LongShot/LongShotDisplayLayout.cs" Link="LongShotDisplayLayout.cs" />
     <Compile Include="../../TapSnap.Windows/LongShot/ScrollStitcher.cs" Link="ScrollStitcher.cs" />
   </ItemGroup>
 </Project>

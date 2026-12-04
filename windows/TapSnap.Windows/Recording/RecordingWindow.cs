@@ -238,7 +238,7 @@ internal sealed class RecordingWindow : Window
             Tag = "RecordingHud",
             Content = border
         };
-        double scale = Desktop.ScaleForMonitor(monitor.IsEmpty ? Desktop.CursorMonitor : monitor);
+        double scale = Desktop.ScaleForMonitor(monitor.IsEmpty ? System.Windows.Forms.Screen.FromRectangle(region).Bounds : monitor);
         int inset = (int)Math.Round(14 * scale);
         var expanded = ScreenRect.Inflate(region, inset, inset);
         var frame = monitor.IsEmpty ? expanded : ScreenRect.Intersect(expanded, monitor);
@@ -251,7 +251,15 @@ internal sealed class RecordingWindow : Window
             border.Update(SelectionBorder.Outline(local, new Rect(0, 0, border.ActualWidth, border.ActualHeight)), false);
         }
         outline.SizeChanged += (_, _) => UpdateOutline();
-        outline.Loaded += (_, _) => UpdateOutline();
+        outline.Loaded += (_, _) =>
+        {
+            Desktop.Place(outline, frame);
+            UpdateOutline();
+        };
+        outline.DpiChanged += (_, _) => Dispatcher.InvokeAsync(() =>
+        {
+            if (outline.IsVisible) Desktop.Place(outline, frame);
+        });
         outline.SourceInitialized += (_, _) =>
         {
             var window = outline;

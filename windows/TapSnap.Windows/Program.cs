@@ -656,7 +656,7 @@ internal sealed class TapSnapHost : IDisposable
                 _ = app.Dispatcher.BeginInvoke(() =>
                 {
                     Desktop.Flush();
-                    if (Desktop.Monitors().Any(m => m.Bounds.Contains(selected))) Invoke(() => run(selected));
+                    if (SelectionGeometry.IsOnDesktop(selected, Desktop.Monitors().Select(m => m.Bounds))) Invoke(() => run(selected));
                     else Select(fallback);
                 }, DispatcherPriority.Background);
             }
@@ -872,7 +872,7 @@ internal sealed class TapSnapHost : IDisposable
                     ResolvedFileName(settings.SaveFormat, null)),
                 onPin: output => pins.Add(output),
                 onEdit: output => OpenEditor(output, null, false, longShotOrientation: orientation),
-                horizontal: horizontal);
+                horizontal: horizontal, sourceRegion: region);
             resultWindow.Show();
             resultWindow.Activate();
         }, settings, initialImage, horizontal);
@@ -1104,8 +1104,8 @@ internal sealed class TapSnapHost : IDisposable
             if (Save() is not { } preset) return;
             manager.Close();
             Desktop.Flush();
-            if (preset.FixedRegion && Desktop.Monitors().Any(screen => (preset.MonitorName is null || screen.Name == preset.MonitorName)
-                && screen.Bounds.Contains(preset.ScreenRegion)))
+            if (preset.FixedRegion && SelectionGeometry.IsOnDesktop(preset.ScreenRegion, Desktop.Monitors()
+                .Where(screen => preset.MonitorName is null || screen.Name == preset.MonitorName).Select(screen => screen.Bounds)))
                 Invoke(() => Capture(preset.ScreenRegion, preset));
             else
             {

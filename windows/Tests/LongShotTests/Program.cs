@@ -22,7 +22,36 @@ TestFloatingButton();
 TestRepeatingRows();
 TestHorizontalCapture(false);
 TestHorizontalCapture(true);
+TestCrossDisplayGeometry();
 Console.WriteLine("Long screenshot pixel checks passed.");
+
+void TestCrossDisplayGeometry()
+{
+    var left = new Rectangle(-1920, -250, 1920, 1080);
+    var right = new Rectangle(0, 0, 2560, 1440);
+    var leftWork = new Rectangle(left.X, left.Y, left.Width, left.Height - 40);
+    var rightWork = new Rectangle(right.X, right.Y, right.Width, right.Height - 72);
+    var displays = new[] { (leftWork, 1d), (rightWork, 1.5d) };
+    var selection = new Rectangle(-600, -180, 1500, 620);
+    var viewport = LongShotDisplayLayout.Viewport(selection, new Point(630, 360), new Point(-240, 45));
+    Require(viewport == new Rectangle(360, 225, 870, 315), "Viewport must use physical desktop pixels across the seam.");
+    Require(LongShotDisplayLayout.Viewport(selection, new Point(-9999, -9999), new Point(9999, 9999))
+            == new Rectangle(Point.Empty, selection.Size), "Viewport limits must include both displays.");
+    var gapSelection = new Rectangle(-160, -200, 600, 270);
+    var center = LongShotDisplayLayout.VisibleCenter(gapSelection, new[] { left, right });
+    Require(gapSelection.Contains(center) && left.Contains(center), "Automatic target landed in a desktop gap.");
+
+    var panel = LongShotDisplayLayout.PlacePanel(selection, displays, 360, 500, 320);
+    Require((leftWork.Contains(panel) || rightWork.Contains(panel)) && !panel.IntersectsWith(selection),
+        "Cross-display controls must be entirely reachable outside the selection.");
+    var mostlyRight = new Rectangle(-35, 35, 1600, 1000);
+    var largePanel = LongShotDisplayLayout.PlacePanel(mostlyRight, displays, 360, 500, 320);
+    Require(rightWork.Contains(largePanel) && largePanel.Size == new Size(540, 750),
+        "Size the panel using its destination monitor's 150% DPI.");
+    var fullLeft = LongShotDisplayLayout.PlacePanel(left, displays, 360, 500, 320);
+    Require(rightWork.Contains(fullLeft) && fullLeft.Size == new Size(540, 750),
+        "When one display is full, put controls completely on the other monitor.");
+}
 
 void TestFixedRegions(Rectangle viewport)
 {

@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../../TapSnap.Windows/Editor/EditorPlacement.cs" Link="EditorPlacement.cs" />
     <Compile Include="../../TapSnap.Windows/Capture/SelectionGeometry.cs" Link="SelectionGeometry.cs" />
     <Compile Include="../../TapSnap.Windows/Capture/SelectionColorPicker.cs" Link="SelectionColorPicker.cs" />
     <Compile Include="../../TapSnap.Windows/Capture/SelectionToolbarModel.cs" Link="SelectionToolbarModel.cs" />

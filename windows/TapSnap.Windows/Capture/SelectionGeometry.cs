@@ -1,10 +1,23 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 
 namespace TapSnap.Windows;
 
 internal static class SelectionGeometry
 {
+    public static bool IsOnDesktop(Rectangle selection, IEnumerable<Rectangle> monitors)
+    {
+        Rectangle covered = Rectangle.Empty;
+        foreach (var monitor in monitors)
+        {
+            if (!monitor.IntersectsWith(selection)) continue;
+            var part = Rectangle.Intersect(monitor, selection);
+            covered = covered.IsEmpty ? part : Rectangle.Union(covered, part);
+        }
+        return !covered.IsEmpty && covered == selection;
+    }
+
     public static Rectangle? Create(Point anchor, Point cursor, Rectangle display)
     {
         var bounds = Rectangle.Intersect(display, Rectangle.FromLTRB(Math.Min(anchor.X, cursor.X), Math.Min(anchor.Y, cursor.Y),
