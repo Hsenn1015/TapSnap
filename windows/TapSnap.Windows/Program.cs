@@ -516,14 +516,14 @@ internal sealed class TapSnapHost : IDisposable
     private void Complete(Selection shot, CapturePreset? preset = null, Action? dismissOverlay = null)
     {
         bool autoPrivacy = shot.RequiresPrivacy || RecognitionService.ShouldScanAutomatically;
-        if (shot.Action is not (CaptureAction.LongShot or CaptureAction.Record))
+        if (shot.Action is not (CaptureAction.LongShot or CaptureAction.HorizontalLongShot or CaptureAction.Record))
         {
             ++captureSequence;
             recentEditor = null;
             recentScreenshot = autoPrivacy || shot.Action == CaptureAction.Privacy ? null :
                 new EditorWindow.Draft(shot.Image, shot.CapturedAt, [], null);
         }
-        if (settings.ShutterSound && shot.Action is not (CaptureAction.LongShot or CaptureAction.Record))
+        if (settings.ShutterSound && shot.Action is not (CaptureAction.LongShot or CaptureAction.HorizontalLongShot or CaptureAction.Record))
             SystemSounds.Asterisk.Play();
         void Recognize(RecognitionMode mode)
         {
@@ -598,11 +598,13 @@ internal sealed class TapSnapHost : IDisposable
                 else { dismissOverlay?.Invoke(); EditorWindow.PrintImage(shot.Image, "TapSnap"); }
                 break;
             case CaptureAction.LongShot:
+            case CaptureAction.HorizontalLongShot:
                 dismissOverlay?.Invoke();
                 // A selection transferred from a screenshot can include pins which
                 // will be protected again in subsequent scrolling frames.
                 StartLongShot(shot.ScreenRegion, shot.RequiresPrivacy,
-                    settings.IncludePinsInScreenshots && !settings.AllowSelfCapture ? null : shot.Image);
+                    settings.IncludePinsInScreenshots && !settings.AllowSelfCapture ? null : shot.Image,
+                    horizontal: shot.Action == CaptureAction.HorizontalLongShot);
                 break;
             case CaptureAction.Record: dismissOverlay?.Invoke(); StartRecording(shot.ScreenRegion); break;
             case CaptureAction.Text: Recognize(RecognitionMode.Text); break;
@@ -639,7 +641,7 @@ internal sealed class TapSnapHost : IDisposable
     }
 
     private void OpenEditor(BitmapSource image, DrawingRect? region, bool scan, Action<BitmapSource>? reviewedOutput = null,
-        CapturePreset? preset = null, string? completionTitle = null, bool longImage = false, long? captureID = null,
+        CapturePreset? preset = null, string? completionTitle = null, Orientation? longShotOrientation = null, long? captureID = null,
         DateTime? capturedAt = null, EditorWindow.Draft? restoring = null, bool saveOnConfirm = false, AnnotationTool? initialTool = null,
         string? sourceAppName = null, Action? onPresented = null)
     {
@@ -747,7 +749,7 @@ internal sealed class TapSnapHost : IDisposable
             settings.Save();
         });
         editor.Closed += (_, _) => StopPrivacyScan(editor);
-        if (longImage) editor.UseLongShotLayout();
+        if (longShotOrientation is { } orientation) editor.UseLongShotLayout(orientation == Orientation.Horizontal);
         if (onPresented is not null)
         {
             Action? pending = onPresented;
@@ -850,16 +852,17 @@ internal sealed class TapSnapHost : IDisposable
         else editor.Dispatcher.Invoke(Apply);
     }
 
-    private void StartLongShot(DrawingRect region, bool forcePrivacy = false, BitmapSource? initialImage = null)
+    private void StartLongShot(DrawingRect region, bool forcePrivacy = false, BitmapSource? initialImage = null, bool horizontal = false)
     {
         if (longShot != null) { longShot.Activate(); return; }
         Desktop.Flush();
         bool requirePrivacy = forcePrivacy || RecognitionService.ShouldScanAutomatically;
+        var orientation = horizontal ? Orientation.Horizontal : Orientation.Vertical;
         var panel = new LongShotWindow(region, Desktop.Capture, image =>
         {
             if (requirePrivacy)
             {
-                OpenEditor(image, null, true, longImage: true);
+                OpenEditor(image, null, true, longShotOrientation: orientation);
                 return;
             }
             var resultWindow = new LongShotResultWindow(
@@ -868,10 +871,11 @@ internal sealed class TapSnapHost : IDisposable
                 onSave: output => Images.SaveWithDialog(output, settings.OutputFolder, settings.SaveFormat,
                     ResolvedFileName(settings.SaveFormat, null)),
                 onPin: output => pins.Add(output),
-                onEdit: output => OpenEditor(output, null, false, longImage: true));
+                onEdit: output => OpenEditor(output, null, false, longShotOrientation: orientation),
+                horizontal: horizontal);
             resultWindow.Show();
             resultWindow.Activate();
-        }, settings, initialImage);
+        }, settings, initialImage, horizontal);
         longShot = panel;
         panel.Closed += (_, _) => longShot = null;
         panel.Show();

@@ -8,19 +8,23 @@ internal sealed class ScrollInput : IDisposable
 {
     private const int LowLevelMouse = 14;
     private const int MouseWheel = 0x020A;
+    private const int MouseHorizontalWheel = 0x020E;
     private const uint InjectedFlag = 0x00000001;
     internal static readonly IntPtr AutomaticExtraInfo = new(0x545341);
     private readonly HookProcedure procedure;
     private IntPtr hook;
 
-    public ScrollInput(Action<Point> onScroll, Action<Point> onClick)
+    public ScrollInput(bool horizontal, Action<Point> onScroll, Action<Point> onClick)
     {
         procedure = (code, message, data) =>
         {
-            if (code >= 0 && message == MouseWheel)
+            if (code >= 0 && (message == MouseWheel || message == MouseHorizontalWheel))
             {
                 var position = Marshal.PtrToStructure<PointerData>(data);
-                if ((position.Flags & InjectedFlag) == 0 && position.ExtraInfo != AutomaticExtraInfo)
+                bool matches = horizontal
+                    ? message == MouseHorizontalWheel || (GetAsyncKeyState(0x10) & 0x8000) != 0
+                    : message == MouseWheel;
+                if (matches && (position.Flags & InjectedFlag) == 0 && position.ExtraInfo != AutomaticExtraInfo)
                     onScroll(new Point(position.X, position.Y));
             }
             else if (code >= 0 && (message == 0x0201 || message == 0x0204 || message == 0x0207))
@@ -64,6 +68,8 @@ internal sealed class ScrollInput : IDisposable
     private static extern IntPtr CallNextHookEx(IntPtr hook, int code, nint message, IntPtr data);
     [DllImport("user32.dll")]
     private static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")]
+    private static extern short GetAsyncKeyState(int virtualKey);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? name);
 }

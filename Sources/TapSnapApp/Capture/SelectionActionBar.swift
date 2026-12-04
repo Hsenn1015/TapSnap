@@ -113,6 +113,7 @@ final class SelectionActionBar: NSView {
         case .cancel: title = "取消框选 Esc"
         case .copy: title = "复制当前选区 ⌘C"
         case .longShot: title = "用当前选区开始长截图"
+        case .horizontalLongShot: title = "用当前选区向右长截"
         case .record: title = "用当前选区开始录屏"
         }
         let width = min(screen.width - 12, action == .confirm || action == .cancel ? 104 : 140)
@@ -144,6 +145,7 @@ final class SelectionActionBar: NSView {
         case .cancel: return "取消 ⎋"
         case .copy: return "复制 ⌘C"
         case .longShot: return "长截图"
+        case .horizontalLongShot: return "→ 横向长截"
         case .record: return "录屏"
         }
     }

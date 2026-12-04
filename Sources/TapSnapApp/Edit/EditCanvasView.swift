@@ -102,7 +102,12 @@ struct EditCanvasView: View {
     }
 
     private func zoomControls(_ theme: Theme) -> some View {
-        let fitTitle = controller.scrollsLongImage ? "适合宽度" : "适合窗口"
+        let fitTitle: String
+        switch controller.longShotDirection {
+        case .down: fitTitle = "适合宽度"
+        case .right: fitTitle = "适合高度"
+        case nil: fitTitle = "适合窗口"
+        }
         let percent = zoomPercent == 0 ? "<1%" : "\(zoomPercent)%"
         let step = EditorCanvasViewport.zoomStep
         return HStack(spacing: 0) {
@@ -158,7 +163,7 @@ final class EditorCanvasViewport: NSScrollView {
     var onZoom: ((Int) -> Void)?
     private let imageSize: CGSize
     private let imageScale: CGFloat
-    private let fitsWidth: Bool
+    private let direction: LongShotDirection?
     private var layoutSize: CGSize = .zero
     private var imageLayout: CanvasLayout?
     private var manualScale: CGFloat?
@@ -167,7 +172,7 @@ final class EditorCanvasViewport: NSScrollView {
     init(controller: EditController, onCanvasPress: @escaping () -> Void) {
         imageSize = controller.document.canvasSize
         imageScale = controller.document.scale
-        fitsWidth = controller.scrollsLongImage
+        direction = controller.longShotDirection
         super.init(frame: .zero)
         borderType = .noBorder
         scrollerStyle = .overlay
@@ -184,15 +189,15 @@ final class EditorCanvasViewport: NSScrollView {
     override func layout() {
         super.layout()
         guard contentView.bounds.size != layoutSize else { return }
-        let oldAnchor = anchor(in: layoutSize, atTop: fitsWidth && manualScale == nil)
+        let oldAnchor = anchor(in: layoutSize, atStart: direction != nil && manualScale == nil)
         let point = imageLayout?.documentPoint(for: offset(oldAnchor, by: contentView.bounds.origin))
-        applyLayout(keeping: point, at: anchor(in: contentView.bounds.size, atTop: fitsWidth && manualScale == nil))
+        applyLayout(keeping: point, at: anchor(in: contentView.bounds.size, atStart: direction != nil && manualScale == nil))
     }
 
     func zoom(by factor: CGFloat, at location: CGPoint? = nil) {
         layoutSubtreeIfNeeded()
         guard let imageLayout else { return }
-        let fit = CanvasLayout(canvas: imageSize, in: layoutSize, fitsWidth: fitsWidth).scale
+        let fit = CanvasLayout(canvas: imageSize, in: layoutSize, direction: direction).scale
         let scale = min(max(8, fit), max(min(0.1, fit), imageLayout.scale * factor))
         guard scale != imageLayout.scale else { return }
         let target = location ?? anchor(in: layoutSize)
@@ -202,8 +207,8 @@ final class EditorCanvasViewport: NSScrollView {
     }
 
     func fitImage() {
-        let top = anchor(in: layoutSize, atTop: true)
-        let point = fitsWidth ? imageLayout?.documentPoint(for: offset(top, by: contentView.bounds.origin)) : nil
+        let top = anchor(in: layoutSize, atStart: true)
+        let point = direction != nil ? imageLayout?.documentPoint(for: offset(top, by: contentView.bounds.origin)) : nil
         manualScale = nil
         applyLayout(keeping: point, at: top)
     }
@@ -228,7 +233,7 @@ final class EditorCanvasViewport: NSScrollView {
         let size = contentView.bounds.size
         guard size.width > 0, size.height > 0 else { return }
         layoutSize = size
-        let next = CanvasLayout(canvas: imageSize, in: size, zoom: manualScale, fitsWidth: fitsWidth)
+        let next = CanvasLayout(canvas: imageSize, in: size, zoom: manualScale, direction: direction)
         imageLayout = next
         canvas.displayScale = next.scale / imageScale
         canvas.editorImageRect = CGRect(origin: next.origin, size: next.fitted)
@@ -252,8 +257,9 @@ final class EditorCanvasViewport: NSScrollView {
         }
     }
 
-    private func anchor(in size: CGSize, atTop: Bool = false) -> CGPoint {
-        CGPoint(x: size.width / 2, y: atTop ? 0 : size.height / 2)
+    private func anchor(in size: CGSize, atStart: Bool = false) -> CGPoint {
+        CGPoint(x: atStart && direction == .right ? 0 : size.width / 2,
+                y: atStart && direction == .down ? 0 : size.height / 2)
     }
 
     private func offset(_ point: CGPoint, by origin: CGPoint) -> CGPoint {
@@ -267,7 +273,7 @@ struct CanvasLayout {
     let origin: CGPoint
     let fitted: CGSize
 
-    init(canvas: CGSize, in size: CGSize, zoom: CGFloat? = nil, fitsWidth: Bool = false) {
+    init(canvas: CGSize, in size: CGSize, zoom: CGFloat? = nil, direction: LongShotDirection? = nil) {
         guard canvas.width > 0, canvas.height > 0, size.width > 0, size.height > 0 else {
             scale = 1
             origin = .zero
@@ -275,11 +281,18 @@ struct CanvasLayout {
             return
         }
         let widthFit = size.width / canvas.width
-        let factor = zoom ?? (fitsWidth ? widthFit : min(widthFit, size.height / canvas.height))
+        let heightFit = size.height / canvas.height
+        let fit: CGFloat
+        switch direction {
+        case .down: fit = widthFit
+        case .right: fit = heightFit
+        case nil: fit = min(widthFit, heightFit)
+        }
+        let factor = zoom ?? fit
         scale = factor
         fitted = CGSize(width: canvas.width * factor, height: canvas.height * factor)
-        origin = CGPoint(x: max(0, (size.width - fitted.width) / 2),
-                         y: fitsWidth ? 0 : max(0, (size.height - fitted.height) / 2))
+        origin = CGPoint(x: direction == .right ? 0 : max(0, (size.width - fitted.width) / 2),
+                         y: direction == .down ? 0 : max(0, (size.height - fitted.height) / 2))
     }
 
     /// 视图坐标 -> 文档坐标。

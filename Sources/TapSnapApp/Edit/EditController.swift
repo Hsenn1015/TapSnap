@@ -55,7 +55,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     var onClose: (() -> Void)?
 
     let environment: AppEnvironment
-    let scrollsLongImage: Bool
+    let longShotDirection: LongShotDirection?
     private let undoManager = UndoManager()
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -76,10 +76,10 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     init(environment: AppEnvironment, image: CGImage, scale: CGFloat, style: EditItemStyle,
          captureRect: CGRect? = nil, captureScreen: ScreenDescriptor? = nil,
          outputOptions: ScreenshotOutputOptions? = nil, scanPrivacyOnOpen: Bool = false,
-         requiresPrivacyReview: Bool = false, reviewedAction: ActionKind? = nil, scrollsLongImage: Bool = false,
+         requiresPrivacyReview: Bool = false, reviewedAction: ActionKind? = nil, longShotDirection: LongShotDirection? = nil,
          restoring document: EditDocument? = nil) {
         self.environment = environment
-        self.scrollsLongImage = scrollsLongImage
+        self.longShotDirection = longShotDirection
         let document = document ?? EditDocument(baseImage: image, scale: scale, sourceTopLeft: captureRect?.origin)
         self.document = document
         self.style = style
@@ -190,7 +190,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         let toolbarHeight = theme.metrics.toolbarHeight
         let size = Self.contentSize(for: document.canvasSize, screen: visible.size, titlebarHeight: titlebarHeight,
                                     toolbarHeight: toolbarHeight + statusHeight, nearCapture: selection != nil,
-                                    scrollsLongImage: scrollsLongImage)
+                                    longShotDirection: longShotDirection)
         window.setContentSize(size)
         window.contentMinSize = CGSize(width: min(Self.minimumContentSize.width, size.width),
                                        height: min(Self.minimumContentSize.height, size.height))
@@ -277,12 +277,18 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     /// 按图片尺寸算窗口大小：默认按点显示（1:1），超出屏幕时等比缩小。
     static func contentSize(for canvas: CGSize, screen: CGSize, titlebarHeight: CGFloat, toolbarHeight: CGFloat,
-                            nearCapture: Bool = false, scrollsLongImage: Bool = false) -> CGSize {
+                            nearCapture: Bool = false, longShotDirection: LongShotDirection? = nil) -> CGSize {
         let padding = 2 * EditCanvasView.canvasPadding
         let maxWidth = screen.width * (nearCapture ? 1 : 0.9)
         let maxHeight = screen.height * (nearCapture ? 1 : 0.85) - titlebarHeight
         let widthFit = min(1, (maxWidth - padding) / canvas.width)
-        let fit = scrollsLongImage ? widthFit : min(widthFit, (maxHeight - toolbarHeight - padding) / canvas.height)
+        let heightFit = min(1, (maxHeight - toolbarHeight - padding) / canvas.height)
+        let fit: CGFloat
+        switch longShotDirection {
+        case .right: fit = heightFit
+        case .down: fit = widthFit
+        case nil: fit = min(widthFit, heightFit)
+        }
         let height = canvas.height * fit + padding + toolbarHeight
         return CGSize(width: min(maxWidth, max(minimumContentSize.width, canvas.width * fit + padding)),
                       height: min(maxHeight, nearCapture ? height : max(minimumContentSize.height, height)))
@@ -601,25 +607,23 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         revision += 1
     }
 
-    func blankBottomRows(in rows: Range<Int>? = nil) -> Int {
+    func blankTrailingPixels(in region: CGRect, direction: LongShotDirection) -> Int {
         requestFinishTextEditing()
         let base = document.baseImage
-        var bounds = document.outputPixelBounds
-        let range = rows ?? 0..<Int(bounds.height)
-        let region = CGRect(x: 0, y: range.lowerBound, width: Int(bounds.width), height: range.count)
-        bounds = region.offsetBy(dx: bounds.minX, dy: bounds.minY)
+        let output = document.outputPixelBounds
+        let bounds = region.offsetBy(dx: output.minX, dy: output.minY)
         guard let original = base.cropping(to: bounds) else { return 0 }
-        if document.items.isEmpty { return ImageCrop.blankBottomRows(in: original) }
+        if document.items.isEmpty { return ImageCrop.blankTrailingPixels(in: original, direction: direction) }
         guard let rendered = try? document.render(), let marked = rendered.cropping(to: region) else { return 0 }
-        let blank = ImageCrop.blankBottomRows(in: marked)
+        let blank = ImageCrop.blankTrailingPixels(in: marked, direction: direction)
         // The annotation compositor is 8-bit. An editable deep-color original may contain
         // near-white detail that disappears when rendered alongside ordinary annotations.
-        if blank > 0 && base.bitsPerComponent > 8 { return min(blank, ImageCrop.blankBottomRows(in: original)) }
+        if blank > 0 && base.bitsPerComponent > 8 { return min(blank, ImageCrop.blankTrailingPixels(in: original, direction: direction)) }
         return blank
     }
 
     func trimBottomMargin() {
-        let rows = blankBottomRows()
+        let rows = blankTrailingPixels(in: CGRect(origin: .zero, size: document.outputPixelBounds.size), direction: .down)
         guard rows > 0 else {
             environment.toast.info("未检测到纯白或透明底部留白")
             return

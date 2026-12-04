@@ -57,6 +57,7 @@ final class SelectionOverlayView: NSView {
     /// 仅截图编辑入口提供这些回调，其他框选用途仍然只有确认/取消。
     var onCopy: ((CGRect) -> Void)? { didSet { updateBar() } }
     var onLongShot: ((CGRect) -> Void)? { didSet { updateBar() } }
+    var onHorizontalLongShot: ((CGRect) -> Void)? { didSet { updateBar() } }
     var onRecord: ((CGRect) -> Void)? { didSet { updateBar() } }
     var onQuickAction: ((ActionKind, CGRect) -> Void)? { didSet { updateBar() } }
     var desktopDragBounds: CGRect?
@@ -159,7 +160,7 @@ final class SelectionOverlayView: NSView {
         case resizing(handle: Handle, rect: CGRect)
     }
 
-    enum BarButton: Hashable { case confirm, cancel, copy, longShot, record }
+    enum BarButton: Hashable { case confirm, cancel, copy, longShot, horizontalLongShot, record }
 
     private var mode: Mode = .idle { didSet { updateBar() } }
     private var selection: CGRect? {
@@ -803,6 +804,7 @@ final class SelectionOverlayView: NSView {
         case .confirm: onFinish?(selection)
         case .copy: onCopy?(selection)
         case .longShot: onLongShot?(selection)
+        case .horizontalLongShot: onHorizontalLongShot?(selection)
         case .record: onRecord?(selection)
         case .cancel: break
         }
@@ -1374,12 +1376,15 @@ final class SelectionOverlayView: NSView {
         let thickness = quickToolbarTheme.metrics.toolbarHeight
         let gap: CGFloat = 8 // 超过描边外侧的手柄命中范围。
         // 小选区也给常用输出按钮留够空间，窄屏再收纳低频工具。
-        let defaultWidth = thickness * 9 + ActionsBarLayout.buttonSize + ActionsBarLayout.spacing
+        let singleScreen = bounds.contains(selected)
+        let pinned = SelectionToolbar.pinnedActions(from: config?.settings.capture.selectionToolbarActions)
+        let buttonSpace = ActionsBarLayout.buttonSize + ActionsBarLayout.spacing
+        let defaultWidth = thickness * 9 + buttonSpace * (singleScreen && (!quickConfirmationCopies || pinned == nil) ? 2 : 1)
         let widthLimit = min(area.width, max(selection.width, defaultWidth))
         let actions = SelectionToolbar.layout(
             availableWidth: widthLimit,
-            pinned: SelectionToolbar.pinnedActions(from: config?.settings.capture.selectionToolbarActions),
-            singleScreen: bounds.contains(selected),
+            pinned: pinned,
+            singleScreen: singleScreen,
             copiesOnConfirm: quickConfirmationCopies
         )
         let width = actions.width
@@ -1407,6 +1412,7 @@ final class SelectionOverlayView: NSView {
         if onLongShot != nil { actions.append(.longShot) }
         if onRecord != nil { actions.append(.record) }
         actions.append(.confirm)
+        if onHorizontalLongShot != nil { actions.append(.horizontalLongShot) }
         let primaryAction: BarButton = onCopy == nil ? .confirm : .copy
         if onCopy != nil { actions.append(.copy) }
         let buttonWidth: CGFloat = min(64, max(1, area.width - 16))

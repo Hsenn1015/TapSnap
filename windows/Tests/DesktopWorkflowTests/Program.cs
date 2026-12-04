@@ -256,9 +256,9 @@ internal static partial class Program
     private static async Task CheckSelection(TapSnapHost host, string output)
     {
         var shortcuts = (Dictionary<string, (string Title, Action Action)>)typeof(TapSnapHost).GetField("hotkeyActions", Private)!.GetValue(host)!;
-        async Task<(SelectionWindow Overlay, Task Opening)> DrawSelection()
+        async Task<(SelectionWindow Overlay, Task Opening)> DrawSelection(string shortcut = "capture")
         {
-            var opening = Application.Current.Dispatcher.InvokeAsync(shortcuts["capture"].Action);
+            var opening = Application.Current.Dispatcher.InvokeAsync(shortcuts[shortcut].Action);
             await Until(() => Application.Current.Windows.OfType<SelectionWindow>().Any(w => w.IsVisible), "selection window");
             var overlay = Application.Current.Windows.OfType<SelectionWindow>().First(w => w.IsVisible);
             var screen = Desktop.Monitors().First().Bounds;
@@ -279,7 +279,7 @@ internal static partial class Program
         var dock = Descendants<Border>(canvas).Single(b => AutomationProperties.GetName(b) == "标注工具栏");
         Require(dock.IsVisible && dock.ActualWidth > 0 && dock.ActualHeight == 44, "Dock missing on first drag release.");
         var buttons = Descendants<Button>(dock).ToDictionary(AutomationProperties.GetName);
-        foreach (var name in new[] { "箭头", "编辑 ↵", "长截图", "录屏", "更多工具与操作", "复制 Ctrl+C" })
+        foreach (var name in new[] { "箭头", "编辑 ↵", "长截图", "横向长截", "录屏", "更多工具与操作", "复制 Ctrl+C" })
             Require(buttons.ContainsKey(name), "Missing first-stage button " + name);
         Require(buttons["箭头"].ToolTip is ToolTip { Content: "箭头 A" }, "Arrow button does not show its key.");
         var size = new Size(Math.Ceiling(dock.ActualWidth), Math.Ceiling(dock.ActualHeight));
@@ -310,6 +310,16 @@ internal static partial class Program
         Require(Equals(selectedTool.GetValue(shortcutEditor), AnnotationTool.Pen), "B did not switch to the brush in the editor.");
         shortcutEditor.Close();
         Console.WriteLine("PASS stage-one watermark shortcut and in-editor brush shortcut.");
+
+        var (longShotOverlay, longShotOpening) = await DrawSelection("longShot");
+        var choices = Descendants<Button>(longShotOverlay).Where(button => button.IsVisible).ToList();
+        Require(choices.Any(button => Equals(button.Tag, CaptureAction.LongShot)), "Missing original vertical long-shot action.");
+        Invoke(choices.Single(button => Equals(button.Tag, CaptureAction.HorizontalLongShot)));
+        await Until(() => Application.Current.Windows.OfType<LongShotWindow>().Any(w => w.IsVisible), "horizontal long-shot from shortcut");
+        await longShotOpening;
+        var longShot = Application.Current.Windows.OfType<LongShotWindow>().Single(w => w.IsVisible);
+        Require(longShot.Title.Contains("横向"), "Direct horizontal choice did not open the rightward session.");
+        longShot.Close();
     }
 
     private static async Task CheckClipboard(RecordingPreview preview, string saved)

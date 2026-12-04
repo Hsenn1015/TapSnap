@@ -25,14 +25,16 @@ internal sealed class ScrollViewportPicker : Window
         IsHitTestVisible = false
     };
     private readonly WinButton apply = new() { Content = "确认滚动区域", IsDefault = true, IsEnabled = false, Padding = new Thickness(10, 4, 10, 4) };
+    private readonly bool horizontal;
     private readonly BitmapSource source;
     private WinPoint? anchor;
     private bool rightClickCancel;
 
     public PixelRect? Selection { get; private set; }
 
-    public ScrollViewportPicker(BitmapSource source, PixelRect placement, string style)
+    public ScrollViewportPicker(BitmapSource source, PixelRect placement, string style, bool horizontal = false)
     {
+        this.horizontal = horizontal;
         this.source = source;
         Title = "选择会滚动的部分";
         WindowStartupLocation = WindowStartupLocation.Manual;
@@ -146,7 +148,7 @@ internal sealed class ScrollViewportPicker : Window
             (int)Math.Floor(area.Top * scaleY),
             Math.Min(source.PixelWidth, (int)Math.Ceiling(area.Right * scaleX)),
             Math.Min(source.PixelHeight, (int)Math.Ceiling(area.Bottom * scaleY)));
-        Selection = pixels.Width > 16 && pixels.Height > 32 ? pixels : null;
+        Selection = ScrollStitcher.FitsViewport(pixels.Width, pixels.Height, horizontal) ? pixels : null;
         apply.IsEnabled = Selection.HasValue;
         SelectionChanged?.Invoke(area);
     }

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>TapSnap 横向长截图回归表</title>
+<style>
+  body { margin: 32px; min-height: 160vh; font: 16px system-ui; color: #243342 }
+  #viewport { width: min(720px, 100%); overflow-x: auto }
+  table { border-spacing: 0; table-layout: fixed }
+  th, td { min-width: 96px; box-sizing: border-box; padding: 8px; border-right: 1px solid #ccd5d9; border-bottom: 1px solid #ccd5d9; text-align: right }
+  thead th { background: #e6f0ed }
+  tr > :first-child { position: sticky; left: 0; background: #26514c; color: white }
+</style>
+<h1>横向滚动表格</h1>
+<p>框选表格，从左向右截到第 28 列。核对冻结的项目列只出现一次，列号连续，最右边的数值完整。</p>
+<div id="viewport">
+  <table><thead><tr><th>项目</th></tr></thead><tbody></tbody></table>
+</div>
+<script>
+  const header = document.querySelector('thead tr');
+  for (let column = 1; column <= 28; column++) {
+    header.insertCell().textContent = '第 ' + column + ' 列';
+  }
+  const body = document.querySelector('tbody');
+  for (let row = 1; row <= 8; row++) {
+    const cells = body.insertRow();
+    cells.insertCell().textContent = '项目 ' + row;
+    for (let column = 1; column <= 28; column++) {
+      cells.insertCell().textContent = String((row * 997 + column * 271) % 10007);
+    }
+  }
+</script>
+</html>

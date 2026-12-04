@@ -95,6 +95,7 @@ public sealed partial class EditorWindow : Window
     private System.Windows.Threading.DispatcherTimer? noticeTimer;
     private int laidOutSlots;
     private bool longShotLayout;
+    private bool horizontalLongShot;
     private bool originalLongShotPixels;
     private readonly List<Button> longShotOutputs = new();
     public Int32Rect PixelCrop
@@ -370,10 +371,11 @@ public sealed partial class EditorWindow : Window
         if (IsLoaded) LayoutToolbar(force: true);
     }
 
-    public void UseLongShotLayout()
+    public void UseLongShotLayout(bool horizontal = false)
     {
         if (longShotLayout) return;
         longShotLayout = true;
+        horizontalLongShot = horizontal;
         Title = $"TapSnap 长截图预览 – {source.PixelWidth} × {source.PixelHeight}";
         Width = 620;
         Height = 720;
@@ -387,7 +389,7 @@ public sealed partial class EditorWindow : Window
         canvasViewport.SizeChanged += (_, _) => SizeLongShotSurface();
         canvasViewport.ScrollChanged += (_, e) =>
         {
-            if (e.ViewportWidthChange != 0) SizeLongShotSurface();
+            if ((horizontal ? e.ViewportHeightChange : e.ViewportWidthChange) != 0) SizeLongShotSurface();
         };
         SourceInitialized += (_, _) => Desktop.Exclude(this);
         DpiChanged += (_, _) => SizeLongShotSurface();
@@ -397,19 +399,23 @@ public sealed partial class EditorWindow : Window
     private void SizeLongShotSurface()
     {
         double width = originalLongShotPixels ? source.PixelWidth / VisualTreeHelper.GetDpi(this).DpiScaleX :
-            canvasViewport.ViewportWidth - AnnotationSurface.Padding * 2;
+            horizontalLongShot ? (canvasViewport.ViewportHeight - AnnotationSurface.Padding * 2) * source.PixelWidth / source.PixelHeight
+            : canvasViewport.ViewportWidth - AnnotationSurface.Padding * 2;
         width = Math.Max(1, width);
         body.Width = width + AnnotationSurface.Padding * 2;
         body.Height = width * source.PixelHeight / source.PixelWidth + AnnotationSurface.Padding * 2;
         if (focusedCandidate is Guid id && candidates.FirstOrDefault(c => c.Id == id) is { } candidate)
-            canvasViewport.ScrollToVerticalOffset(candidate.Bounds.Top * canvas.Scale);
+        {
+            if (horizontalLongShot) canvasViewport.ScrollToHorizontalOffset(candidate.Bounds.Left * canvas.Scale);
+            else canvasViewport.ScrollToVerticalOffset(candidate.Bounds.Top * canvas.Scale);
+        }
     }
 
     private void BuildLongShotToolbar()
     {
         toolbar.Children.Clear();
         longShotOutputs.Clear();
-        var fit = OptionAction("适合宽度");
+        var fit = OptionAction(horizontalLongShot ? "适合高度" : "适合宽度");
         var pixels = OptionAction("原始像素");
         fit.Click += (_, _) => ChangeScale(false);
         pixels.Click += (_, _) => ChangeScale(true);
@@ -427,16 +433,20 @@ public sealed partial class EditorWindow : Window
 
         void ChangeScale(bool pixelMode)
         {
-            double fraction = canvasViewport.ScrollableHeight > 0 ?
-                canvasViewport.VerticalOffset / canvasViewport.ScrollableHeight : 0;
+            double extent = horizontalLongShot ? canvasViewport.ScrollableWidth : canvasViewport.ScrollableHeight;
+            double offset = horizontalLongShot ? canvasViewport.HorizontalOffset : canvasViewport.VerticalOffset;
+            double fraction = extent > 0 ? offset / extent : 0;
             originalLongShotPixels = pixelMode;
             fit.Background = pixelMode ? palette.Hover : palette.Primary;
             fit.Foreground = pixelMode ? palette.Foreground : palette.PrimaryForeground;
             pixels.Background = pixelMode ? palette.Primary : palette.Hover;
             pixels.Foreground = pixelMode ? palette.PrimaryForeground : palette.Foreground;
             SizeLongShotSurface();
-            _ = Dispatcher.BeginInvoke(() => canvasViewport.ScrollToVerticalOffset(
-                fraction * canvasViewport.ScrollableHeight), System.Windows.Threading.DispatcherPriority.Loaded);
+            _ = Dispatcher.BeginInvoke(() =>
+            {
+                if (horizontalLongShot) canvasViewport.ScrollToHorizontalOffset(fraction * canvasViewport.ScrollableWidth);
+                else canvasViewport.ScrollToVerticalOffset(fraction * canvasViewport.ScrollableHeight);
+            }, System.Windows.Threading.DispatcherPriority.Loaded);
         }
     }
 

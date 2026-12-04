@@ -59,6 +59,17 @@ internal static partial class Program
             Require(ReferenceEquals(result, source), "Reset must restore the complete original on output.");
         }
         finally { if (preview.IsVisible) preview.Close(); }
+        var wide = new TransformedBitmap(source, new RotateTransform(-90));
+        var horizontal = new LongShotResultWindow(wide, image => result = image, _ => false, _ => { }, _ => { }, horizontal: true);
+        try
+        {
+            horizontal.Show();
+            ButtonNamed(horizontal, "首尾裁切").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ButtonNamed(horizontal, "去除右侧留白").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            ButtonNamed(horizontal, "复制").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Require(result?.PixelWidth == 3 && result.PixelHeight == width, "Horizontal trim must keep the last marked column.");
+        }
+        finally { horizontal.Close(); }
         pixels[(height - 1) * width * 4 + 3] = 1;
         var noBlank = Image();
         Require(BottomMargin.BlankRows(noBlank) == 0, "A partially transparent mark on the last row must survive.");

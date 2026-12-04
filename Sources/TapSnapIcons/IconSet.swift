@@ -31,6 +31,7 @@ public enum IconSet: String, CaseIterable, Sendable {
     case translate
     case qrCode
     case longShot
+    case horizontalLongShot
     case record
     case tableRecognize
     case print
@@ -75,6 +76,7 @@ public enum IconSet: String, CaseIterable, Sendable {
         case .translate: return "character.bubble"
         case .qrCode: return "qrcode"
         case .longShot: return "arrow.up.and.down"
+        case .horizontalLongShot: return "arrow.right"
         case .record: return "record.circle"
         case .tableRecognize: return "tablecells"
         case .print: return "printer"
@@ -120,6 +122,7 @@ public enum IconSet: String, CaseIterable, Sendable {
         case .translate: return "翻译"
         case .qrCode: return "二维码"
         case .longShot: return "长截图"
+        case .horizontalLongShot: return "横向长截"
         case .record: return "录制"
         case .tableRecognize: return "表格识别"
         case .print: return "打印"

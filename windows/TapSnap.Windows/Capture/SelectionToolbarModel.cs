@@ -4,7 +4,7 @@ using System.Linq;
 
 namespace TapSnap.Windows;
 
-internal enum CaptureAction { Edit, Copy, Confirm, QuickCapture, QuickOcr, Save, Pin, LongShot, Record, Privacy, Text, Barcode, Table, Translation, QuickTranslate, Formula, Print }
+internal enum CaptureAction { Edit, Copy, Confirm, QuickCapture, QuickOcr, Save, Pin, LongShot, Record, Privacy, Text, Barcode, Table, Translation, QuickTranslate, Formula, Print, HorizontalLongShot }
 internal enum AnnotationTool
 {
     Arrow, Rectangle, Ellipse, Line, Pen, Text, Mosaic, Highlight, Number, Polygon,
@@ -49,7 +49,8 @@ internal static class SelectionToolbarModel
         new("放大镜", "⌕", AnnotationTool.Magnifier)
     ];
     private static readonly ToolbarItem[] Modes = [
-        new("长截图", "↕", Action: CaptureAction.LongShot), new("录屏", "●", Action: CaptureAction.Record)
+        new("长截图", "↕", Action: CaptureAction.LongShot), new("横向长截", "↔", Action: CaptureAction.HorizontalLongShot),
+        new("录屏", "●", Action: CaptureAction.Record)
     ];
     private static readonly ToolbarItem Edit = new("编辑 ↵", "edit");
     private static readonly ToolbarItem Copy = new("复制", "▢", Action: CaptureAction.Copy);

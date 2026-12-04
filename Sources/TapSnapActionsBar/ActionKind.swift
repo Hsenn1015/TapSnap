@@ -35,6 +35,7 @@ public enum ActionKind: String, Codable, CaseIterable, Sendable {
     case translate
     case qrCode
     case longShot
+    case horizontalLongShot
     case tableRecognize
     case formula
     case print
@@ -75,6 +76,7 @@ public enum ActionKind: String, Codable, CaseIterable, Sendable {
         case .translate: return .translate
         case .qrCode: return .qrCode
         case .longShot: return .longShot
+        case .horizontalLongShot: return .horizontalLongShot
         case .tableRecognize: return .tableRecognize
         case .formula: return .text
         case .print: return .print

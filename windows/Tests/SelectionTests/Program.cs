@@ -59,7 +59,14 @@ foreach (int width in new[] { 240, 396, 760, 1600 })
     Check(all.Distinct().Count() == all.Count && dock.Tools.Length + dock.Outputs.Length <= slots &&
         SelectionToolbarModel.DrawingTools.All(all.Contains), "框选工具栏缩窄时完整保留标注工具且不重复");
     Check(all.Any(i => i.Action == CaptureAction.Record) == singleScreen &&
-          all.Any(i => i.Action == CaptureAction.LongShot) == singleScreen, "跨屏选区从主栏和更多中同时移除单屏录制动作");
+          all.Any(i => i.Action == CaptureAction.LongShot) == singleScreen &&
+          all.Any(i => i.Action == CaptureAction.HorizontalLongShot) == singleScreen, "跨屏选区从主栏和更多中同时移除单屏录制动作");
+    if (singleScreen)
+    {
+        int longShot = Array.FindIndex(dock.Outputs, item => item.Action == CaptureAction.LongShot);
+        Check(longShot >= 0 && dock.Outputs[longShot + 1].Action == CaptureAction.HorizontalLongShot,
+            "横向长截紧邻原长截图，直接出现在默认框选工具栏");
+    }
     Check(all.Any(i => i.Action == CaptureAction.Edit && i.Tool == null) == copies &&
           all.Any(i => i.Action == CaptureAction.Copy) != copies, "普通截图以勾选复制，预设或隐私截图保留编辑确认");
 }

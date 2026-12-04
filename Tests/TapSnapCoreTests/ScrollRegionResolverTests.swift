@@ -86,5 +86,9 @@ final class ScrollRegionResolverTests: XCTestCase {
         ))
         XCTAssertEqual(result.viewport, selection)
         XCTAssertEqual(result.content, CGRect(x: 0, y: 0, width: 784, height: 600))
+        let right = try XCTUnwrap(ScrollRegionResolver.selectBestResolution(
+            from: [innerCodeBlock, outerPage], at: CGPoint(x: 200, y: 160), within: selection, direction: .right))
+        XCTAssertEqual(right.viewport, innerCodeBlock.viewport)
+        XCTAssertEqual(right.content, CGRect(x: 100, y: 120, width: 500, height: 104))
     }
 }

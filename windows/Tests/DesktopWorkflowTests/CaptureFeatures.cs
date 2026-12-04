@@ -19,6 +19,7 @@ internal static partial class Program
             {
                 SnapTheme.Initialize(app, false);
                 CheckLongShotTiles();
+                await CheckHorizontalLongShotImmediateFinish();
                 CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
                 CheckDetachedCropReleasesSource();

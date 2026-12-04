@@ -11,12 +11,15 @@ using System.Windows.Threading;
 namespace TapSnap.Windows;
 
 /// Dedicated LongShot result preview window aligned with macOS LongShotPreviewPanel:
-/// full-width scrollable preview, top/bottom quick trim curtains, and one-click Copy/Save/Pin/Edit.
+/// scroll-axis preview, edge trimming, and one-click Copy/Save/Pin/Edit.
 internal sealed class LongShotResultWindow : Window
 {
     private const int MaxTileEdge = 2048;
 
     private readonly BitmapSource original;
+    private readonly bool horizontal;
+    private int Length(BitmapSource source) => horizontal ? source.PixelWidth : source.PixelHeight;
+    private string EndEdge => horizontal ? "右侧" : "底部";
     private readonly Action<BitmapSource> onCopy;
     private readonly Func<BitmapSource, bool> onSave;
     private readonly Action<BitmapSource> onPin;
@@ -57,8 +60,18 @@ internal sealed class LongShotResultWindow : Window
         Action<BitmapSource> onCopy,
         Func<BitmapSource, bool> onSave,
         Action<BitmapSource> onPin,
-        Action<BitmapSource> onEdit)
+        Action<BitmapSource> onEdit,
+        bool horizontal = false)
     {
+        this.horizontal = horizontal;
+        if (horizontal)
+        {
+            scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+            topMask.HorizontalAlignment = topCutLine.HorizontalAlignment = HorizontalAlignment.Left;
+            bottomMask.HorizontalAlignment = bottomCutLine.HorizontalAlignment = HorizontalAlignment.Right;
+            topCutLine.Width = bottomCutLine.Width = 2;
+        }
         original = image;
         this.onCopy = onCopy;
         this.onSave = onSave;
@@ -110,8 +123,8 @@ internal sealed class LongShotResultWindow : Window
         DockPanel.SetDock(topBar, Dock.Top);
         root.Children.Add(topBar);
 
-        // Collapsible quick top/bottom trim bar
-        trimBlankButton = MakeButton("去除底部留白", TrimBottomMargin);
+        // Collapsible edge trim controls
+        trimBlankButton = MakeButton($"去除{EndEdge}留白", TrimBottomMargin);
         topSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.1, SmallChange = 0.5, LargeChange = 5, IsSnapToTickEnabled = false, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
         bottomSlider = new Slider { Minimum = 0, Maximum = 45, Value = 0, TickFrequency = 0.1, SmallChange = 0.5, LargeChange = 5, IsSnapToTickEnabled = false, IsMoveToPointEnabled = true, Width = 140, VerticalAlignment = VerticalAlignment.Center };
         topSlider.ValueChanged += (_, _) =>
@@ -119,7 +132,7 @@ internal sealed class LongShotResultWindow : Window
             topFraction = topSlider.Value / 100.0;
             bottomSlider.Maximum = MaxBottomPercent();
             bottomFractionBeforeTrim = null;
-            trimBlankButton.Content = "去除底部留白";
+            trimBlankButton.Content = $"去除{EndEdge}留白";
             HideTrimFeedback();
             UpdateTrimVisuals();
         };
@@ -130,14 +143,14 @@ internal sealed class LongShotResultWindow : Window
             if (!updatingBottomTrim)
             {
                 bottomFractionBeforeTrim = null;
-                trimBlankButton.Content = "去除底部留白";
+                trimBlankButton.Content = $"去除{EndEdge}留白";
                 HideTrimFeedback();
             }
             UpdateTrimVisuals();
         };
         var trimRow = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
-        trimRow.Children.Add(MakeTrimGroup("去顶部", topSlider, topReadout));
-        trimRow.Children.Add(MakeTrimGroup("去底部", bottomSlider, bottomReadout));
+        trimRow.Children.Add(MakeTrimGroup(horizontal ? "去左侧" : "去顶部", topSlider, topReadout));
+        trimRow.Children.Add(MakeTrimGroup(horizontal ? "去右侧" : "去底部", bottomSlider, bottomReadout));
         trimRow.Children.Add(trimBlankButton);
         trimRow.Children.Add(trimFeedback);
         trimPanel = new Border
@@ -201,7 +214,7 @@ internal sealed class LongShotResultWindow : Window
         scroll.SizeChanged += (_, _) => LayoutPreview();
         scroll.ScrollChanged += (_, e) =>
         {
-            if (e.ViewportWidthChange != 0)
+            if ((horizontal ? e.ViewportHeightChange : e.ViewportWidthChange) != 0)
                 LayoutPreview();
         };
 
@@ -241,7 +254,8 @@ internal sealed class LongShotResultWindow : Window
         Loaded += (_, _) =>
         {
             LayoutPreview();
-            scroll.ScrollToTop();
+            if (horizontal) scroll.ScrollToLeftEnd();
+            else scroll.ScrollToTop();
         };
         ContentRendered += (_, _) =>
         {
@@ -295,7 +309,7 @@ internal sealed class LongShotResultWindow : Window
     private void ResetTrim()
     {
         bottomFractionBeforeTrim = null;
-        trimBlankButton.Content = "去除底部留白";
+        trimBlankButton.Content = $"去除{EndEdge}留白";
         HideTrimFeedback();
         topSlider.Value = 0;
         bottomSlider.Value = 0;
@@ -305,7 +319,7 @@ internal sealed class LongShotResultWindow : Window
     }
 
     private double MaxBottomPercent() =>
-        100.0 * (original.PixelHeight - TopPixels(original.PixelHeight, topFraction) - 1) / original.PixelHeight;
+        100.0 * (Length(original) - TopPixels(Length(original), topFraction) - 1) / Length(original);
 
     private void TrimBottomMargin()
     {
@@ -315,24 +329,25 @@ internal sealed class LongShotResultWindow : Window
             try { bottomSlider.Value = Math.Clamp(prior * 100.0, 0, bottomSlider.Maximum); }
             finally { updatingBottomTrim = false; }
             bottomFractionBeforeTrim = null;
-            trimBlankButton.Content = "去除底部留白";
+            trimBlankButton.Content = $"去除{EndEdge}留白";
             HideTrimFeedback();
             return;
         }
         var visible = CroppedImage();
-        int blank = BottomMargin.BlankRows(visible);
+        // A clockwise quarter-turn maps the right border to the bottom without resampling.
+        int blank = BottomMargin.BlankRows(horizontal ? new TransformedBitmap(visible, new RotateTransform(90)) : visible);
         if (blank == 0)
         {
-            ShowTrimFeedback("未检测到纯白或透明底部留白");
+            ShowTrimFeedback($"未检测到纯白或透明{EndEdge}留白");
             return;
         }
         double previous = bottomFraction;
-        int removed = original.PixelHeight - TopPixels(original.PixelHeight, topFraction) - visible.PixelHeight;
+        int removed = Length(original) - TopPixels(Length(original), topFraction) - Length(visible);
         updatingBottomTrim = true;
-        try { bottomSlider.Value = Math.Clamp(100.0 * (removed + blank) / original.PixelHeight, 0, bottomSlider.Maximum); }
+        try { bottomSlider.Value = Math.Clamp(100.0 * (removed + blank) / Length(original), 0, bottomSlider.Maximum); }
         finally { updatingBottomTrim = false; }
         bottomFractionBeforeTrim = previous;
-        trimBlankButton.Content = "还原底部留白";
+        trimBlankButton.Content = $"还原{EndEdge}留白";
         HideTrimFeedback();
     }
 
@@ -383,30 +398,28 @@ internal sealed class LongShotResultWindow : Window
 
     private void LayoutPreview()
     {
-        double available = scroll.ViewportWidth > 1
-            ? scroll.ViewportWidth
-            : Math.Max(0, scroll.ActualWidth - (scroll.ComputedVerticalScrollBarVisibility == Visibility.Visible ? SystemParameters.VerticalScrollBarWidth : 0));
+        double available = horizontal ? scroll.ViewportHeight : scroll.ViewportWidth;
         if (available <= 1) return;
-
         double dpiScale = Math.Max(1.0, VisualTreeHelper.GetDpi(this).DpiScaleX);
-        double naturalWidth = original.PixelWidth / dpiScale;
-        double displayWidth = Math.Min(available, Math.Max(240, naturalWidth));
-        double displayHeight = displayWidth * original.PixelHeight / Math.Max(1, original.PixelWidth);
+        double crossPixels = horizontal ? original.PixelHeight : original.PixelWidth;
+        double scale = Math.Min(available, Math.Max(240, crossPixels / dpiScale)) / crossPixels;
+        double displayWidth = original.PixelWidth * scale;
+        double displayHeight = original.PixelHeight * scale;
 
         imageTiles.Width = displayWidth;
         imageTiles.Height = displayHeight;
         canvasGrid.Width = displayWidth;
         canvasGrid.Height = displayHeight;
-        canvasGrid.HorizontalAlignment = displayWidth < available ? HorizontalAlignment.Center : HorizontalAlignment.Left;
+        canvasGrid.HorizontalAlignment = !horizontal && displayWidth < available ? HorizontalAlignment.Center : HorizontalAlignment.Left;
         UpdateTrimCurtains();
     }
 
     private void UpdateTrimVisuals()
     {
-        int outHeight = CroppedHeight(original.PixelHeight, topFraction, bottomFraction);
-        bool trimmed = outHeight != original.PixelHeight;
+        int length = CroppedLength(Length(original), topFraction, bottomFraction);
+        bool trimmed = length != Length(original);
         dimensionLabel.Text = trimmed
-            ? $"{original.PixelWidth:N0} × {outHeight:N0} 像素（已裁切）"
+            ? $"{(horizontal ? length : original.PixelWidth):N0} × {(horizontal ? original.PixelHeight : length):N0} 像素（已裁切）"
             : $"{original.PixelWidth:N0} × {original.PixelHeight:N0} 像素";
         topReadout.Text = $"{topFraction * 100:0.#}%";
         bottomReadout.Text = $"{bottomFraction * 100:0.#}%";
@@ -422,35 +435,44 @@ internal sealed class LongShotResultWindow : Window
 
         bool showTop = topFraction > 0;
         bool showBottom = bottomFraction > 0;
-        double topPx = Math.Round(h * topFraction);
-        double bottomPx = Math.Round(h * bottomFraction);
-
+        double start = Math.Round((horizontal ? w : h) * topFraction);
+        double end = Math.Round((horizontal ? w : h) * bottomFraction);
         topMask.Visibility = topCutLine.Visibility = showTop ? Visibility.Visible : Visibility.Collapsed;
-        topMask.Width = topCutLine.Width = w;
-        topMask.Height = topPx;
-        topCutLine.Margin = new Thickness(0, Math.Max(0, topPx - 1), 0, 0);
-
         bottomMask.Visibility = bottomCutLine.Visibility = showBottom ? Visibility.Visible : Visibility.Collapsed;
-        bottomMask.Width = bottomCutLine.Width = w;
-        bottomMask.Height = bottomPx;
-        bottomCutLine.Margin = new Thickness(0, 0, 0, Math.Max(0, bottomPx - 1));
+        if (horizontal)
+        {
+            topMask.Height = bottomMask.Height = topCutLine.Height = bottomCutLine.Height = h;
+            topMask.Width = start;
+            bottomMask.Width = end;
+            topCutLine.Margin = new Thickness(Math.Max(0, start - 1), 0, 0, 0);
+            bottomCutLine.Margin = new Thickness(0, 0, Math.Max(0, end - 1), 0);
+        }
+        else
+        {
+            topMask.Width = bottomMask.Width = topCutLine.Width = bottomCutLine.Width = w;
+            topMask.Height = start;
+            bottomMask.Height = end;
+            topCutLine.Margin = new Thickness(0, Math.Max(0, start - 1), 0, 0);
+            bottomCutLine.Margin = new Thickness(0, 0, 0, Math.Max(0, end - 1));
+        }
     }
 
-    private BitmapSource CroppedImage() => CropVertically(original, topFraction, bottomFraction);
-
-    private static int TopPixels(int height, double fraction) =>
-        Math.Min(height - 1, (int)Math.Round(height * Math.Clamp(fraction, 0, 0.45)));
-
-    private static int CroppedHeight(int height, double top, double bottom) =>
-        Math.Max(1, height - TopPixels(height, top) - (int)Math.Round(height * Math.Clamp(bottom, 0, 1)));
-
-    internal static BitmapSource CropVertically(BitmapSource image, double topCut, double bottomCut)
+    private BitmapSource CroppedImage()
     {
-        int y = TopPixels(image.PixelHeight, topCut);
-        int h = CroppedHeight(image.PixelHeight, topCut, bottomCut);
-        if (h == image.PixelHeight) return image;
-        return Images.CropDetached(image, new Int32Rect(0, y, image.PixelWidth, h));
+        int total = Length(original);
+        int offset = TopPixels(total, topFraction);
+        int length = CroppedLength(total, topFraction, bottomFraction);
+        if (length == total) return original;
+        var crop = horizontal ? new Int32Rect(offset, 0, length, original.PixelHeight)
+            : new Int32Rect(0, offset, original.PixelWidth, length);
+        return Images.CropDetached(original, crop);
     }
+
+    private static int TopPixels(int length, double fraction) =>
+        Math.Min(length - 1, (int)Math.Round(length * Math.Clamp(fraction, 0, 0.45)));
+
+    private static int CroppedLength(int length, double top, double bottom) =>
+        Math.Max(1, length - TopPixels(length, top) - (int)Math.Round(length * Math.Clamp(bottom, 0, 1)));
 
     private static StackPanel MakeTrimGroup(string label, Slider slider, TextBlock readout)
     {

@@ -25,6 +25,9 @@ namespace TapSnap.Windows;
 internal sealed class LongShotWindow : Window
 {
     private readonly PixelRect selection;
+    private readonly bool horizontal;
+    private string Forward => horizontal ? "向右" : "向下";
+    private string Backward => horizontal ? "向左" : "向上";
     private readonly Func<PixelRect, BitmapSource> capture;
     private readonly Action<BitmapSource> finish;
     private readonly Settings settings;
@@ -62,6 +65,9 @@ internal sealed class LongShotWindow : Window
     private readonly SemaphoreSlim frameSignal = new(0);
     private readonly SemaphoreSlim stitchGate = new(1, 1);
     private readonly CancellationTokenSource pipelineCts = new();
+    private Task captureWorker = Task.CompletedTask;
+    private Task? initialViewportResolution;
+    private Task<bool>? inFlightScroll;
     private ScrollFrame? lastCapturedFrame;
     private long lastScrollActivityTick;
     private long lastPreviewRenderTick;
@@ -94,14 +100,20 @@ internal sealed class LongShotWindow : Window
     private bool controlsExcluded;
 
     public LongShotWindow(PixelRect physicalRegion, Func<PixelRect, BitmapSource> capture, Action<BitmapSource> finish,
-                          Settings? settings = null, BitmapSource? initialImage = null)
+                          Settings? settings = null, BitmapSource? initialImage = null, bool horizontal = false)
     {
+        this.horizontal = horizontal;
+        if (horizontal)
+        {
+            scroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            scroll.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+        }
         selection = physicalRegion;
         this.capture = capture;
         this.finish = finish;
         this.settings = settings ?? new Settings();
         startAutomatically = this.settings.LongShotAutoScroll;
-        Title = "TapSnap · 正在截取长图";
+        Title = horizontal ? "TapSnap · 横向长截" : "TapSnap · 正在截取长图";
         Width = 360;
         Height = 500;
         MinWidth = 320;
@@ -223,7 +235,7 @@ internal sealed class LongShotWindow : Window
         scroll.SizeChanged += (_, _) => LayoutPreview();
         scroll.ScrollChanged += (_, e) =>
         {
-            if (e.ViewportWidthChange != 0)
+            if ((horizontal ? e.ViewportHeightChange : e.ViewportWidthChange) != 0)
                 LayoutPreview();
         };
 
@@ -258,7 +270,7 @@ internal sealed class LongShotWindow : Window
         root.Children.Add(previewHost);
 
         Content = root;
-        Status("在蓝框内向下滚动正文，按 Enter 完成");
+        Status($"在蓝框内{Forward}滚动正文，按 Enter 完成");
         UpdateSegmentBadge();
 
         SourceInitialized += (_, _) =>
@@ -276,10 +288,10 @@ internal sealed class LongShotWindow : Window
             {
                 frameOverlay = new LongShotFrameOverlay(selection);
                 frameOverlay.Show();
-                stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync());
+                stitcher = new ScrollStitcher(initialImage != null ? ToScrollFrame(initialImage) : ReadFrameSync(), horizontal);
                 lock (frameQueueLock) lastCapturedFrame = stitcher.FirstFrame;
                 UpdatePreview(ToBitmap(stitcher.Preview()), stitcher.Width, stitcher.Height);
-                input = new ScrollInput(
+                input = new ScrollInput(horizontal,
                     point =>
                     {
                         if (selection.Contains((int)point.X, (int)point.Y))
@@ -290,13 +302,13 @@ internal sealed class LongShotWindow : Window
                     {
                         if (auto && !OverPanel(point)) PauseAutomatic("检测到鼠标点击，自动滚动已暂停。");
                     })));
-                _ = Task.Run(() => RunCaptureLoopAsync(pipelineCts.Token));
+                captureWorker = Task.Run(() => RunCaptureLoopAsync(pipelineCts.Token));
                 _ = Task.Run(() => RunStitchLoopAsync(pipelineCts.Token));
                 timer.Start();
-                if (startAutomatically)
+                if (startAutomatically || horizontal)
                 {
                     var center = new WinPoint(selection.Left + selection.Width / 2.0, selection.Top + selection.Height / 2.0);
-                    _ = ResolveViewport(center, triggeredByUserScroll: false);
+                    initialViewportResolution = ResolveViewport(center, triggeredByUserScroll: false);
                 }
             }
             catch (Exception error)
@@ -382,7 +394,7 @@ internal sealed class LongShotWindow : Window
                 }
 
                 long lastActivity = Volatile.Read(ref lastScrollActivityTick);
-                if (!viewportReady && lastActivity == 0)
+                if (!horizontal && !viewportReady && lastActivity == 0)
                 {
                     await Task.Delay(40, token);
                     continue;
@@ -509,17 +521,17 @@ internal sealed class LongShotWindow : Window
                     dimensions.Text = $"{width:N0} × {height:N0}";
                 select.IsEnabled = false;
                 Status(viewport is { } vp && vp.Size != selection.Size
-                    ? "已锁定滚动区域，继续向下滚动，按 Enter 完成"
-                    : "拼接正常，继续向下滚动，结束时点击「完成」");
+                    ? $"已锁定滚动区域，继续{Forward}滚动，按 Enter 完成"
+                    : $"拼接正常，继续{Forward}滚动，结束时点击「完成」");
                 break;
             case ScrollAppendStatus.Reversed:
                 consecutiveMismatches = 0;
-                Status("检测到向上回滚，请回到下方继续向下滚动。", warning: true);
+                Status($"检测到{Backward}回滚，请回到上次位置继续{Forward}滚动。", warning: true);
                 break;
             case ScrollAppendStatus.Mismatch:
                 consecutiveMismatches++;
                 if (consecutiveMismatches >= 2 || queueEmpty)
-                    Status("未能匹配相邻画面。请稍微向上回滚；若页面有重复内容，可框选带有不同文字的正文。", warning: true);
+                    Status($"未能匹配相邻画面。请稍微{Backward}回滚；若页面有重复内容，可框选带有不同文字的正文。", warning: true);
                 break;
             case ScrollAppendStatus.LimitReached:
                 Status("已达到 6400 万像素上限，可以点击「完成」。");
@@ -562,12 +574,15 @@ internal sealed class LongShotWindow : Window
                     PauseAutomatic("检测到鼠标操作，自动滚动已暂停。");
                     return;
                 }
-                bool moved = await ScrollOnce();
+                bool moved;
+                inFlightScroll = ScrollOnce();
+                try { moved = await inFlightScroll; }
+                finally { inFlightScroll = null; }
                 if (finished || finalizing)
                     return;
                 if (!moved)
                 {
-                    PauseAutomatic("已暂停自动滚动，请手动向下滚动或点击「完成」。");
+                    PauseAutomatic($"已暂停自动滚动，请手动{Forward}滚动或点击「完成」。");
                     return;
                 }
                 var afterScroll = DateTimeOffset.UtcNow;
@@ -638,17 +653,17 @@ internal sealed class LongShotWindow : Window
                     {
                         pendingAutomaticFrame = false;
                         if (++stationaryFrames >= 3)
-                            PauseAutomatic(activeStitcher.AddedRows > 0
-                                ? "页面已到底部，可点击「完成」预览结果。"
-                                : "当前页面未能自动滚动，请直接手动向下滚动。");
+                            PauseAutomatic(activeStitcher.AddedPixels > 0
+                                ? "已到滚动区域末端，可点击「完成」预览结果。"
+                                : $"当前页面未能自动滚动，请直接手动{Forward}滚动。");
                     }
                     break;
                 case ScrollAppendStatus.Reversed:
-                    PauseAutomatic("检测到向上回滚，请回到下方继续向下滚动。", warning: true);
+                    PauseAutomatic($"检测到{Backward}回滚，请回到上次位置继续{Forward}滚动。", warning: true);
                     break;
                 case ScrollAppendStatus.Mismatch:
                     if (!pendingAutomaticFrame || DateTimeOffset.UtcNow >= nextAutoScroll)
-                        PauseAutomatic("未能匹配相邻画面，自动滚动已暂停。请稍微向上回滚，或框选特征更明显的正文。", warning: true);
+                        PauseAutomatic($"未能匹配相邻画面，自动滚动已暂停。请稍微{Backward}回滚，或框选特征更明显的正文。", warning: true);
                     break;
                 case ScrollAppendStatus.LimitReached:
                     PauseAutomatic("已达到 6400 万像素上限，可以点击「完成」。");
@@ -675,8 +690,8 @@ internal sealed class LongShotWindow : Window
             return;
         lastManualScrollUtc = DateTimeOffset.UtcNow;
         startAutomatically = false;
-        if (auto) PauseAutomatic("已切换为手动滚动，继续向下滚动即可。");
-        if (viewport is { } region && !region.Contains((int)point.X, (int)point.Y) && stitcher?.AddedRows > 0)
+        if (auto) PauseAutomatic($"已切换为手动滚动，继续{Forward}滚动即可。");
+        if (viewport is { } region && !region.Contains((int)point.X, (int)point.Y) && stitcher?.AddedPixels > 0)
         {
             Status("滚动目标已改变，正在保留现有长图。");
             Complete();
@@ -689,6 +704,7 @@ internal sealed class LongShotWindow : Window
     {
         resolving = true;
         attemptedResolution = true;
+        autoScroll.IsEnabled = false;
         try
         {
             Status("正在准备长截图…");
@@ -714,15 +730,14 @@ internal sealed class LongShotWindow : Window
         finally
         {
             resolving = false;
+            autoScroll.IsEnabled = !finalizing;
         }
     }
 
     private void UseOriginalSelection(bool allowAutoScroll)
     {
         target = null;
-        viewport = selection;
-        stitcher!.SetViewport(new PixelRect(0, 0, selection.Width, selection.Height));
-        viewportReady = true;
+        SetViewport(selection);
         LayoutPreview();
         timer.Start();
         if (allowAutoScroll)
@@ -733,7 +748,7 @@ internal sealed class LongShotWindow : Window
         else
         {
             frameSignal.Release();
-            Status("在蓝框内向下滚动正文，按 Enter 完成");
+            Status($"在蓝框内{Forward}滚动正文，按 Enter 完成");
         }
     }
 
@@ -746,7 +761,7 @@ internal sealed class LongShotWindow : Window
             for (int i = 0; current != null && i < 24; i++, current = walker.GetParent(current))
             {
                 if (!current.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) ||
-                    pattern is not ScrollPattern scrollPattern || !scrollPattern.Current.VerticallyScrollable)
+                    pattern is not ScrollPattern scrollPattern || !(horizontal ? scrollPattern.Current.HorizontallyScrollable : scrollPattern.Current.VerticallyScrollable))
                     continue;
 
                 var bounds = current.Current.BoundingRectangle;
@@ -762,7 +777,7 @@ internal sealed class LongShotWindow : Window
                         break;
                 }
                 rectangle = PixelRect.Intersect(selection, ExcludeIndependentScrollBar(current, rectangle));
-                if (rectangle.Width > 16 && rectangle.Height > 32)
+                if (ScrollStitcher.FitsViewport(rectangle.Width, rectangle.Height, horizontal))
                     return new ScrollTarget(rectangle, point);
             }
         }
@@ -772,20 +787,22 @@ internal sealed class LongShotWindow : Window
         return null;
     }
 
-    private static PixelRect ExcludeIndependentScrollBar(AutomationElement viewport, PixelRect bounds)
+    private PixelRect ExcludeIndependentScrollBar(AutomationElement viewport, PixelRect bounds)
     {
         var walker = TreeWalker.ControlViewWalker;
         var bar = walker.GetFirstChild(viewport);
         for (int i = 0; bar != null && i < 20; i++, bar = walker.GetNextSibling(bar))
         {
-            if (bar.Current.ControlType != ControlType.ScrollBar || bar.Current.Orientation != OrientationType.Vertical ||
+            if (bar.Current.ControlType != ControlType.ScrollBar || bar.Current.Orientation != (horizontal ? OrientationType.Horizontal : OrientationType.Vertical) ||
                 bar.Current.IsOffscreen)
                 continue;
             var area = bar.Current.BoundingRectangle;
             if (area.IsEmpty)
                 continue;
             var strip = PixelRect.Intersect(bounds, PixelBounds(area));
-            if (strip.Height < bounds.Height * 0.6 || strip.Width < 1 || strip.Width > bounds.Width / 4)
+            if (horizontal
+                ? strip.Width < bounds.Width * 0.6 || strip.Height < 1 || strip.Height > bounds.Height / 4
+                : strip.Height < bounds.Height * 0.6 || strip.Width < 1 || strip.Width > bounds.Width / 4)
                 continue;
 
             var child = walker.GetFirstChild(viewport);
@@ -799,6 +816,14 @@ internal sealed class LongShotWindow : Window
                 var content = PixelRect.Intersect(bounds, PixelBounds(childBounds));
                 if (content.Width < bounds.Width * 0.6 || content.Height < bounds.Height * 0.6)
                     continue;
+                if (horizontal)
+                {
+                    if (strip.Bottom >= bounds.Bottom - 3 && content.Bottom <= strip.Top)
+                        return PixelRect.FromLTRB(bounds.Left, bounds.Top, bounds.Right, strip.Top);
+                    if (strip.Top <= bounds.Top + 3 && content.Top >= strip.Bottom)
+                        return PixelRect.FromLTRB(bounds.Left, strip.Bottom, bounds.Right, bounds.Bottom);
+                    continue;
+                }
                 if (strip.Right >= bounds.Right - 3 && content.Right <= strip.Left)
                     return PixelRect.FromLTRB(bounds.Left, bounds.Top, strip.Left, bounds.Bottom);
                 if (strip.Left <= bounds.Left + 3 && content.Left >= strip.Right)
@@ -814,7 +839,7 @@ internal sealed class LongShotWindow : Window
 
     private async void SelectViewport()
     {
-        if (finished || processing || resolving || pickingViewport || stitcher == null || stitcher.AddedRows > 0)
+        if (finished || processing || resolving || pickingViewport || stitcher == null || stitcher.AddedPixels > 0)
             return;
         pickingViewport = true;
         bool hadViewport = viewportReady;
@@ -823,7 +848,7 @@ internal sealed class LongShotWindow : Window
         timer.Stop();
         await stitchGate.WaitAsync();
         stitchGate.Release();
-        if (finished || finalizing || stitcher == null || stitcher.AddedRows > 0)
+        if (finished || finalizing || stitcher == null || stitcher.AddedPixels > 0)
         {
             pickingViewport = false;
             viewportReady = hadViewport;
@@ -831,7 +856,7 @@ internal sealed class LongShotWindow : Window
         }
         ClearBufferedFrames();
         Status("请在原选区内框选会滚动的部分，按回车确认。");
-        var dialog = new ScrollViewportPicker(ToBitmap(stitcher.FirstFrame), selection, settings.SelectionBorder) { Owner = this };
+        var dialog = new ScrollViewportPicker(ToBitmap(stitcher.FirstFrame), selection, settings.SelectionBorder, horizontal) { Owner = this };
         bool? accepted;
         try { accepted = dialog.ShowDialog(); }
         finally { pickingViewport = false; }
@@ -848,16 +873,21 @@ internal sealed class LongShotWindow : Window
             frameSignal.Release();
         }
         else
-            Status("在蓝框内向下滚动正文，按 Enter 完成");
+            Status($"在蓝框内{Forward}滚动正文，按 Enter 完成");
     }
 
-    private void ConfigureViewport(PixelRect region, bool allowAutoScroll)
+    private void SetViewport(PixelRect region)
     {
         var part = region;
         part.Offset(-selection.X, -selection.Y);
         stitcher!.SetViewport(part);
         viewport = region;
         viewportReady = true;
+    }
+
+    private void ConfigureViewport(PixelRect region, bool allowAutoScroll)
+    {
+        SetViewport(region);
         LayoutPreview();
         timer.Start();
         if (allowAutoScroll)
@@ -868,7 +898,7 @@ internal sealed class LongShotWindow : Window
         else
         {
             frameSignal.Release();
-            Status("在蓝框内向下滚动正文，按 Enter 完成");
+            Status($"在蓝框内{Forward}滚动正文，按 Enter 完成");
         }
     }
 
@@ -876,7 +906,7 @@ internal sealed class LongShotWindow : Window
     {
         if (auto)
         {
-            PauseAutomatic("自动滚动已暂停，仍可手动向下滚动。");
+            PauseAutomatic($"自动滚动已暂停，仍可手动{Forward}滚动。");
             return;
         }
         if (viewport == null)
@@ -892,7 +922,7 @@ internal sealed class LongShotWindow : Window
         pendingAutomaticFrame = false;
         nextAutoScroll = DateTimeOffset.UtcNow.AddMilliseconds(200);
         autoScroll.Content = "暂停滚动";
-        Status("正在自动向下滚动… 随时滚动滚轮或点击可接管");
+        Status($"正在自动{Forward}滚动… 随时滚动滚轮或点击可接管");
         timer.Start();
     }
 
@@ -908,13 +938,14 @@ internal sealed class LongShotWindow : Window
             _ => settings.LongShotStepPixels
         };
         double overlap = double.IsFinite(settings.LongShotOverlap) ? Math.Clamp(settings.LongShotOverlap, 0.35, 0.9) : 0.4;
-        double scrollPixels = Math.Clamp(desired, 40, Math.Max(40, Math.Floor(region.Height * (1 - overlap))));
+        int length = horizontal ? region.Width : region.Height;
+        double scrollPixels = Math.Clamp(desired, 40, Math.Max(40, Math.Floor(length * (1 - overlap))));
         var point = target?.Point ?? new WinPoint(region.Left + region.Width / 2.0, region.Top + region.Height / 2.0);
         if (target != null)
         {
             try
             {
-                bool ok = await Task.Run(() => MoveScrollPattern(point, scrollPixels / region.Height)).WaitAsync(TimeSpan.FromMilliseconds(900));
+                bool ok = await Task.Run(() => MoveScrollPattern(point, scrollPixels / length)).WaitAsync(TimeSpan.FromMilliseconds(900));
                 if (ok) return true;
             }
             catch (TimeoutException) { }
@@ -954,8 +985,8 @@ internal sealed class LongShotWindow : Window
             {
                 Mouse = new Native.MouseInput
                 {
-                    Flags = 0x0800, // MOUSEEVENTF_WHEEL
-                    MouseData = -wheelDelta,
+                    Flags = horizontal ? 0x1000u : 0x0800u, // MOUSEEVENTF_HWHEEL / MOUSEEVENTF_WHEEL
+                    MouseData = horizontal ? wheelDelta : -wheelDelta,
                     ExtraInfo = ScrollInput.AutomaticExtraInfo
                 }
             }
@@ -963,7 +994,7 @@ internal sealed class LongShotWindow : Window
         return Native.SendInput(1, [wheelInput], Marshal.SizeOf<Native.Input>()) == 1;
     }
 
-    private static bool MoveScrollPattern(WinPoint point, double fraction)
+    private bool MoveScrollPattern(WinPoint point, double fraction)
     {
         try
         {
@@ -972,20 +1003,23 @@ internal sealed class LongShotWindow : Window
             for (int i = 0; current != null && i < 24; i++, current = walker.GetParent(current))
             {
                 if (!current.TryGetCurrentPattern(ScrollPattern.Pattern, out var pattern) ||
-                    pattern is not ScrollPattern scroll || !scroll.Current.VerticallyScrollable)
+                    pattern is not ScrollPattern scroll || !(horizontal ? scroll.Current.HorizontallyScrollable : scroll.Current.VerticallyScrollable))
                     continue;
 
                 var info = scroll.Current;
-                if (info.VerticalScrollPercent >= 99.9)
-                    return false;
-                double viewportPercent = info.VerticalViewSize;
+                double position = horizontal ? info.HorizontalScrollPercent : info.VerticalScrollPercent;
+                if (position >= 99.9)
+                    return true; // Stay on this viewport; stationary frames signal completion.
+                double viewportPercent = horizontal ? info.HorizontalViewSize : info.VerticalViewSize;
                 if (viewportPercent <= 0 || viewportPercent >= 100)
                 {
-                    scroll.Scroll(ScrollAmount.NoAmount, ScrollAmount.SmallIncrement);
+                    scroll.Scroll(horizontal ? ScrollAmount.SmallIncrement : ScrollAmount.NoAmount,
+                        horizontal ? ScrollAmount.NoAmount : ScrollAmount.SmallIncrement);
                     return true;
                 }
                 double percentage = 100 * viewportPercent * fraction / (100 - viewportPercent);
-                scroll.SetScrollPercent(ScrollPattern.NoScroll, Math.Min(100, info.VerticalScrollPercent + percentage));
+                double next = Math.Min(100, position + percentage);
+                scroll.SetScrollPercent(horizontal ? next : ScrollPattern.NoScroll, horizontal ? ScrollPattern.NoScroll : next);
                 return true;
             }
         }
@@ -1019,17 +1053,35 @@ internal sealed class LongShotWindow : Window
     {
         if (stitcher == null || finished || finalizing)
             return;
+        var scrollAtFinish = inFlightScroll;
         finalizing = true;
         stopCapture = true;
         timer.Stop();
         PauseAutomatic("正在生成长图…");
         complete.IsEnabled = false;
+        var activeStitcher = stitcher;
+
+        if (horizontal)
+        {
+            autoScroll.IsEnabled = select.IsEnabled = false;
+            if (scrollAtFinish != null)
+            {
+                try { await scrollAtFinish; }
+                catch { /* The latest frame can still contain the last successful scroll. */ }
+            }
+            // Retain in-flight frames and allow the final input to reach the compositor.
+            await Task.WhenAll(captureWorker, initialViewportResolution ?? Task.CompletedTask, Task.Delay(150));
+        }
 
         await stitchGate.WaitAsync();
         try
         {
             if (finished || stitcher == null) return;
-            // Drain any remaining buffered frames captured right before Complete so the last scroll isn't lost.
+            if (horizontal && !viewportReady)
+            {
+                // A UIA lookup finishing after Complete records the target but skips normal session setup.
+                SetViewport(target?.Bounds ?? selection);
+            }
             if (viewportReady)
             {
                 var remainingFrames = new List<ScrollFrame>();
@@ -1040,7 +1092,6 @@ internal sealed class LongShotWindow : Window
                 }
                 if (remainingFrames.Count > 0)
                 {
-                    var activeStitcher = stitcher;
                     await Task.Run(() =>
                     {
                         foreach (var frame in remainingFrames)
@@ -1049,13 +1100,42 @@ internal sealed class LongShotWindow : Window
                     });
                 }
             }
+            if (horizontal && !finished)
+            {
+                // Capture on the UI thread so overlapping controls can be hidden and restored.
+                var latest = ReadFrameSync();
+                var outcome = await Task.Run(() => activeStitcher.Append(latest));
+                if (activeStitcher.AddedPixels == 0 && outcome is ScrollAppendStatus.Mismatch or ScrollAppendStatus.Reversed)
+                {
+                    ResumeHorizontalCapture(outcome == ScrollAppendStatus.Reversed
+                        ? "检测到向左回滚，请回到起点后继续向右滚动。"
+                        : "末帧与首屏未能匹配，请向左回滚到有重叠内容的位置，再继续向右滚动。");
+                    return;
+                }
+            }
             if (!finished)
                 FinishImage();
+        }
+        catch (Exception error) when (horizontal)
+        {
+            ResumeHorizontalCapture($"无法完成横向长截：{error.Message}");
         }
         finally
         {
             stitchGate.Release();
         }
+    }
+
+    private void ResumeHorizontalCapture(string message)
+    {
+        if (finished) return;
+        finalizing = false;
+        stopCapture = false;
+        autoScroll.IsEnabled = complete.IsEnabled = true;
+        select.IsEnabled = stitcher?.AddedPixels == 0;
+        captureWorker = Task.Run(() => RunCaptureLoopAsync(pipelineCts.Token));
+        Status(message, warning: true);
+        timer.Start();
     }
 
     private void FinishImage()
@@ -1070,7 +1150,8 @@ internal sealed class LongShotWindow : Window
         }
         catch (Exception error)
         {
-            if (!finished)
+            if (horizontal) ResumeHorizontalCapture($"无法生成长图：{error.Message}");
+            else if (!finished)
             {
                 finalizing = false;
                 complete.IsEnabled = true;
@@ -1141,21 +1222,27 @@ internal sealed class LongShotWindow : Window
     private void LayoutPreview()
     {
         if (image.Source is not BitmapSource value || stitcher == null) return;
-        double available = scroll.ViewportWidth > 1
-            ? scroll.ViewportWidth
-            : Math.Max(0, scroll.ActualWidth - (scroll.ComputedVerticalScrollBarVisibility == Visibility.Visible ? SystemParameters.VerticalScrollBarWidth : 0));
+        double available = horizontal ? scroll.ViewportHeight : scroll.ViewportWidth;
         if (available <= 1) return;
-        image.Width = Math.Max(1, available - 1);
-        image.Height = image.Width * value.PixelHeight / Math.Max(1, value.PixelWidth);
+        if (horizontal)
+        {
+            image.Height = Math.Max(1, available - 1);
+            image.Width = image.Height * value.PixelWidth / value.PixelHeight;
+        }
+        else
+        {
+            image.Width = Math.Max(1, available - 1);
+            image.Height = image.Width * value.PixelHeight / value.PixelWidth;
+        }
         imageLayer.Width = image.Width;
         imageLayer.Height = image.Height;
         if (viewport is not { } view) return;
 
-        double scale = image.Width / stitcher.Width;
+        double scale = horizontal ? image.Height / selection.Height : image.Width / selection.Width;
         liveViewport.Width = view.Width * scale;
         liveViewport.Height = view.Height * scale;
-        liveViewport.Margin = new Thickness((view.X - selection.X) * scale,
-            (view.Y - selection.Y + stitcher.AddedRows) * scale, 0, 0);
+        liveViewport.Margin = new Thickness((view.X - selection.X + (horizontal ? stitcher.AddedPixels : 0)) * scale,
+            (view.Y - selection.Y + (horizontal ? 0 : stitcher.AddedPixels)) * scale, 0, 0);
         liveViewport.HorizontalAlignment = HorizontalAlignment.Left;
         liveViewport.VerticalAlignment = VerticalAlignment.Top;
         liveViewport.Visibility = Visibility.Visible;
@@ -1163,12 +1250,12 @@ internal sealed class LongShotWindow : Window
 
     private void UpdatePreview(BitmapSource bitmap, int width, int height)
     {
-        bool atBottom = scroll.ScrollableHeight - scroll.VerticalOffset < 3;
+        bool atEnd = horizontal ? scroll.ScrollableWidth - scroll.HorizontalOffset < 3 : scroll.ScrollableHeight - scroll.VerticalOffset < 3;
         image.Source = bitmap;
         dimensions.Text = $"{width:N0} × {height:N0}";
         LayoutPreview();
-        if (atBottom && stitcher?.AddedRows > 0)
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(scroll.ScrollToBottom));
+        if (atEnd && stitcher?.AddedPixels > 0)
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, (Action)(horizontal ? scroll.ScrollToRightEnd : scroll.ScrollToBottom));
     }
 
     private void UpdateSegmentBadge()

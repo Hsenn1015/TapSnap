@@ -20,6 +20,8 @@ TestFixedRegions(new Rectangle(width - body.Width, body.Top, body.Width, body.He
 TestRejectedFrames();
 TestFloatingButton();
 TestRepeatingRows();
+TestHorizontalCapture(false);
+TestHorizontalCapture(true);
 Console.WriteLine("Long screenshot pixel checks passed.");
 
 void TestFixedRegions(Rectangle viewport)
@@ -124,9 +126,82 @@ void TestRepeatingRows()
             "Ambiguous list rows produced a duplicate or a hole.");
         Require(stitcher.Append(View(0, true)) == ScrollAppendStatus.Reversed, "Reverse motion in a repeated list was stitched.");
     }
+    var horizontal = new ScrollStitcher(View(0, true).Transpose(), horizontal: true);
+    Require(horizontal.Append(View(period, true).Transpose()) == ScrollAppendStatus.Added,
+        "A full repeat period should still match the unique column labels.");
+    var expectedWide = View(period, true).Transpose();
+    var wide = horizontal.Render();
+    Require(wide.Width == h + period && wide.Height == w &&
+        wide.Crop(new Rectangle(period, 0, h, w)).Pixels.AsSpan().SequenceEqual(expectedWide.Pixels),
+        "Repeated columns were duplicated or skipped.");
+    var preview = horizontal.Preview();
+    Require(preview.Height == 880 && preview.Width < wide.Width, "The horizontal preview must downsample across the capture axis.");
+    for (int y = 0; y < preview.Height; y++)
+        for (int x = 0; x < preview.Width; x++)
+        {
+            int originalX = x * wide.Width / preview.Width;
+            int originalY = y * wide.Height / preview.Height;
+            Require(preview.Pixels.AsSpan(y * preview.Stride + x * 4, 4).SequenceEqual(
+                wide.Pixels.AsSpan(originalY * wide.Stride + originalX * 4, 4)), "Scaled preview lost its native orientation.");
+        }
+    var identicalColumns = new ScrollStitcher(View(0, false).Transpose(), horizontal: true);
+    Require(identicalColumns.Append(View(11, false).Transpose()) == ScrollAppendStatus.Mismatch,
+        "Ambiguous column offsets must not change the output.");
     var identicalRows = new ScrollStitcher(View(0, false));
     Require(identicalRows.Append(View(11, false)) == ScrollAppendStatus.Mismatch,
         "A scroll with multiple equally valid alignments should leave the result untouched.");
+}
+
+// Use original screen coordinates throughout, including off-center scrollable cells and frozen columns.
+void TestHorizontalCapture(bool pickViewport)
+{
+    const int w = 215, h = 116, last = 101, left = 17, right = 12;
+    int top = pickViewport ? 8 : 0, bottom = pickViewport ? 15 : 0;
+    var view = Rectangle.FromLTRB(left, top, w - right, h - bottom);
+    byte[] sheet = new byte[(view.Width + last) * view.Height * 4];
+    new Random(5431).NextBytes(sheet);
+    var sheetFrame = new ScrollFrame(view.Width + last, view.Height, sheet);
+
+    ScrollFrame CaptureAt(int offset)
+    {
+        var frame = new ScrollFrame(w, h, new byte[w * h * 4]);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                var dest = frame.Pixels.AsSpan(y * frame.Stride + x * 4, 4);
+                if (view.Contains(x, y))
+                    sheet.AsSpan((y - top) * sheetFrame.Stride + (x - left + offset) * 4, 4).CopyTo(dest);
+                else
+                    dest.Fill(x < left ? (byte)113 : x >= view.Right ? (byte)39 : (byte)82);
+            }
+        return frame;
+    }
+
+    var original = CaptureAt(0);
+    var stitcher = new ScrollStitcher(original, horizontal: true);
+    if (pickViewport) stitcher.SetViewport(view);
+    Require(stitcher.FirstFrame == original && stitcher.Render() == original, "First horizontal capture must stay upright.");
+    Require(stitcher.Append(CaptureAt(43)) == ScrollAppendStatus.Added, "First rightward scroll did not match.");
+    Require(stitcher.Append(CaptureAt(43)) == ScrollAppendStatus.Unchanged, "A repeated frame added columns.");
+    Require(stitcher.Append(CaptureAt(0)) == ScrollAppendStatus.Reversed, "Leftward scroll was accepted.");
+    Require(stitcher.Append(CaptureAt(last)) == ScrollAppendStatus.Added, "Could not resume rightward scrolling.");
+    var wide = stitcher.Render();
+    Require(wide.Width == w + last && wide.Height == h, "Wrong dimensions for horizontal output.");
+    Require(stitcher.Preview().Pixels.AsSpan().SequenceEqual(wide.Pixels), "Preview must show the upright image.");
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < wide.Width; x++)
+        {
+            var pixel = wide.Pixels.AsSpan(y * wide.Stride + x * 4, 4);
+            if (y >= top && y < view.Bottom && x >= left && x < view.Right + last)
+                Require(pixel.SequenceEqual(sheet.AsSpan((y - top) * sheetFrame.Stride + (x - left) * 4, 4)),
+                    $"Incorrect or repeated cell at {x}, {y}.");
+            else
+            {
+                byte fixedValue = x < left ? (byte)113 : x >= view.Right + last ? (byte)39
+                    : x < view.Right ? (byte)82 : (byte)255;
+                Require(pixel.IndexOfAnyExcept(fixedValue) < 0, $"Duplicated or shifted fixed column at {x}, {y}.");
+            }
+        }
 }
 
 ScrollFrame Capture(Rectangle viewport, int offset)

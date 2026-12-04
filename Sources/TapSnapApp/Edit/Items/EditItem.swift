@@ -248,8 +248,11 @@ final class EditDocument {
     }
 
     var outputTopLeft: CGPoint? {
+        outputTopLeft(for: outputPixelBounds)
+    }
+
+    func outputTopLeft(for crop: CGRect) -> CGPoint? {
         guard let sourceTopLeft else { return nil }
-        let crop = outputPixelBounds
         return CGPoint(x: sourceTopLeft.x + crop.minX / scale, y: sourceTopLeft.y + crop.minY / scale)
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import TapSnapCore
 import SwiftUI
 import TapSnapImageIO
 import TapSnapScreen
@@ -7,6 +8,21 @@ import TapSnapSystem
 import TapSnapTheme
 import TapSnapToast
 import UniformTypeIdentifiers
+
+private extension LongShotDirection {
+    func length(of size: CGSize) -> CGFloat { self == .right ? size.width : size.height }
+    func position(of point: CGPoint) -> CGFloat { self == .right ? point.x : point.y }
+
+    func slice(_ rect: CGRect, from start: CGFloat, to end: CGFloat) -> CGRect {
+        if self == .right {
+            return CGRect(x: rect.minX + start, y: rect.minY, width: end - start, height: rect.height)
+        }
+        return CGRect(x: rect.minX, y: rect.minY + start, width: rect.width, height: end - start)
+    }
+
+    var scrollSymbol: String { self == .right ? "arrow.right.circle" : "arrow.down.circle" }
+    var fitLabel: String { self == .right ? "适合高度" : "适合宽度" }
+}
 
 /// 液态玻璃长截图工作台：实时拼接悬浮窗 + 结果预览（首尾快捷裁切、右侧迷你小地图、原生拖出发送与居中玻璃浮岛操作栏）。
 final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
@@ -20,9 +36,9 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
 
     var windowNumber: Int? { window?.windowNumber }
 
-    /// 返回当前首尾裁切后的归一化纵向保留区间（0...1），未裁切时为 `0...1`。
-    var verticalCropFraction: ClosedRange<CGFloat> {
-        content?.preview.verticalCropFraction ?? (0...1)
+    /// 返回当前首尾裁切后的沿滚动方向的归一化保留区间（0...1），未裁切时为 `0...1`。
+    var cropFraction: ClosedRange<CGFloat> {
+        content?.preview.cropFraction ?? (0...1)
     }
 
     func isUnderPointer(at point: CGPoint, desktopTop: CGFloat) -> Bool {
@@ -33,6 +49,7 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
     func showLive(
         on screen: ScreenDescriptor,
         avoiding avoid: CGRect?,
+        direction: LongShotDirection = .down,
         theme: Theme? = nil,
         onFinish: @escaping () -> Void,
         onCancel: @escaping () -> Void,
@@ -54,15 +71,15 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
             buttons.append(makePillButton("滚动区域…", symbol: "viewfinder", tone: .subtle, action: onSelectScrollRegion))
         }
         if let onToggleAutomaticScroll {
-            buttons.append(makePillButton("自动滚动", symbol: "arrow.down.circle", tone: .subtle, action: onToggleAutomaticScroll))
+            buttons.append(makePillButton("自动滚动", symbol: direction.scrollSymbol, tone: .subtle, action: onToggleAutomaticScroll))
         }
         let finishButton = makePillButton("完成", symbol: "checkmark", tone: .accent, action: onFinish)
         finishButton.keyEquivalent = "\r"
         finishButton.keyEquivalentModifierMask = []
         buttons.append(finishButton)
 
-        let view = LongShotPreviewContentView(live: true, isDark: isDark, buttons: buttons)
-        view.status.stringValue = "在选区内缓慢向下滚动，结束时点「完成」"
+        let view = LongShotPreviewContentView(live: true, direction: direction, isDark: isDark, buttons: buttons)
+        view.status.stringValue = "在选区内缓慢向\(direction == .right ? "右" : "下")滚动，结束时点「完成」"
         let window = makeWindow(size: NSSize(width: 430, height: 470), live: true)
         window.title = "正在截取长图"
         install(view, in: window)
@@ -70,9 +87,9 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
         window.orderFrontRegardless()
     }
 
-    func update(image: CGImage, viewportHeight: CGFloat) {
+    func update(image: CGImage, viewportLength: CGFloat) {
         guard let content else { return }
-        content.updateLiveFrame(image: image, viewportHeight: viewportHeight, followBottomIfAtEnd: isLive)
+        content.updateLiveFrame(image: image, viewportLength: viewportLength, followIfAtEnd: isLive)
     }
 
     func updateStatus(_ message: String, isWarning: Bool = false) {
@@ -81,9 +98,9 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
     }
 
     func setAutomaticScroll(_ active: Bool) {
-        guard let btn = content?.buttons.first(where: { ["自动滚动", "暂停滚动"].contains($0.title) }) else { return }
+        guard let content, let btn = content.buttons.first(where: { ["自动滚动", "暂停滚动"].contains($0.title) }) else { return }
         btn.updateContent(title: active ? "暂停滚动" : "自动滚动",
-                          symbol: active ? "pause.circle" : "arrow.down.circle")
+                          symbol: active ? "pause.circle" : content.direction.scrollSymbol)
     }
 
     func setFinishing() {
@@ -107,6 +124,7 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
 
     func showResult(
         _ image: CGImage,
+        direction: LongShotDirection = .down,
         actions: [(title: String, handler: () -> Void)],
         theme: Theme? = nil,
         privacyEditor: EditController? = nil,
@@ -169,18 +187,23 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
 
         let view = LongShotPreviewContentView(
             live: false,
+            direction: direction,
             isDark: isDark,
             buttons: orderedButtons,
             outputButtons: outputButtons,
             dragImageProvider: dragImageProvider ?? { [weak self] in
-                guard let self else { return image }
-                return Self.cropVertically(image, fraction: self.verticalCropFraction)
+                guard let self else { return nil }
+                if let privacyEditor {
+                    guard let rendered = privacyEditor.renderedImage() else { return nil }
+                    return Self.crop(rendered, direction: direction, fraction: self.cropFraction)
+                }
+                return Self.crop(image, direction: direction, fraction: self.cropFraction)
             }
         )
         view.preview.image = image
         if let privacyEditor { view.installPrivacy(privacyEditor) }
         view.updateDimensionInfo()
-        view.status.stringValue = "可开启「首尾裁切」去页眉页脚，或按住「拖出发送」直发"
+        view.status.stringValue = "可开启「首尾裁切」裁掉两端，或按住「拖出发送」直发"
 
         let window = makeWindow(size: NSSize(width: 740, height: 720), live: false)
         window.title = "长截图预览"
@@ -200,16 +223,18 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
         showExisting()
     }
 
-    static func retainedRows(_ height: Int, fraction: ClosedRange<CGFloat>) -> Range<Int> {
-        let top = min(height - 1, max(0, Int((CGFloat(height) * fraction.lowerBound).rounded())))
-        let end = min(height, max(top + 1, Int((CGFloat(height) * fraction.upperBound).rounded())))
-        return top..<end
+    static func croppedBounds(_ bounds: CGRect, direction: LongShotDirection, fraction: ClosedRange<CGFloat>) -> CGRect {
+        let length = direction.length(of: bounds.size)
+        let start = min(length - 1, max(0, (length * fraction.lowerBound).rounded()))
+        let end = min(length, max(start + 1, (length * fraction.upperBound).rounded()))
+        return direction.slice(bounds, from: start, to: end)
     }
 
-    static func cropVertically(_ image: CGImage, fraction: ClosedRange<CGFloat>) -> CGImage {
-        let rows = retainedRows(image.height, fraction: fraction)
-        guard rows.count != image.height else { return image }
-        return image.cropping(to: CGRect(x: 0, y: rows.lowerBound, width: image.width, height: rows.count)) ?? image
+    static func crop(_ image: CGImage, direction: LongShotDirection, fraction: ClosedRange<CGFloat>) -> CGImage {
+        let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let crop = croppedBounds(bounds, direction: direction, fraction: fraction)
+        guard crop != bounds else { return image }
+        return image.cropping(to: crop) ?? image
     }
 
     func close() {
@@ -351,6 +376,7 @@ private final class LongShotPreviewContentView: NSView {
     private let dragOutChip: LiquidGlassDragOutChip
     private let minimap: LongShotMinimapView
     private let live: Bool
+    let direction: LongShotDirection
     private let isDark: Bool
     private var privacyBar: NSView?
     private var privacyControl: NSView?
@@ -363,12 +389,14 @@ private final class LongShotPreviewContentView: NSView {
 
     init(
         live: Bool,
+        direction: LongShotDirection,
         isDark: Bool,
         buttons: [LiquidGlassPillButton],
         outputButtons: [LiquidGlassPillButton] = [],
         dragImageProvider: (() -> CGImage?)? = nil
     ) {
         self.live = live
+        self.direction = direction
         self.isDark = isDark
         self.buttons = buttons
         self.outputButtons = outputButtons
@@ -377,7 +405,7 @@ private final class LongShotPreviewContentView: NSView {
         self.topControlsIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: nil)
         self.bottomDockIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: nil)
         self.dragOutChip = LiquidGlassDragOutChip(title: "拖出发送", isDark: isDark)
-        self.minimap = LongShotMinimapView(isDark: isDark)
+        self.minimap = LongShotMinimapView(isDark: isDark, direction: direction)
         self.cropToggleButton = LiquidGlassPillButton(title: "首尾裁切", target: nil, action: nil)
         super.init(frame: .zero)
 
@@ -391,6 +419,8 @@ private final class LongShotPreviewContentView: NSView {
         status.maximumNumberOfLines = 2
         status.lineBreakMode = .byTruncatingTail
 
+        preview.direction = direction
+        mode.setLabel(direction.fitLabel, forSegment: 0)
         mode.selectedSegment = 0
         mode.segmentStyle = .capsule
         mode.controlSize = .small
@@ -402,12 +432,13 @@ private final class LongShotPreviewContentView: NSView {
         cropToggleButton.action = #selector(toggleQuickCrop)
         cropToggleButton.configure(title: "首尾裁切", symbol: "crop", tone: .ghost,
                                    isDark: isDark, height: 24, horizontalPadding: 8)
-        cropToggleButton.toolTip = "开启后可直接拖动长图顶部与底部裁剪条去除多余页眉页脚"
+        cropToggleButton.toolTip = direction == .right ? "拖动长图左、右两端的裁剪条" : "拖动长图顶部与底部的裁剪条"
         cropToggleButton.isHidden = live
         if !live {
+            trimBlankButton.title = trimTitle
             trimBlankButton.controlSize = .small
             trimBlankButton.target = self
-            trimBlankButton.action = #selector(trimBottomMargin)
+            trimBlankButton.action = #selector(trimTrailingMargin)
             addSubview(trimBlankButton)
         }
 
@@ -437,15 +468,13 @@ private final class LongShotPreviewContentView: NSView {
         minimap.isHidden = live
         minimap.onJumpToFraction = { [weak self] fraction in
             guard let self else { return }
-            let maxY = max(0, preview.frame.height - scroll.contentSize.height)
-            scroll.contentView.scroll(to: CGPoint(x: scroll.contentView.bounds.minX, y: maxY * fraction))
-            scroll.reflectScrolledClipView(scroll.contentView)
+            scrollAlongAxis(to: scrollableLength * fraction)
             updateMinimap()
         }
 
         dragOutChip.isHidden = live || dragImageProvider == nil
-        dragOutChip.payloadProvider = { [weak self] in
-            guard let self, let cgImage = dragImageProvider?() ?? self.preview.image else { return nil }
+        dragOutChip.payloadProvider = {
+            guard let cgImage = dragImageProvider?() else { return nil }
             let previewThumb = NSImage(cgImage: cgImage, size: CGSize(width: 48, height: 64))
             return LiquidGlassDragOutChip.DragPayload(
                 fileType: .png,
@@ -481,10 +510,10 @@ private final class LongShotPreviewContentView: NSView {
         if let scrollObserver { NotificationCenter.default.removeObserver(scrollObserver) }
     }
 
-    func updateLiveFrame(image: CGImage, viewportHeight: CGFloat, followBottomIfAtEnd: Bool) {
-        let followBottom = followBottomIfAtEnd && isAtBottom
+    func updateLiveFrame(image: CGImage, viewportLength: CGFloat, followIfAtEnd: Bool) {
+        let followEnd = followIfAtEnd && (preview.image == nil || scrollableLength - scrollOffset < 8)
         preview.image = image
-        preview.highlightHeight = viewportHeight
+        preview.highlightLength = viewportLength
         updateDimensionInfo()
         // 避免每帧触发全窗口 layoutSubtreeIfNeeded() 重排毛玻璃浮岛，只轻量化更新尺寸徽章和滚动画布高度。
         let sidePad: CGFloat = 12
@@ -494,7 +523,7 @@ private final class LongShotPreviewContentView: NSView {
             info.frame = CGRect(x: 11, y: 5, width: badgeW - 22, height: 16)
         }
         layoutImage()
-        if followBottom { scrollToBottom() }
+        if followEnd { scrollAlongAxis(to: scrollableLength) }
         preview.setNeedsDisplay(scroll.documentVisibleRect)
     }
 
@@ -503,27 +532,24 @@ private final class LongShotPreviewContentView: NSView {
             info.stringValue = "等待第一帧"
             return
         }
-        let frac = preview.verticalCropFraction
-        let croppedH = LongShotPreviewPanel.retainedRows(image.height, fraction: frac).count
-        if croppedH < image.height {
-            info.stringValue = "\(image.width) × \(croppedH) 像素（已裁切）"
-        } else {
-            info.stringValue = "\(image.width) × \(image.height) 像素"
-        }
+        let original = CGRect(x: 0, y: 0, width: image.width, height: image.height)
+        let cropped = LongShotPreviewPanel.croppedBounds(original, direction: direction, fraction: preview.cropFraction)
+        info.stringValue = "\(Int(cropped.width)) × \(Int(cropped.height)) 像素" + (cropped != original ? "（已裁切）" : "")
     }
 
     func updateMinimap() {
         guard !live, let image = preview.image else { return }
-        let docH = max(1, preview.frame.height)
-        let viewH = scroll.contentSize.height
-        let showMap = docH > viewH * 1.15 && bounds.width >= 500
+        let docLength = max(1, direction.length(of: preview.frame.size))
+        let viewLength = direction.length(of: scroll.contentSize)
+        let showMap = docLength > viewLength * 1.15 && bounds.width >= 500
         minimap.isHidden = !showMap
         guard showMap else { return }
         minimap.image = image
-        let visibleStart = max(0, min(1, scroll.contentView.bounds.minY / docH))
-        let visibleSpan = max(0.06, min(1, viewH / docH))
-        minimap.viewportRange = visibleStart...min(1, visibleStart + visibleSpan)
-        minimap.cropRange = preview.verticalCropFraction
+        minimap.maskedPixels = privacyEditor?.document.privacyPixelBounds ?? []
+        let start = max(0, min(1, scrollOffset / docLength))
+        let span = max(0.06, min(1, viewLength / docLength))
+        minimap.viewportRange = start...min(1, start + span)
+        minimap.cropRange = preview.cropFraction
     }
 
     func installPrivacy(_ editor: EditController) {
@@ -544,6 +570,7 @@ private final class LongShotPreviewContentView: NSView {
         }
         editChanges = editor.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in
             self?.preview.refreshEditor()
+            self?.updateMinimap()
         }
     }
 
@@ -559,18 +586,22 @@ private final class LongShotPreviewContentView: NSView {
         preview.refreshEditor()
     }
 
-    var isAtBottom: Bool {
-        preview.image == nil || preview.frame.maxY - scroll.contentView.bounds.maxY < 8
+    private var scrollOffset: CGFloat { direction.position(of: scroll.contentView.bounds.origin) }
+    private var scrollableLength: CGFloat {
+        max(0, direction.length(of: preview.frame.size) - direction.length(of: scroll.contentSize))
     }
+    private var trimTitle: String { direction == .right ? "去除右侧留白" : "去除底部留白" }
 
-    func scrollToBottom() {
-        scroll.contentView.scroll(to: CGPoint(x: 0, y: max(0, preview.frame.height - scroll.contentSize.height)))
+    private func scrollAlongAxis(to offset: CGFloat) {
+        var point = scroll.contentView.bounds.origin
+        if direction == .right { point.x = offset } else { point.y = offset }
+        scroll.contentView.scroll(to: point)
         scroll.reflectScrolledClipView(scroll.contentView)
     }
 
     @objc private func toggleQuickCrop() {
         cropBeforeTrim = nil
-        trimBlankButton.title = "去除底部留白"
+        trimBlankButton.title = trimTitle
         preview.isQuickCropping.toggle()
         cropToggleButton.setTone(preview.isQuickCropping ? .accentSoft : .ghost)
         if !preview.isQuickCropping {
@@ -580,26 +611,29 @@ private final class LongShotPreviewContentView: NSView {
         updateMinimap()
     }
 
-    @objc private func trimBottomMargin() {
+    @objc private func trimTrailingMargin() {
         if let prior = cropBeforeTrim {
             preview.setQuickCrop(prior)
             cropBeforeTrim = nil
-            trimBlankButton.title = "去除底部留白"
+            trimBlankButton.title = trimTitle
         } else {
             guard let image = preview.image else { return }
-            let prior = preview.verticalCropFraction
-            let height = privacyEditor.map { Int($0.document.outputPixelBounds.height) } ?? image.height
-            let range = LongShotPreviewPanel.retainedRows(height, fraction: prior)
-            let blank = privacyEditor?.blankBottomRows(in: range) ??
-                ImageCrop.blankBottomRows(in: LongShotPreviewPanel.cropVertically(image, fraction: prior))
+            let prior = preview.cropFraction
+            let bounds = privacyEditor?.document.outputPixelBounds ?? CGRect(x: 0, y: 0, width: image.width, height: image.height)
+            let localBounds = CGRect(origin: .zero, size: bounds.size)
+            let region = LongShotPreviewPanel.croppedBounds(localBounds, direction: direction, fraction: prior)
+            let blank = privacyEditor?.blankTrailingPixels(in: region, direction: direction) ??
+                ImageCrop.blankTrailingPixels(in: LongShotPreviewPanel.crop(image, direction: direction, fraction: prior), direction: direction)
             guard blank > 0 else {
-                ToastCenter.shared.info("未检测到纯白或透明底部留白")
+                ToastCenter.shared.info(direction == .right ? "未检测到纯白或透明右侧留白" : "未检测到纯白或透明底部留白")
                 return
             }
-            let bottom = CGFloat(range.upperBound - blank) / CGFloat(height)
-            preview.setQuickCrop(CGFloat(range.lowerBound) / CGFloat(height)...bottom)
+            let length = direction.length(of: bounds.size)
+            let start = direction.position(of: region.origin)
+            let end = start + direction.length(of: region.size) - CGFloat(blank)
+            preview.setQuickCrop((start / length)...(end / length))
             cropBeforeTrim = prior
-            trimBlankButton.title = "还原底部留白"
+            trimBlankButton.title = direction == .right ? "还原右侧留白" : "还原底部留白"
         }
         cropToggleButton.setTone(preview.isQuickCropping ? .accentSoft : .ghost)
     }
@@ -686,14 +720,25 @@ private final class LongShotPreviewContentView: NSView {
             let dockY = max(stageTop + 16, h - dockH - 12)
             let stageH = max(1, dockY - stageTop - 10)
 
-            let minimapW: CGFloat = (w >= 500 && preview.frame.height > stageH * 1.15) ? 46 : 0
-            let scrollW = max(1, w - sidePad * 2 - (minimapW > 0 ? minimapW + 10 : 0))
-            scroll.frame = CGRect(x: sidePad, y: stageTop, width: scrollW, height: stageH)
-            if minimapW > 0 {
-                let mapH = min(220, max(90, stageH - 24))
-                minimap.frame = CGRect(x: w - sidePad - minimapW, y: stageTop + (stageH - mapH) / 2,
-                                       width: minimapW, height: mapH)
+            let stageWidth = max(1, w - sidePad * 2)
+            let stageSize = CGSize(width: stageWidth, height: stageH)
+            var stage = CGRect(x: sidePad, y: stageTop, width: stageWidth, height: stageH)
+            if w >= 500, let image = preview.image {
+                let scale = imageScale(for: image, in: stageSize)
+                let length = CGFloat(direction == .right ? image.width : image.height) * scale
+                if length > direction.length(of: stageSize) * 1.15 {
+                    if direction == .right {
+                        let mapW = min(300, stageWidth)
+                        minimap.frame = CGRect(x: stage.midX - mapW / 2, y: stage.maxY - 36, width: mapW, height: 36)
+                        stage.size.height = max(1, stage.height - 42)
+                    } else {
+                        let mapH = min(220, max(90, stageH - 24))
+                        minimap.frame = CGRect(x: stage.maxX - 46, y: stage.midY - mapH / 2, width: 46, height: mapH)
+                        stage.size.width = max(1, stage.width - 56)
+                    }
+                }
             }
+            scroll.frame = stage
             layoutBottomDock(y: dockY, height: dockH, showDragChip: !live && w >= 560)
         }
 
@@ -748,9 +793,7 @@ private final class LongShotPreviewContentView: NSView {
             preview.frame = CGRect(origin: .zero, size: scroll.contentSize)
             return
         }
-        let scale = mode.selectedSegment == 1
-            ? 1 / (window?.backingScaleFactor ?? 1)
-            : scroll.contentSize.width / CGFloat(image.width)
+        let scale = imageScale(for: image, in: scroll.contentSize)
         preview.displayScale = scale
         preview.frame = CGRect(x: 0, y: 0,
                                width: max(scroll.contentSize.width, CGFloat(image.width) * scale),
@@ -759,12 +802,16 @@ private final class LongShotPreviewContentView: NSView {
         preview.refreshEditor()
     }
 
+    private func imageScale(for image: CGImage, in size: CGSize) -> CGFloat {
+        if mode.selectedSegment == 1 { return 1 / (window?.backingScaleFactor ?? 1) }
+        return direction == .right ? size.height / CGFloat(image.height) : size.width / CGFloat(image.width)
+    }
+
     @objc private func selectPreviewMode() {
-        let fraction = scroll.contentView.bounds.minY / max(1, preview.frame.height)
-        layoutImage()
-        let y = min(max(0, preview.frame.height - scroll.contentSize.height), fraction * preview.frame.height)
-        scroll.contentView.scroll(to: CGPoint(x: 0, y: y))
-        scroll.reflectScrolledClipView(scroll.contentView)
+        let fraction = scrollOffset / max(1, direction.length(of: preview.frame.size))
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+        scrollAlongAxis(to: min(scrollableLength, fraction * direction.length(of: preview.frame.size)))
         updateMinimap()
     }
 }
@@ -782,15 +829,18 @@ private final class LongShotMinimapView: NSView {
     }
     var viewportRange: ClosedRange<CGFloat> = 0...0.3 { didSet { needsDisplay = true } }
     var cropRange: ClosedRange<CGFloat> = 0...1 { didSet { needsDisplay = true } }
+    var maskedPixels: [CGRect] = [] { didSet { if maskedPixels != oldValue { needsDisplay = true } } }
     var onJumpToFraction: ((CGFloat) -> Void)?
 
     private let island: LiquidGlassIslandView
     private let isDark: Bool
     private var cachedThumbnail: CGImage?
+    private let direction: LongShotDirection
 
     override var isFlipped: Bool { true }
 
-    init(isDark: Bool) {
+    init(isDark: Bool, direction: LongShotDirection) {
+        self.direction = direction
         self.isDark = isDark
         self.island = LiquidGlassIslandView(isDark: isDark, cornerRadius: 12)
         super.init(frame: .zero)
@@ -802,8 +852,8 @@ private final class LongShotMinimapView: NSView {
 
     private func rebuildThumbnail() {
         guard let image else { cachedThumbnail = nil; return }
-        let thumbW = 72
-        let thumbH = 360
+        let thumbW = direction == .right ? 360 : 72
+        let thumbH = direction == .right ? 72 : 360
         guard let ctx = CGContext(data: nil, width: thumbW, height: thumbH, bitsPerComponent: 8,
                                   bytesPerRow: thumbW * 4,
                                   space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
@@ -841,22 +891,24 @@ private final class LongShotMinimapView: NSView {
             context.restoreGState()
         }
 
+        if let image, !maskedPixels.isEmpty {
+            NSColor.black.setFill()
+            let scale = CGAffineTransform(scaleX: inner.width / CGFloat(image.width), y: inner.height / CGFloat(image.height))
+            for mask in maskedPixels {
+                mask.applying(scale).offsetBy(dx: inner.minX, dy: inner.minY).insetBy(dx: -1, dy: -1).fill()
+            }
+        }
+
         // 裁切外暗区
         NSColor.black.withAlphaComponent(0.45).setFill()
-        if cropRange.lowerBound > 0.001 {
-            CGRect(x: inner.minX, y: inner.minY, width: inner.width,
-                   height: inner.height * cropRange.lowerBound).fill()
-        }
-        if cropRange.upperBound < 0.999 {
-            let y = inner.minY + inner.height * cropRange.upperBound
-            CGRect(x: inner.minX, y: y, width: inner.width, height: inner.maxY - y).fill()
-        }
+        let length = direction.length(of: inner.size)
+        direction.slice(inner, from: 0, to: length * cropRange.lowerBound).fill()
+        direction.slice(inner, from: length * cropRange.upperBound, to: length).fill()
         context.restoreGState()
 
-        // 当前可视窗口框
-        let vy = inner.minY + inner.height * viewportRange.lowerBound
-        let vh = max(14, inner.height * (viewportRange.upperBound - viewportRange.lowerBound))
-        let lens = CGRect(x: inner.minX - 1, y: min(vy, inner.maxY - vh), width: inner.width + 2, height: vh)
+        let span = min(length, max(14, length * (viewportRange.upperBound - viewportRange.lowerBound)))
+        let start = min(length - span, length * viewportRange.lowerBound)
+        let lens = direction.slice(inner, from: start, to: start + span)
         let accent = NSColor(srgbRed: 0.22, green: 0.52, blue: 0.98, alpha: 1)
         accent.withAlphaComponent(0.20).setFill()
         NSBezierPath(roundedRect: lens, xRadius: 4, yRadius: 4).fill()
@@ -872,8 +924,9 @@ private final class LongShotMinimapView: NSView {
     private func jump(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         let inner = bounds.insetBy(dx: 5, dy: 6)
-        guard inner.height > 0 else { return }
-        let ratio = max(0, min(1, (p.y - inner.minY) / inner.height))
+        let length = direction.length(of: inner.size)
+        guard length > 0 else { return }
+        let ratio = max(0, min(1, (direction.position(of: p) - direction.position(of: inner.origin)) / length))
         onJumpToFraction?(ratio)
     }
 }
@@ -890,34 +943,35 @@ final class LongShotPreviewView: NSView {
     var image: CGImage?
     var displayScale: CGFloat = 1
     var editorImageRect: CGRect?
-    var highlightHeight: CGFloat = 0
+    var direction: LongShotDirection = .down
+    var highlightLength: CGFloat = 0
     var showsHighlight = false
     var isDark = false { didSet { needsDisplay = true } }
     var isQuickCropping = false { didSet { needsDisplay = true; window?.invalidateCursorRects(for: self) } }
     var onCropChanged: (() -> Void)?
 
-    private var cropTopFraction: CGFloat = 0
-    private var cropBottomFraction: CGFloat = 1
-    private enum CropDrag { case top, bottom }
+    private var cropStartFraction: CGFloat = 0
+    private var cropEndFraction: CGFloat = 1
+    private enum CropDrag { case start, end }
     private var activeCropDrag: CropDrag?
     private var editLayer: EditItemLayerView?
 
-    var verticalCropFraction: ClosedRange<CGFloat> {
-        isQuickCropping ? (cropTopFraction...cropBottomFraction) : (0...1)
+    var cropFraction: ClosedRange<CGFloat> {
+        isQuickCropping ? (cropStartFraction...cropEndFraction) : (0...1)
     }
 
     override var isFlipped: Bool { true }
     override var isOpaque: Bool { false }
 
     func resetQuickCrop() {
-        cropTopFraction = 0
-        cropBottomFraction = 1
+        cropStartFraction = 0
+        cropEndFraction = 1
         needsDisplay = true
     }
 
     func setQuickCrop(_ fraction: ClosedRange<CGFloat>) {
-        cropTopFraction = fraction.lowerBound
-        cropBottomFraction = fraction.upperBound
+        cropStartFraction = fraction.lowerBound
+        cropEndFraction = fraction.upperBound
         isQuickCropping = fraction != 0...1
         needsDisplay = true
         onCropChanged?()
@@ -1012,11 +1066,10 @@ final class LongShotPreviewView: NSView {
         outline.lineWidth = 1
         outline.stroke()
 
-        // 实时拼接底部绿框
-        if showsHighlight, highlightHeight > 0 {
-            let height = min(rect.height, highlightHeight * displayScale)
-            let highlight = CGRect(x: rect.minX + 1, y: rect.maxY - height + 1,
-                                   width: max(0, rect.width - 2), height: max(0, height - 2))
+        let length = direction.length(of: rect.size)
+        if showsHighlight, highlightLength > 0 {
+            let start = max(0, length - highlightLength * displayScale)
+            let highlight = direction.slice(rect, from: start, to: length).insetBy(dx: 1, dy: 1)
             NSColor.systemGreen.setStroke()
             let path = NSBezierPath(roundedRect: highlight, xRadius: 4, yRadius: 4)
             path.lineWidth = 2
@@ -1026,21 +1079,21 @@ final class LongShotPreviewView: NSView {
         // 首尾快捷裁切遮罩与胶囊手柄
         if isQuickCropping {
             let accent = NSColor(srgbRed: 0.22, green: 0.52, blue: 0.98, alpha: 1)
-            let topY = rect.minY + rect.height * cropTopFraction
-            let botY = rect.minY + rect.height * cropBottomFraction
+            let start = length * cropStartFraction, end = length * cropEndFraction
             NSColor(srgbRed: 0.04, green: 0.06, blue: 0.10, alpha: 0.52).setFill()
-            if topY > rect.minY {
-                CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: topY - rect.minY).fill()
-            }
-            if botY < rect.maxY {
-                CGRect(x: rect.minX, y: botY, width: rect.width, height: rect.maxY - botY).fill()
-            }
+            direction.slice(rect, from: 0, to: start).fill()
+            direction.slice(rect, from: end, to: length).fill()
             accent.setFill()
-            CGRect(x: rect.minX, y: topY - 1, width: rect.width, height: 2).fill()
-            CGRect(x: rect.minX, y: botY - 1, width: rect.width, height: 2).fill()
+            direction.slice(rect, from: start - 1, to: start + 1).fill()
+            direction.slice(rect, from: end - 1, to: end + 1).fill()
 
-            drawCropHandle(at: CGPoint(x: rect.midX, y: max(rect.minY + 12, topY)), text: "↕ 拖动裁切顶部", accent: accent)
-            drawCropHandle(at: CGPoint(x: rect.midX, y: min(rect.maxY - 12, botY)), text: "↕ 拖动裁切底部", accent: accent)
+            if direction == .right {
+                drawCropHandle(at: CGPoint(x: rect.minX + max(16, start), y: rect.midY), text: "↔", accent: accent)
+                drawCropHandle(at: CGPoint(x: rect.minX + min(length - 16, end), y: rect.midY), text: "↔", accent: accent)
+            } else {
+                drawCropHandle(at: CGPoint(x: rect.midX, y: rect.minY + max(12, start)), text: "↕ 拖动裁切顶部", accent: accent)
+                drawCropHandle(at: CGPoint(x: rect.midX, y: rect.minY + min(length - 12, end)), text: "↕ 拖动裁切底部", accent: accent)
+            }
         }
     }
 
@@ -1067,11 +1120,11 @@ final class LongShotPreviewView: NSView {
     private func cropDragTarget(at point: CGPoint) -> CropDrag? {
         guard isQuickCropping else { return nil }
         let rect = imageRect
-        guard rect.height > 0 else { return nil }
-        let topY = rect.minY + rect.height * cropTopFraction
-        let botY = rect.minY + rect.height * cropBottomFraction
-        if abs(point.y - topY) <= 18 { return .top }
-        if abs(point.y - botY) <= 18 { return .bottom }
+        let length = direction.length(of: rect.size)
+        guard length > 0 else { return nil }
+        let offset = direction.position(of: point) - direction.position(of: rect.origin)
+        if abs(offset - length * cropStartFraction) <= 18 { return .start }
+        if abs(offset - length * cropEndFraction) <= 18 { return .end }
         return nil
     }
 
@@ -1088,13 +1141,15 @@ final class LongShotPreviewView: NSView {
         guard let target = activeCropDrag else { super.mouseDragged(with: event); return }
         let point = convert(event.locationInWindow, from: nil)
         let rect = imageRect
-        guard rect.height > 0 else { return }
-        let fraction = max(0, min(1, (point.y - rect.minY) / rect.height))
+        let length = direction.length(of: rect.size)
+        guard length > 0 else { return }
+        let offset = direction.position(of: point) - direction.position(of: rect.origin)
+        let fraction = max(0, min(1, offset / length))
         switch target {
-        case .top:
-            cropTopFraction = min(fraction, min(0.45, max(cropTopFraction, cropBottomFraction - 0.08)))
-        case .bottom:
-            cropBottomFraction = max(fraction, min(cropBottomFraction, max(0.55, cropTopFraction + 0.08)))
+        case .start:
+            cropStartFraction = min(fraction, min(0.45, max(cropStartFraction, cropEndFraction - 0.08)))
+        case .end:
+            cropEndFraction = max(fraction, min(cropEndFraction, max(0.55, cropStartFraction + 0.08)))
         }
         needsDisplay = true
         onCropChanged?()

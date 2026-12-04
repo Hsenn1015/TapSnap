@@ -6,6 +6,18 @@ import XCTest
 @testable import TapSnapPrivacy
 
 final class PrivacyVisualAITests: XCTestCase {
+    func testVeryWideImageSplitsLocalFaceAndCodeScansIntoOverlappingColumns() throws {
+        let tiles = PrivacyScanner.tileRects(width: 8_000, height: 900)
+        XCTAssertEqual(tiles.first?.minX, 0)
+        XCTAssertEqual(tiles.last?.maxX, 8_000)
+        XCTAssertTrue(tiles.allSatisfy { $0.width <= 2_048 && $0.height == 900 })
+        for (previous, next) in zip(tiles, tiles.dropFirst()) {
+            XCTAssertEqual(previous.maxX - next.minX, 192)
+        }
+        XCTAssertEqual(PrivacyScanner.tileRects(width: 3_840, height: 1_080),
+                       [CGRect(x: 0, y: 0, width: 3_840, height: 1_080)])
+    }
+
     func testLongCropKeepsFullCoverageAndMapsLaterTileToOriginalPixels() throws {
         let region = CGRect(x: 80, y: 190, width: 1440, height: 7100)
         let tiles = PrivacyAI.imageTiles(in: region)

@@ -35,9 +35,11 @@ final class CaptureCoordinator {
         case quickTranslate
         case formula
         /// 交给滚动长截图
-        case longShot
+        case longShot, horizontalLongShot
         /// 交给录屏
         case record
+
+        var isLongShot: Bool { self == .longShot || self == .horizontalLongShot }
     }
 
     private let environment: AppEnvironment
@@ -100,7 +102,7 @@ final class CaptureCoordinator {
     func withCaptureOptions<T>(for outcome: Outcome, cleanHandoff: Bool = false,
                                _ capture: (ScreenCaptureService.Options) async throws -> T) async rethrows -> T {
         let settings = environment.config.settings.capture
-        let includesPins = settings.includesPinsInScreenshots && outcome != .longShot && outcome != .record
+        let includesPins = settings.includesPinsInScreenshots && !outcome.isLongShot && outcome != .record
         func snapshot() async throws -> T {
             var excluded = [environment.record.borderWindowID].compactMap { $0 }
             if !settings.allowSelfCapture {
@@ -108,7 +110,7 @@ final class CaptureCoordinator {
                 if let toast = environment.toastPresenter.windowID { excluded.append(toast) }
             }
             var options = ScreenCaptureService.Options(
-                excludingCurrentApplication: outcome == .longShot || (cleanHandoff && !settings.allowSelfCapture),
+                excludingCurrentApplication: outcome.isLongShot || (cleanHandoff && !settings.allowSelfCapture),
                 excludedWindowIDs: excluded, hideDesktopIcons: settings.hideDesktopIcons)
             if includesPins && options.excludingCurrentApplication {
                 options.allowedCurrentApplicationWindows = ScreenCaptureProtection.visiblePinWindowIDs
@@ -140,7 +142,7 @@ final class CaptureCoordinator {
         }
 
         // 在覆盖层出现前记住真实窗口顺序，界面检测慢时也能立即给出窗口选区。
-        let windows = Self.visibleWindows(excludingCurrentApplication: outcome == .longShot)
+        let windows = Self.visibleWindows(excludingCurrentApplication: outcome.isLongShot)
         sessionWindows = windows
         let captureSettings = environment.config.settings.capture
         for screen in screens {
@@ -149,7 +151,7 @@ final class CaptureCoordinator {
             view.screenImage = session?.frame(for: screen)?.image
             view.showsFrozenSelection = outcome == .edit || outcome == .pin || outcome == .quickCapture
             view.selectsWindows = session?.mode == .window
-            if screens.count > 1, !view.selectsWindows, outcome != .longShot, outcome != .record,
+            if screens.count > 1, !view.selectsWindows, !outcome.isLongShot, outcome != .record,
                let desktop = Geometry.boundingBox(of: screens.map(\.frame)) {
                 func local(_ rect: CGRect, on display: ScreenDescriptor) -> CGRect {
                     CGRect(x: rect.minX - display.frame.minX, y: display.frame.maxY - rect.maxY,
@@ -231,6 +233,12 @@ final class CaptureCoordinator {
             }
             view.onFinish = { [weak self] rect in
                 self?.finish(rect: rect, screen: screen, sessionID: id)
+            }
+            if outcome == .longShot {
+                view.confirmationTitle = "↓ 纵向长截"
+                view.onHorizontalLongShot = { [weak self] rect in
+                    self?.finish(rect: rect, screen: screen, sessionID: id, switchingTo: .horizontalLongShot)
+                }
             }
             if outcome == .edit {
                 let autoCopy = captureSettings.autoCopyToClipboard
@@ -323,6 +331,7 @@ final class CaptureCoordinator {
         case .formula: destination = .formula
         case .tableRecognize: destination = .table
         case .longShot: destination = .longShot
+        case .horizontalLongShot: destination = .horizontalLongShot
         case .record: destination = .record
         case .crop, .print, .qrCode: destination = .edit
         default:
@@ -347,7 +356,7 @@ final class CaptureCoordinator {
             complete(session, outcome: .pin)
             return
         }
-        let needsCleanFrame = selectedOutcome == .longShot && outcome != .longShot
+        let needsCleanFrame = selectedOutcome.isLongShot && !outcome.isLongShot
         isPreparingHandoff = true
         Task { @MainActor in
             // 留一帧让松手与处理中状态上屏，避免刚点完就突然切走。
@@ -415,7 +424,7 @@ final class CaptureCoordinator {
                                     capturedAt: session.frame(for: screen)?.timestamp ?? session.startedAt,
                                     sourceTopLeft: globalRect.origin.rounded(to: session.outputScale),
                                     sourceAppName: sourceAppName)
-        if outcome != .longShot && outcome != .record {
+        if !outcome.isLongShot && outcome != .record {
             environment.rememberCapture(document, privateCapture: checksPrivacy)
         }
         // 打印和二维码识别由编辑器执行。需要检查时，把它们留给复核后的确认操作。
@@ -468,16 +477,17 @@ final class CaptureCoordinator {
             environment.recognizeFormula(cropped)
         case .table:
             environment.tableRecognizer.recognize(cropped)
-        case .longShot:
+        case .longShot, .horizontalLongShot:
             environment.longShot.beginCapturing(rect: globalRect, screen: screen, initialImage: cropped,
-                                                forcePrivacy: forcePrivacy)
+                                                forcePrivacy: forcePrivacy,
+                                                direction: outcome == .horizontalLongShot ? .right : .down)
         case .record:
             environment.record.start(rect: Geometry.localRect(globalRect, in: screen.frame), screen: screen)
         }
     }
 
     private func playShutterIfNeeded(for outcome: Outcome) {
-        if outcome != .longShot, outcome != .record, environment.config.settings.capture.playShutterSound {
+        if !outcome.isLongShot, outcome != .record, environment.config.settings.capture.playShutterSound {
             if shutterSound == nil {
                 shutterSound = NSSound(contentsOfFile: "/System/Library/Components/CoreAudio.component/Contents/SharedSupport/SystemSounds/system/Shutter.aif", byReference: true)
                     ?? NSSound(named: "Tink")

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Runtime.InteropServices;
 
 namespace TapSnap.Windows;
 
@@ -26,6 +27,21 @@ internal readonly record struct ScrollFrame(int Width, int Height, byte[] Pixels
             }
         }
         return Pixels.AsSpan().SequenceEqual(other.Pixels);
+    }
+
+    // Swap the capture axes without resampling. Small tiles keep both pixel buffers cache-local.
+    public ScrollFrame Transpose()
+    {
+        var output = new byte[Pixels.Length];
+        var source = MemoryMarshal.Cast<byte, int>(Pixels.AsSpan());
+        var target = MemoryMarshal.Cast<byte, int>(output.AsSpan());
+        const int tile = 32;
+        for (int top = 0; top < Height; top += tile)
+            for (int left = 0; left < Width; left += tile)
+                for (int y = top; y < Math.Min(top + tile, Height); y++)
+                    for (int x = left; x < Math.Min(left + tile, Width); x++)
+                        target[x * Height + y] = source[y * Width + x];
+        return new ScrollFrame(Height, Width, output);
     }
 
     public ScrollFrame Crop(Rectangle rectangle)
@@ -56,33 +72,43 @@ internal sealed class ScrollStitcher
     private const int MaxPixels = 64_000_000;
     private const double MinCorrelation = 0.88;
 
+    private readonly bool horizontal;
+    // Matching, seam selection and composition all operate with the scroll axis pointing down.
     private readonly ScrollFrame first;
     private ScrollFrame previous;
     private ScrollFrame body;
     private ScrollFrame footer;
     private Rectangle viewport;
 
-    public int AddedRows => body.Height - viewport.Height;
-    public ScrollFrame FirstFrame => first;
-    public int Width => first.Width;
-    public int Height => first.Height + AddedRows;
+    public int AddedPixels => body.Height - viewport.Height;
+    public ScrollFrame FirstFrame { get; }
+    private int StitchedLength => first.Height + AddedPixels;
+    public int Width => horizontal ? StitchedLength : first.Width;
+    public int Height => horizontal ? first.Width : StitchedLength;
 
-    public ScrollStitcher(ScrollFrame firstFrame)
+    public static bool FitsViewport(int width, int height, bool horizontal) =>
+        horizontal ? width > 32 && height > 16 : width > 16 && height > 32;
+
+    public ScrollStitcher(ScrollFrame firstFrame, bool horizontal = false)
     {
-        if (firstFrame.Width <= 16 || firstFrame.Height <= 32 ||
+        if (!FitsViewport(firstFrame.Width, firstFrame.Height, horizontal) ||
             (long)firstFrame.Width * firstFrame.Height > MaxPixels ||
             firstFrame.Pixels.Length != (long)firstFrame.Width * firstFrame.Height * 4)
             throw new ArgumentException("请重新选择大小合适的滚动区域。", nameof(firstFrame));
 
-        first = firstFrame;
-        footer = firstFrame;
-        SetViewport(new Rectangle(0, 0, first.Width, first.Height));
+        this.horizontal = horizontal;
+        FirstFrame = firstFrame;
+        first = horizontal ? firstFrame.Transpose() : firstFrame;
+        footer = first;
+        SetViewport(new Rectangle(0, 0, firstFrame.Width, firstFrame.Height));
     }
 
     public void SetViewport(Rectangle rectangle)
     {
-        if (AddedRows > 0)
+        if (AddedPixels > 0)
             throw new InvalidOperationException("拼接开始后无法更换滚动区域。");
+        if (horizontal)
+            rectangle = new Rectangle(rectangle.Y, rectangle.X, rectangle.Height, rectangle.Width);
         if (rectangle.Width <= 16 || rectangle.Height <= 32 ||
             !new Rectangle(0, 0, first.Width, first.Height).Contains(rectangle))
             throw new ArgumentException("滚动区域太小或超出了选区。", nameof(rectangle));
@@ -93,10 +119,11 @@ internal sealed class ScrollStitcher
 
     public ScrollAppendStatus Append(ScrollFrame nextFrame)
     {
-        if (nextFrame.Width != first.Width || nextFrame.Height != first.Height ||
+        if (nextFrame.Width != FirstFrame.Width || nextFrame.Height != FirstFrame.Height ||
             nextFrame.Pixels.Length != first.Pixels.Length)
             return ScrollAppendStatus.Mismatch;
 
+        if (horizontal) nextFrame = nextFrame.Transpose();
         var next = nextFrame.Crop(viewport);
         if (next.Pixels.AsSpan().SequenceEqual(previous.Pixels))
             return ScrollAppendStatus.Unchanged;
@@ -112,7 +139,7 @@ internal sealed class ScrollStitcher
             previous = next;
             return ScrollAppendStatus.Unchanged;
         }
-        if ((long)(Height + match.Shift) * Width > MaxPixels)
+        if ((long)(StitchedLength + match.Shift) * first.Width > MaxPixels)
             return ScrollAppendStatus.LimitReached;
 
         int seam = pair.ChooseSeam(match);
@@ -128,12 +155,13 @@ internal sealed class ScrollStitcher
 
     public ScrollFrame Render()
     {
-        if (AddedRows == 0)
-            return first;
+        if (AddedPixels == 0) return FirstFrame;
         if (viewport == new Rectangle(0, 0, first.Width, first.Height))
-            return body;
+            return horizontal ? body.Transpose() : body;
+        if (horizontal)
+            return RenderSampled(first.Width, StitchedLength);
 
-        var result = new ScrollFrame(Width, Height, new byte[checked(Width * Height * 4)]);
+        var result = new ScrollFrame(first.Width, StitchedLength, new byte[checked(first.Width * StitchedLength * 4)]);
         result.Pixels.AsSpan().Fill(255);
         int firstBytes = viewport.Bottom * first.Stride;
         first.Pixels.AsSpan(0, firstBytes).CopyTo(result.Pixels);
@@ -148,31 +176,36 @@ internal sealed class ScrollStitcher
 
     public ScrollFrame Preview()
     {
-        double scale = Math.Min(1, Math.Min(880.0 / Width, 4600.0 / Height));
+        double scale = Math.Min(1, Math.Min(880.0 / first.Width, 4600.0 / StitchedLength));
         if (scale == 1)
             return Render();
 
-        int width = Math.Max(1, (int)Math.Round(Width * scale));
-        int height = Math.Max(1, (int)Math.Round(Height * scale));
+        int width = Math.Max(1, (int)Math.Round(first.Width * scale));
+        int height = Math.Max(1, (int)Math.Round(StitchedLength * scale));
+        return RenderSampled(width, height);
+    }
+
+    private ScrollFrame RenderSampled(int width, int height)
+    {
         var pixels = new byte[checked(width * height * 4)];
         pixels.AsSpan().Fill(255);
-        int footerStart = viewport.Bottom + AddedRows;
+        int footerStart = viewport.Bottom + AddedPixels;
         for (int y = 0; y < height; y++)
         {
-            int actualY = (int)((long)y * Height / height);
+            int actualY = (int)((long)y * StitchedLength / height);
             for (int x = 0; x < width; x++)
             {
-                int actualX = (int)((long)x * Width / width);
-                int target = (y * width + x) * 4;
+                int actualX = (int)((long)x * first.Width / width);
+                int target = (horizontal ? x * height + y : y * width + x) * 4;
                 if (actualY >= footerStart)
-                    CopyPixel(footer, actualX, actualY - AddedRows, pixels, target);
+                    CopyPixel(footer, actualX, actualY - AddedPixels, pixels, target);
                 else if (actualY >= viewport.Top && actualX >= viewport.Left && actualX < viewport.Right)
                     CopyPixel(body, actualX - viewport.Left, actualY - viewport.Top, pixels, target);
                 else if (actualY < viewport.Bottom)
                     CopyPixel(first, actualX, actualY, pixels, target);
             }
         }
-        return new ScrollFrame(width, height, pixels);
+        return horizontal ? new ScrollFrame(height, width, pixels) : new ScrollFrame(width, height, pixels);
     }
 
     private static void CopyPixel(ScrollFrame frame, int x, int y, byte[] destination, int index)

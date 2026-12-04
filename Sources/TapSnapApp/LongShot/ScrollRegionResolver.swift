@@ -1,6 +1,7 @@
 import ApplicationServices
 import CoreGraphics
 import Foundation
+import TapSnapCore
 
 /// 全局左上原点的屏幕点坐标，与 CGDisplay/截图选区一致。
 struct ScrollRegionResolution {
@@ -19,7 +20,7 @@ enum ScrollRegionResolver {
     }
 
     /// 在后台调用；仅查询公开 AX 几何信息，不请求授权或操作目标应用。
-    static func resolve(at point: CGPoint, within selection: CGRect) -> ScrollRegionResolution? {
+    static func resolve(at point: CGPoint, within selection: CGRect, direction: LongShotDirection) -> ScrollRegionResolution? {
         guard AXIsProcessTrusted(), valid(selection), point.x.isFinite, point.y.isFinite,
               selection.contains(point) else { return nil }
         let deadline = ProcessInfo.processInfo.systemUptime + 0.6
@@ -56,7 +57,7 @@ enum ScrollRegionResolver {
             return valid(rect) ? rect : nil
         }
 
-        // 沿父链收集所有 AXScrollArea（从内到外），避免被横向代码块等不可竖向滚动的内层容器截胡。
+        // 沿父链从内到外收集 AXScrollArea，随后按当前滚动方向筛选。
         var current: AXUIElement? = hit
         var visited: [AXUIElement] = []
         var scrollAreas: [(element: AXUIElement, bounds: CGRect)] = []
@@ -102,17 +103,17 @@ enum ScrollRegionResolver {
             ))
         }
         guard ProcessInfo.processInfo.systemUptime < deadline else { return nil }
-        guard var result = selectBestResolution(from: candidates, at: point, within: selection) else { return nil }
+        guard var result = selectBestResolution(from: candidates, at: point, within: selection, direction: direction) else { return nil }
         result.processID = pid
         return result
     }
 
-    /// 优先选择最内层「明确具备竖向滚动能力」的候选视口（有竖向滚动条或内容高度超出视口）；
-    /// 跳过仅横向滚动或定高不溢出的嵌套子容器。若均未上报溢出信息，则回退最内层合法候选。
+    /// 优先取所选方向能滚动的最内层视口。应用未上报滚动条和溢出时，沿用最内层合法候选。
     static func selectBestResolution(
         from candidates: [ScrollAreaCandidate],
         at point: CGPoint,
-        within selection: CGRect
+        within selection: CGRect,
+        direction: LongShotDirection = .down
     ) -> ScrollRegionResolution? {
         var fallback: ScrollRegionResolution?
         for candidate in candidates {
@@ -126,11 +127,13 @@ enum ScrollRegionResolver {
             ), resolution.viewport.contains(point) else { continue }
             if fallback == nil { fallback = resolution }
 
-            let hasVerticalBar = !candidate.verticalScrollbars.isEmpty
             let knownContents = candidate.contents.filter(valid)
             let contentUnion = knownContents.reduce(CGRect.null) { $0.union($1) }
-            let overflowsVertically = !contentUnion.isNull && contentUnion.height > candidate.viewport.height + 4
-            if hasVerticalBar || overflowsVertically {
+            let right = direction == .right
+            let bars = right ? candidate.horizontalScrollbars : candidate.verticalScrollbars
+            let length = right ? contentUnion.width : contentUnion.height
+            let visible = right ? candidate.viewport.width : candidate.viewport.height
+            if !bars.isEmpty || (!contentUnion.isNull && length > visible + 4) {
                 return resolution
             }
         }

@@ -84,7 +84,7 @@ internal sealed class SelectionWindow : Window
     private int handle = -1;
     private bool locked;
     private bool showsToolbar = true;
-    private bool CanSpan => !windowsOnly && action is not (CaptureAction.LongShot or CaptureAction.Record);
+    private bool CanSpan => !windowsOnly && action is not (CaptureAction.LongShot or CaptureAction.HorizontalLongShot or CaptureAction.Record);
     private bool closed;
     private bool rightClickCancel;
     private int snapGeneration;
@@ -199,9 +199,11 @@ internal sealed class SelectionWindow : Window
             buttons.Children.Add(Choice("取消 ⎋", "取消框选 Esc", null));
             buttons.Children.Add(Choice(action switch
             {
-                CaptureAction.Record => "开始录屏", CaptureAction.LongShot => "开始长截图",
+                CaptureAction.Record => "开始录屏", CaptureAction.LongShot => "开始长截图", CaptureAction.HorizontalLongShot => "横向长截",
                 CaptureAction.Pin => "贴图 ↵", CaptureAction.QuickTranslate => "秒译 ↵", _ => "确认 ↵"
             }, "确认当前选区 ↵", action, primary: true));
+            if (action == CaptureAction.LongShot)
+                buttons.Children.Add(Choice("横向长截", "向右滚动截取长图", CaptureAction.HorizontalLongShot));
             toolbar.Padding = new Thickness(6, 4, 6, 4);
             toolbar.Background = SnapTheme.Brush(0, 204);
         }
@@ -482,7 +484,7 @@ internal sealed class SelectionWindow : Window
         if (screens.Count == 0) return null;
         session.Bounds = screens.Select(screen => screen.Bounds).Aggregate(DrawingRect.Union);
         session.VisibleWindows = Desktop.VisibleWindows(IntPtr.Zero);
-        bool includePins = settings.IncludePinsInScreenshots && action is not (CaptureAction.LongShot or CaptureAction.Record);
+        bool includePins = settings.IncludePinsInScreenshots && action is not (CaptureAction.LongShot or CaptureAction.HorizontalLongShot or CaptureAction.Record);
         var images = Desktop.CaptureDesktop(screens.Select(screen => screen.Bounds).ToArray(), settings.HideDesktopIcons, includePins);
         bool dismissed = false;
         void Dismiss()

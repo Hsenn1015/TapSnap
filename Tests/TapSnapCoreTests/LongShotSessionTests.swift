@@ -1,4 +1,4 @@
-import CoreGraphics
+import AppKit
 import TapSnapScreen
 import TapSnapStitching
 import XCTest
@@ -51,7 +51,7 @@ final class LongShotSessionTests: XCTestCase {
             }
         }
 
-        let policy = AutomaticScrollPolicy(viewportHeight: local.height, configuredStep: 41,
+        let policy = AutomaticScrollPolicy(viewportLength: local.height, configuredStep: 41,
                                            intervalMilliseconds: 120, overlap: 0.35)
         var offset = 0
         for round in 1...5 {
@@ -83,7 +83,7 @@ final class LongShotSessionTests: XCTestCase {
 
     @MainActor
     func testPausingAutomaticScrollCancelsRemainingWheelEventsAndCapture() async {
-        let policy = AutomaticScrollPolicy(viewportHeight: 400, configuredStep: 200,
+        let policy = AutomaticScrollPolicy(viewportLength: 400, configuredStep: 200,
                                            intervalMilliseconds: 300, overlap: 0.35)
         var pulses = 0
         let task = Task {
@@ -104,7 +104,7 @@ final class LongShotSessionTests: XCTestCase {
 
     @MainActor
     func testAutomaticScrollWaitsWithoutACaptureWhenPointerIsOutside() async throws {
-        let policy = AutomaticScrollPolicy(viewportHeight: 400, configuredStep: 200,
+        let policy = AutomaticScrollPolicy(viewportLength: 400, configuredStep: 200,
                                            intervalMilliseconds: 300, overlap: 0.35)
         var attempts = 0
         let result = try await policy.scrollAndStitch(post: { _ in
@@ -120,7 +120,7 @@ final class LongShotSessionTests: XCTestCase {
 
     @MainActor
     func testLeavingThePageStopsTheBurstButStitchesThePartialMovement() async throws {
-        let policy = AutomaticScrollPolicy(viewportHeight: 400, configuredStep: 200,
+        let policy = AutomaticScrollPolicy(viewportLength: 400, configuredStep: 200,
                                            intervalMilliseconds: 300, overlap: 0.35)
         var attempts = 0
         var scroll = Int32.zero
@@ -137,7 +137,8 @@ final class LongShotSessionTests: XCTestCase {
         XCTAssertEqual(attempts, 2)
     }
 
-    func testAutomaticWheelPreservesThePixelDeltaAndTag() throws {
+    @MainActor
+    func testAutomaticWheelPreservesThePixelDeltaAndTag() async throws {
         guard let source = CGEventSource(stateID: .privateState) else {
             throw XCTSkip("Quartz 输入事件测试需要可用的 macOS WindowServer")
         }
@@ -146,6 +147,74 @@ final class LongShotSessionTests: XCTestCase {
         XCTAssertEqual(event.type, .scrollWheel)
         XCTAssertEqual(event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), -28)
         XCTAssertNotEqual(event.getIntegerValueField(.eventSourceUserData), 0)
+
+        let right = try XCTUnwrap(LongShotSession.automaticWheel(-28, source: source, direction: .right))
+        XCTAssertEqual(right.getIntegerValueField(.scrollWheelEventPointDeltaAxis1), 0)
+        XCTAssertEqual(right.getIntegerValueField(.scrollWheelEventPointDeltaAxis2), -28)
+        XCTAssertEqual(right.getIntegerValueField(.eventSourceUserData), event.getIntegerValueField(.eventSourceUserData))
+
+        let bounds = CGRect(x: 0, y: 0, width: 360, height: 200)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        defer { window.orderOut(nil) }
+        let scroll = NSScrollView(frame: bounds)
+        scroll.hasHorizontalScroller = true
+        scroll.hasVerticalScroller = true
+        scroll.horizontalScrollElasticity = .none
+        scroll.verticalScrollElasticity = .none
+        scroll.documentView = NSView(frame: CGRect(x: 0, y: 0, width: 1600, height: 950))
+        window.contentView = scroll
+        scroll.layoutSubtreeIfNeeded()
+        scroll.contentView.scroll(to: CGPoint(x: 325, y: 220))
+        let before = scroll.documentVisibleRect.origin
+        scroll.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: right)))
+        let target = CGPoint(x: before.x + 28, y: before.y)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while scroll.documentVisibleRect.origin != target && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(scroll.documentVisibleRect.origin, target)
+    }
+
+    func testRightwardStitchKeepsSourcePixelsAndOnlyGrowsOnNewColumns() throws {
+        let page = try makePage(width: 450, height: 87)
+        let stitcher = LongShotStitcher(direction: .right)
+        func frame(_ offset: Int) throws -> CGImage {
+            try XCTUnwrap(page.cropping(to: CGRect(x: offset, y: 0, width: 170, height: page.height)))
+        }
+        let first = try frame(0)
+        XCTAssertTrue(try stitcher.append(first) === first)
+        for offset in [37, 89, 135] {
+            let next = try frame(offset)
+            let output = try XCTUnwrap(stitcher.append(next))
+            XCTAssertEqual(output.width, first.width + offset)
+            XCTAssertEqual(output.height, first.height)
+            XCTAssertNil(try stitcher.append(next))
+        }
+        XCTAssertThrowsError(try stitcher.append(frame(89)))
+        let result = try XCTUnwrap(stitcher.image)
+        let expected = try XCTUnwrap(page.cropping(to: CGRect(x: 0, y: 0, width: 305, height: page.height)))
+        XCTAssertEqual(try pixels(result), try pixels(expected))
+    }
+
+    func testRightwardScrollingRectPreservesFixedEdgesAndBodyPosition() throws {
+        let page = try makePage(width: 320, height: 110)
+        let viewport = CGRect(x: 31, y: 13, width: 138, height: 78)
+        let first = try XCTUnwrap(page.cropping(to: CGRect(x: 0, y: 0, width: 190, height: 110)))
+        let stitcher = LongShotStitcher(direction: .right)
+        try stitcher.append(first)
+        try stitcher.setScrollingRect(viewport, in: first)
+        let offset = 45
+        let next = try XCTUnwrap(page.cropping(to: CGRect(x: offset, y: 0, width: 190, height: 110)))
+        let output = try XCTUnwrap(stitcher.append(next))
+        XCTAssertEqual(output.width, 235)
+        XCTAssertEqual(output.height, 110)
+        for rect in [CGRect(x: 0, y: 0, width: 31, height: 110),
+                     CGRect(x: 31, y: 13, width: 138 + offset, height: 78),
+                     CGRect(x: 169 + offset, y: 0, width: 21, height: 110)] {
+            let actual = try XCTUnwrap(output.cropping(to: rect))
+            let expected = try XCTUnwrap(page.cropping(to: rect))
+            XCTAssertEqual(try pixels(actual), try pixels(expected))
+        }
     }
 
     func testAutomaticScrollDoesNotRetargetAnOverlappingApp() {

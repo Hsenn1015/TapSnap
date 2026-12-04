@@ -5,10 +5,10 @@ import TapSnapStitching
 struct AutomaticScrollPolicy {
     let step: Int32
     let interval: TimeInterval
-    init(viewportHeight: CGFloat, configuredStep: Int, intervalMilliseconds: Int, overlap: Double) {
+    init(viewportLength: CGFloat, configuredStep: Int, intervalMilliseconds: Int, overlap: Double) {
         let ratio = overlap.isFinite ? min(0.9, max(0.35, overlap)) : 0.35
-        let height = viewportHeight.isFinite && viewportHeight > 0 ? viewportHeight : 1
-        let maximum = max(1, floor(height * (1 - ratio)))
+        let length = viewportLength.isFinite && viewportLength > 0 ? viewportLength : 1
+        let maximum = max(1, floor(length * (1 - ratio)))
         step = Int32(min(10_000, max(1, min(Double(configuredStep), maximum))))
         interval = min(5, max(0.3, Double(intervalMilliseconds) / 1000))
     }

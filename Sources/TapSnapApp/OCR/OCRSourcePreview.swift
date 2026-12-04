@@ -59,7 +59,7 @@ final class OCRSourceViewport: NSScrollView {
         guard size.width > 0, size.height > 0 else { return }
         viewportSize = size
         let pixels = CGSize(width: artwork.image.width, height: artwork.image.height)
-        let layout = CanvasLayout(canvas: pixels, in: size, zoom: size.width / pixels.width * zoom, fitsWidth: true)
+        let layout = CanvasLayout(canvas: pixels, in: size, zoom: size.width / pixels.width * zoom, direction: .down)
         artwork.imageRect = CGRect(origin: layout.origin, size: layout.fitted)
         artwork.setFrameSize(CGSize(width: max(size.width, layout.fitted.width), height: max(size.height, layout.fitted.height)))
         revealLocation()

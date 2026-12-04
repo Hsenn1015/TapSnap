@@ -1,6 +1,7 @@
 import AppKit
 import CoreGraphics
 import TapSnapConfig
+import TapSnapCore
 import TapSnapPrivacy
 import XCTest
 @testable import TapSnapApp
@@ -80,7 +81,7 @@ final class LongShotPreviewTests: XCTestCase {
             throw CaptureError.noDisplays
         })
         let session = LongShotSession(environment: AppEnvironment(config: config),
-                                      makeStreamer: { streamer }, resolveRegion: { _, _ in nil })
+                                      makeStreamer: { streamer }, resolveRegion: { _, _, _ in nil })
         defer { session.cancel() }
         let origin = screen().frame.origin
         let rect = CGRect(x: origin.x + 60, y: origin.y + 60, width: 160, height: 120)
@@ -148,7 +149,7 @@ final class LongShotPreviewTests: XCTestCase {
                 try await Task.sleep(for: .seconds(10))
                 throw CaptureError.noDisplays
             })
-        }, resolveRegion: { _, selection in
+        }, resolveRegion: { _, selection, _ in
             let body = selection.insetBy(dx: 20, dy: 20)
             return ScrollRegionResolution(viewport: body, content: body)
         })
@@ -173,7 +174,74 @@ final class LongShotPreviewTests: XCTestCase {
         XCTAssertEqual(window.title, "正在截取长图")
     }
 
+    func testManualRightwardCaptureKeepsEarlyFramesWithoutWheelEvents() async throws {
+        try requireWindowServer()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let config = ConfigStore(fileURL: directory.appendingPathComponent("settings.json"))
+        config.update { $0.longShot.autoScroll = false; $0.privacy.enabled = false }
+        let rect = CGRect(x: 100, y: 100, width: 180, height: 90)
+        // An unmapped display ID makes the synthetic stream the sole source of output pixels.
+        let display = ScreenDescriptor(id: .max, frame: rect, visibleFrame: screen().visibleFrame,
+                                       scale: 1, isMain: false, localizedName: "Test")
+        let page = try XCTUnwrap(image(width: 90, height: 360, patterned: true).rotated(clockwise: true))
+        func frame(at x: Int) throws -> CGImage {
+            try XCTUnwrap(page.cropping(to: CGRect(x: x, y: 0, width: 180, height: 90)))
+        }
+        for finishDuringProbe in [false, true] {
+            let release = DispatchSemaphore(value: 0)
+            let probing = expectation(description: "Look up the selected horizontal viewport")
+            let streamer = ScreenStreamer(loadContent: {
+                try await Task.sleep(for: .seconds(10))
+                throw CaptureError.noDisplays
+            })
+            let session = LongShotSession(environment: AppEnvironment(config: config), makeStreamer: { streamer },
+                                         resolveRegion: { point, selection, direction in
+                XCTAssertEqual(point, CGPoint(x: rect.midX, y: rect.midY))
+                XCTAssertEqual(direction, .right)
+                probing.fulfill()
+                _ = release.wait(timeout: .now() + 3)
+                return finishDuringProbe ? ScrollRegionResolution(viewport: selection, content: selection) : nil
+            })
+            defer { session.cancel() }
+            let first = try frame(at: 0)
+            session.beginCapturing(rect: rect, screen: display, initialImage: finishDuringProbe ? first : nil, direction: .right)
+            if !finishDuringProbe { streamer.onFrame?(.init(image: first, timestamp: Date())) }
+            await fulfillment(of: [probing], timeout: 2)
+            let views = descendants(try XCTUnwrap(try previewWindow().contentView))
+            let live = try XCTUnwrap(views.compactMap { $0 as? LongShotPreviewView }.first)
+            // The first and last screen have no overlap. Dropping the middle frame breaks the stitch.
+            for x in [0, 0, 90, 180, 180] { streamer.onFrame?(.init(image: try frame(at: x), timestamp: Date())) }
+            await withCheckedContinuation { continuation in DispatchQueue.main.async { continuation.resume() } }
+            if finishDuringProbe { session.finish() }
+            release.signal()
+            if !finishDuringProbe {
+                for _ in 0..<100 where live.image?.width != page.width { try await Task.sleep(for: .milliseconds(10)) }
+                XCTAssertEqual(live.image?.width, page.width)
+                session.finish()
+            }
+            for _ in 0..<200 {
+                if NSApp.windows.contains(where: { $0.isVisible && $0.title == "长截图预览" }) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let result = try previewWindow()
+            XCTAssertEqual(result.title, "长截图预览")
+            let resultViews = descendants(try XCTUnwrap(result.contentView))
+            let preview = try XCTUnwrap(resultViews.compactMap { $0 as? LongShotPreviewView }.first)
+            XCTAssertEqual(preview.image?.width, page.width)
+            XCTAssertEqual(preview.image?.height, page.height)
+        }
+    }
+
     func testFinishedLongShotOpensSameDocumentInScrollableEditor() async throws {
+        try await checkPreviewEditorHandoff(direction: .down)
+    }
+
+    func testCroppedHorizontalLongShotKeepsPrivacyAndScrollsInEditor() async throws {
+        try await checkPreviewEditorHandoff(direction: .right)
+    }
+
+    private func checkPreviewEditorHandoff(direction: LongShotDirection) async throws {
         try requireWindowServer()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -193,8 +261,10 @@ final class LongShotPreviewTests: XCTestCase {
         defer { session.cancel() }
         let display = screen()
         let rect = CGRect(x: display.frame.minX + 60, y: display.frame.minY + 60, width: 300, height: 220)
-        let screenshot = image(width: Int(rect.width * display.scale), height: Int(3000 * display.scale))
-        session.beginCapturing(rect: rect, screen: display, initialImage: screenshot)
+        let horizontal = direction == .right
+        let screenshot = image(width: Int((horizontal ? 3000 : rect.width) * display.scale),
+                               height: Int((horizontal ? rect.height : 3000) * display.scale))
+        session.beginCapturing(rect: rect, screen: display, initialImage: screenshot, direction: direction)
         XCTAssertTrue(environment.isUpdateInteractionBusy)
 
         let liveContent = try XCTUnwrap(try previewWindow().contentView)
@@ -213,9 +283,13 @@ final class LongShotPreviewTests: XCTestCase {
         let editor = try XCTUnwrap(previewLayer.controller)
         defer { editor.close() }
         let document = editor.document
-        let mask = PrivacyMaskItem(bounds: CGRect(x: 12, y: 120, width: 80, height: 20),
+        let mask = PrivacyMaskItem(bounds: CGRect(x: horizontal ? 450 : 12, y: 120, width: 80, height: 20),
                                    appearance: .init(style: .solid, rgb: 0))
         editor.add(mask)
+        if horizontal {
+            let previewView = try XCTUnwrap(views.compactMap { $0 as? LongShotPreviewView }.first)
+            previewView.setQuickCrop(0.1...0.9)
+        }
 
         let edit = try XCTUnwrap(views.compactMap { $0 as? NSButton }.first { $0.title == "编辑" })
         edit.performClick(nil)
@@ -234,10 +308,20 @@ final class LongShotPreviewTests: XCTestCase {
 
         let scroll = try XCTUnwrap(editorLayer.enclosingScrollView)
         let scrollDocument = try XCTUnwrap(scroll.documentView)
-        XCTAssertGreaterThan(scrollDocument.frame.height, scroll.contentSize.height)
-        scroll.contentView.scroll(to: CGPoint(x: 0, y: 100))
-        scroll.reflectScrolledClipView(scroll.contentView)
-        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+        if horizontal {
+            XCTAssertEqual(document.outputPixelBounds, CGRect(x: CGFloat(screenshot.width) * 0.1, y: 0,
+                                                              width: CGFloat(screenshot.width) * 0.8,
+                                                              height: CGFloat(screenshot.height)))
+            XCTAssertGreaterThan(scrollDocument.frame.width, scroll.contentSize.width)
+            scroll.contentView.scroll(to: CGPoint(x: 100, y: 0))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertGreaterThan(scroll.contentView.bounds.minX, 0)
+        } else {
+            XCTAssertGreaterThan(scrollDocument.frame.height, scroll.contentSize.height)
+            scroll.contentView.scroll(to: CGPoint(x: 0, y: 100))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+        }
         editor.close()
         XCTAssertFalse(environment.isUpdateInteractionBusy)
     }
@@ -351,10 +435,10 @@ final class LongShotPreviewTests: XCTestCase {
         let content = try XCTUnwrap(try previewWindow().contentView)
         let button = try XCTUnwrap(descendants(content).compactMap { $0 as? NSButton }.first { $0.title == "去除底部留白" })
         button.performClick(nil)
-        XCTAssertEqual(LongShotPreviewPanel.cropVertically(original, fraction: panel.verticalCropFraction).height, 1)
+        XCTAssertEqual(LongShotPreviewPanel.crop(original, direction: .down, fraction: panel.cropFraction).height, 1)
         XCTAssertEqual(button.title, "还原底部留白")
         button.performClick(nil)
-        XCTAssertEqual(panel.verticalCropFraction, 0...1)
+        XCTAssertEqual(panel.cropFraction, 0...1)
         XCTAssertEqual(button.title, "去除底部留白")
     }
 
@@ -363,14 +447,14 @@ final class LongShotPreviewTests: XCTestCase {
         let panel = LongShotPreviewPanel()
         defer { panel.close() }
         panel.showLive(on: screen(), avoiding: nil, onFinish: {}, onCancel: {})
-        panel.update(image: image(height: 3000), viewportHeight: 500)
+        panel.update(image: image(height: 3000), viewportLength: 500)
         let content = try XCTUnwrap(try previewWindow().contentView)
         let scroll = try XCTUnwrap(descendants(content).compactMap { $0 as? NSScrollView }.first)
         let document = try XCTUnwrap(scroll.documentView)
         XCTAssertEqual(scroll.contentView.bounds.maxY, document.frame.maxY, accuracy: 1)
         scroll.contentView.scroll(to: .zero)
         scroll.reflectScrolledClipView(scroll.contentView)
-        panel.update(image: image(height: 4000), viewportHeight: 500)
+        panel.update(image: image(height: 4000), viewportLength: 500)
         XCTAssertEqual(scroll.contentView.bounds.minY, 0, accuracy: 1,
                        "回看旧内容时不能被新帧强制拉回底部")
     }
@@ -432,6 +516,38 @@ final class LongShotPreviewTests: XCTestCase {
         XCTAssertEqual(finished, 1)
         XCTAssertTrue(window.performKeyEquivalent(with: keyEvent(code: 53, characters: "\u{1b}", window: window)))
         XCTAssertEqual(cancelled, 1)
+    }
+
+    func testHorizontalLivePreviewFollowsRightEdgeUntilScrolledBack() throws {
+        try requireWindowServer()
+        let panel = LongShotPreviewPanel()
+        defer { panel.close() }
+        panel.showLive(on: screen(), avoiding: nil, direction: .right, onFinish: {}, onCancel: {})
+        panel.update(image: image(width: 3000, height: 500), viewportLength: 600)
+        let content = try XCTUnwrap(try previewWindow().contentView)
+        let scroll = try XCTUnwrap(descendants(content).compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertGreaterThan(document.frame.width, scroll.contentSize.width)
+        XCTAssertEqual(scroll.contentView.bounds.maxX, document.frame.maxX, accuracy: 1)
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        panel.update(image: image(width: 4000, height: 500), viewportLength: 600)
+        XCTAssertEqual(scroll.contentView.bounds.minX, 0, accuracy: 1)
+    }
+
+    func testHorizontalCropAndEditorKeepOriginalCoordinatesAndReadableScale() throws {
+        let bounds = CGRect(x: 20, y: 45, width: 2000, height: 400)
+        let cropped = LongShotPreviewPanel.croppedBounds(bounds, direction: .right, fraction: 0.125...0.75)
+        XCTAssertEqual(cropped, CGRect(x: 270, y: 45, width: 1250, height: 400))
+        let bitmap = image(width: 2000, height: 400)
+        let output = LongShotPreviewPanel.crop(bitmap, direction: .right, fraction: 0.125...0.75)
+        XCTAssertEqual(output.width, 1250)
+        XCTAssertEqual(output.height, 400)
+
+        let viewport = CGSize(width: 600, height: 300)
+        let layout = CanvasLayout(canvas: bounds.size, in: viewport, direction: .right)
+        XCTAssertEqual(layout.fitted, CGSize(width: 1500, height: 300))
+        XCTAssertEqual(layout.origin, .zero)
     }
 
     func testResultUnmodifiedEscapeClosesPreview() throws {

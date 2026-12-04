@@ -2,7 +2,7 @@ import Foundation
 import TapSnapActionsBar
 
 enum SelectionToolbar {
-    private static let captureModes: [ActionKind] = [.longShot, .record]
+    private static let captureModes: [ActionKind] = [.longShot, .horizontalLongShot, .record]
     private static let overflow = ActionsBarModel.defaultOverflow.filter { !captureModes.contains($0) }
     private static let standardModel = ActionsBarModel(
         outputActions: captureModes + [.edit] + ActionsBarModel.defaultOutputActions.filter { $0 != .copy },
@@ -36,12 +36,16 @@ enum SelectionToolbar {
         var model = copiesOnConfirm ? standardModel : editConfirmationModel
         let fixedModes = singleScreen ? Set(captureModes) : []
         if !singleScreen { model.outputActions.removeAll(where: captureModes.contains) }
-        let layout = model.layout(availableWidth: availableWidth, priorityOutputs: outputPriority,
+        var layout = model.layout(availableWidth: availableWidth, priorityOutputs: outputPriority,
                                   fixedOutputs: copiesOnConfirm ? fixedModes.union([.edit]) : fixedModes,
                                   showsHistory: false)
         if copiesOnConfirm, layout.width > availableWidth {
+            layout = model.layout(availableWidth: availableWidth, priorityOutputs: outputPriority,
+                                  fixedOutputs: fixedModes, showsHistory: false)
+        }
+        if singleScreen, layout.width > availableWidth {
             return model.layout(availableWidth: availableWidth, priorityOutputs: outputPriority,
-                                fixedOutputs: fixedModes, showsHistory: false)
+                                fixedOutputs: [.longShot, .horizontalLongShot], showsHistory: false)
         }
         return layout
     }

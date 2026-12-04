@@ -29,11 +29,11 @@ final class CompletionOutputTests: XCTestCase {
     }
 
     func testAutomaticScrollKeepsOverlapAndBoundsUntrustedSettings() {
-        let policy = AutomaticScrollPolicy(viewportHeight: 300, configuredStep: 800,
+        let policy = AutomaticScrollPolicy(viewportLength: 300, configuredStep: 800,
                                            intervalMilliseconds: 120, overlap: 0.15)
         XCTAssertEqual(policy.step, 195)
         XCTAssertEqual(policy.interval, 0.3)
-        let invalid = AutomaticScrollPolicy(viewportHeight: .nan, configuredStep: -1,
+        let invalid = AutomaticScrollPolicy(viewportLength: .nan, configuredStep: -1,
                                             intervalMilliseconds: -20, overlap: .nan)
         XCTAssertEqual(invalid.step, 1)
         XCTAssertEqual(invalid.interval, 0.3)

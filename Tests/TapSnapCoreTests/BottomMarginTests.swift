@@ -28,6 +28,16 @@ final class BottomMarginTests: XCTestCase {
         XCTAssertEqual(ImageCrop.blankBottomRows(in: try image(lastMark: nil)), 0)
     }
 
+    func testTrailingColumnsKeepFaintEdgePixelsAcrossChunks() throws {
+        for mark in [0, 1, 201, 237, 440] {
+            let original = try image(lastMark: mark)
+            let horizontal = try XCTUnwrap(original.rotated(clockwise: false))
+            XCTAssertEqual(ImageCrop.blankTrailingPixels(in: horizontal, direction: .right), 440 - mark)
+        }
+        let blank = try image(lastMark: nil)
+        XCTAssertEqual(ImageCrop.blankTrailingPixels(in: blank, direction: .right), 0)
+    }
+
     func testRGB16NearWhiteSurvivesBeforeAndAfterAddingMarksToACrop() throws {
         let width = 64, height = 48
         var samples = [UInt16](repeating: .max, count: width * height * 4)

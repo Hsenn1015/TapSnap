@@ -13,9 +13,11 @@ import UniformTypeIdentifiers
 final class LongShotSession: NSObject {
     private let environment: AppEnvironment
     private let makeStreamer: () -> ScreenStreamer
-    private let resolveRegion: (CGPoint, CGRect) -> ScrollRegionResolution?
+    private let resolveRegion: (CGPoint, CGRect, LongShotDirection) -> ScrollRegionResolution?
     private var streamer: ScreenStreamer?
-    private let stitcher = FrameStitcher()
+    private var stitcher = LongShotStitcher(direction: .down)
+    private var direction: LongShotDirection { stitcher.direction }
+    private var forward: String { direction == .right ? "向右" : "向下" }
     private var selectionRect: CGRect?
     private var screen: ScreenDescriptor?
     private let preview = LongShotPreviewPanel()
@@ -47,6 +49,7 @@ final class LongShotSession: NSObject {
     private var scrollProcessID: pid_t?
     private var selectionImage: CGImage?
     private var pendingFrame: CGImage?
+    private var hasBufferedHorizontalFrames = false
     private var queuedLiveFrame: CGImage?
     private var regionWindow: SelectionOverlayWindow?
     private var regionRequestID = UUID()
@@ -59,7 +62,7 @@ final class LongShotSession: NSObject {
     var hasActiveSession: Bool { state != .idle }
 
     init(environment: AppEnvironment, makeStreamer: @escaping () -> ScreenStreamer = { ScreenStreamer() },
-         resolveRegion: @escaping (CGPoint, CGRect) -> ScrollRegionResolution? = ScrollRegionResolver.resolve) {
+         resolveRegion: @escaping (CGPoint, CGRect, LongShotDirection) -> ScrollRegionResolution? = ScrollRegionResolver.resolve) {
         self.environment = environment
         self.makeStreamer = makeStreamer
         self.resolveRegion = resolveRegion
@@ -77,12 +80,14 @@ final class LongShotSession: NSObject {
     }
 
     /// 框选完成后由 `CaptureCoordinator` 调用，进入持续抓帧阶段。
-    func beginCapturing(rect: CGRect, screen: ScreenDescriptor, initialImage: CGImage? = nil, forcePrivacy: Bool = false) {
+    func beginCapturing(rect: CGRect, screen: ScreenDescriptor, initialImage: CGImage? = nil,
+                        forcePrivacy: Bool = false, direction: LongShotDirection = .down) {
         guard state == .idle else {
             preview.showExisting()
             return
         }
-        guard rect.width * screen.scale > 16, rect.height * screen.scale > 32 else {
+        let right = direction == .right
+        guard rect.width * screen.scale > (right ? 32 : 16), rect.height * screen.scale > (right ? 16 : 32) else {
             environment.toast.warning("选区太小，请重新选择较大的滚动区域")
             return
         }
@@ -101,13 +106,15 @@ final class LongShotSession: NSObject {
         scrollProcessID = nil
         selectionImage = initialImage
         pendingFrame = nil
+        hasBufferedHorizontalFrames = false
         queuedLiveFrame = nil
-        stitchingQueue.async { [stitcher] in stitcher.reset() }
+        stitcher = LongShotStitcher(direction: direction)
 
         // 预览窗同时充当控制条：完成 / 取消都在它上面。
         preview.showLive(
             on: screen,
             avoiding: rect,
+            direction: direction,
             theme: environment.theme,
             onFinish: { [weak self] in self?.finish() },
             onCancel: { [weak self] in self?.cancel() },
@@ -115,7 +122,9 @@ final class LongShotSession: NSObject {
             onToggleAutomaticScroll: { [weak self] in self?.toggleAutomaticScroll() }
         )
         scrollMonitor = NSEvent.addGlobalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
-            guard event.scrollingDeltaY != 0 else { return }
+            let moved = right ? (event.scrollingDeltaX != 0 || (event.modifierFlags.contains(.shift) && event.scrollingDeltaY != 0))
+                              : event.scrollingDeltaY != 0
+            guard moved else { return }
             let wheel = event.cgEvent
             if let wheel, Self.isAutomaticWheel(wheel) { return }
             let point = wheel?.location ?? CursorSnapshot.current().location
@@ -150,6 +159,7 @@ final class LongShotSession: NSObject {
         if environment.config.settings.longShot.autoScroll {
             requestAutomaticScroll(afterHandoff: true)
         }
+        prepareManualHorizontalRegion()
     }
 
     private func handle(_ frame: ScreenStreamer.Frame, sessionID id: UUID) {
@@ -160,19 +170,29 @@ final class LongShotSession: NSObject {
         }
         guard let rect = selectionRect, let screen,
               let cropped = Self.cropFrame(frame.image, rect: rect, screen: screen) else { return }
-        if processingFrame {
-            // 正在拼上一帧时仅保留最新到达的一帧，拼完立刻无缝衔接，避免慢帧丢弃导致预览一顿一顿。
-            if layoutReady && !resolvingRegion { queuedLiveFrame = cropped }
-            return
-        }
         if selectionImage == nil {
             selectionImage = cropped
             append(cropped, sessionID: id)
+            prepareManualHorizontalRegion()
+        } else if direction == .right && (!layoutReady || resolvingRegion) {
+            // Keyboard navigation and scrollbar drags deliver frames without wheel events.
+            hasBufferedHorizontalFrames = true
+            stitchingQueue.async { [stitcher] in stitcher.bufferWhileResolving(cropped) }
+            prepareManualHorizontalRegion()
+        } else if processingFrame {
+            // 正在拼上一帧时仅保留最新到达的一帧，拼完立刻无缝衔接，避免慢帧丢弃导致预览一顿一顿。
+            if layoutReady && !resolvingRegion { queuedLiveFrame = cropped }
         } else if !layoutReady || resolvingRegion {
             pendingFrame = cropped
         } else {
             append(cropped, sessionID: id)
         }
+    }
+
+    private func prepareManualHorizontalRegion() {
+        guard direction == .right, !automaticRequested, !layoutReady, !resolvingRegion,
+              regionWindow == nil, selectionImage != nil, let selectionRect else { return }
+        findScrollRegion(at: selectionRect.center, within: selectionRect, automatically: false)
     }
 
     func didScroll(at point: CGPoint) {
@@ -191,8 +211,8 @@ final class LongShotSession: NSObject {
         let id = sessionID
         let requestID = UUID()
         regionRequestID = requestID
-        regionQueue.asyncAfter(deadline: .now() + delay) { [weak self, resolveRegion] in
-            let resolution = resolveRegion(point, selection)
+        regionQueue.asyncAfter(deadline: .now() + delay) { [weak self, resolveRegion, direction] in
+            let resolution = resolveRegion(point, selection, direction)
             DispatchQueue.main.async {
                 guard let self, self.sessionID == id, self.regionRequestID == requestID,
                       self.state == .capturing, self.regionWindow == nil else { return }
@@ -261,9 +281,9 @@ final class LongShotSession: NSObject {
                           y: (content.minY - selectionRect.minY) * scaleY,
                           width: content.width * scaleX, height: content.height * scaleY)
             .integral.intersection(CGRect(x: 0, y: 0, width: selectionImage.width, height: selectionImage.height))
-        stitchingQueue.async { [weak self] in
+        stitchingQueue.async { [weak self, stitcher] in
             guard let self else { return }
-            let result = Result { try self.stitcher.setScrollingRect(rect) }
+            let result = Result { try stitcher.setScrollingRect(rect, in: selectionImage) }
             DispatchQueue.main.async {
                 guard self.sessionID == id, self.regionRequestID == requestID, self.state == .capturing else { return }
                 self.resolvingRegion = false
@@ -273,7 +293,7 @@ final class LongShotSession: NSObject {
                     self.scrollProcessID = processID
                     self.layoutReady = true
                     Log.shared.info("长截图布局：原帧 \(selectionImage.width)×\(selectionImage.height)，\(source.rawValue) \(rect)")
-                    self.preview.updateStatus("已确定滚动区域，请继续向下滚动")
+                    self.preview.updateStatus("已确定滚动区域，请继续\(self.forward)滚动")
                     self.resumeAfterRegionSelection(sessionID: id)
                 case .failure(let error):
                     if case StitchingError.invalidScrollingRegion = error, source == .system {
@@ -297,14 +317,21 @@ final class LongShotSession: NSObject {
         pauseAutomaticScroll(message: nil)
         // Keep stitching the complete first selection, without inferring an automatic scroll target.
         layoutReady = true
-        preview.updateStatus("已沿用原选区，可手动向下滚动")
+        preview.updateStatus("已沿用原选区，可手动\(forward)滚动")
         Log.shared.info("长截图：系统未返回可用滚动视口，沿用原选区手动滚动")
         resumeAfterRegionSelection(sessionID: id)
     }
 
     private func resumeAfterRegionSelection(sessionID id: UUID) {
-        if let frame = pendingFrame {
+        guard !processingFrame else { return }
+        if hasBufferedHorizontalFrames, let selectionImage {
+            hasBufferedHorizontalFrames = false
+            append(selectionImage, sessionID: id, flushBuffered: true)
+        } else if let frame = pendingFrame {
             pendingFrame = nil
+            append(frame, sessionID: id)
+        } else if let frame = queuedLiveFrame {
+            queuedLiveFrame = nil
             append(frame, sessionID: id)
         } else {
             startAutomaticScrollIfReady()
@@ -338,37 +365,36 @@ final class LongShotSession: NSObject {
         return ImageCrop.crop(image, to: localRect.snapped(to: scale), scale: scale)
     }
 
-    private func append(_ cropped: CGImage, sessionID id: UUID,
+    private func append(_ cropped: CGImage, sessionID id: UUID, flushBuffered: Bool = false,
                         onAutomaticResult: ((Result<Bool, Error>) -> Void)? = nil) {
         processingFrame = true
-        stitchingQueue.async {
-            let previousHeight = self.stitcher.currentImage?.height ?? 0
-            let result = Result { try self.stitcher.append(cropped) }
-            let hasFixedRegions = self.stitcher.hasFixedRegions
+        stitchingQueue.async { [stitcher] in
+            let result = Result { try flushBuffered ? stitcher.appendBufferedFrames() : stitcher.append(cropped) }
+            let hasFixedRegions = stitcher.hasFixedRegions
             DispatchQueue.main.async {
                 if self.sessionID == id { self.processingFrame = false }
                 guard self.sessionID == id, self.state == .capturing else {
                     onAutomaticResult?(.failure(CancellationError()))
                     return
                 }
-                if case .success(let stitched) = result, stitched.height > previousHeight {
+                if case .success(let stitched?) = result {
                     self.capturedSegments += 1
-                    if stitched.height > cropped.height { self.preview.lockScrollRegion() }
-                    self.preview.update(image: stitched, viewportHeight: CGFloat(cropped.height))
+                    if self.capturedSegments > 1 { self.preview.lockScrollRegion() }
+                    let extent = self.direction == .right ? cropped.width : cropped.height
+                    self.preview.update(image: stitched, viewportLength: CGFloat(extent))
                     if self.layoutReady {
-                        let detail = hasFixedRegions ? "固定区域保留一次，其下留白" : "\(stitched.width) × \(stitched.height) 像素"
+                        let fixedDetail = self.direction == .right ? "固定区域保留一次，右侧留白" : "固定区域保留一次，其下留白"
+                        let detail = hasFixedRegions ? fixedDetail : "\(stitched.width) × \(stitched.height) 像素"
                         self.preview.updateStatus("已拼接 \(self.capturedSegments) 段 · \(detail)")
                     }
                 }
                 if let onAutomaticResult {
-                    onAutomaticResult(result.map { $0.height > previousHeight })
+                    onAutomaticResult(result.map { $0 != nil })
                 } else if case .failure(let error) = result {
                     self.reportStitchingError(error)
                 }
-                if onAutomaticResult == nil, self.layoutReady, !self.resolvingRegion,
-                   let nextQueued = self.queuedLiveFrame {
-                    self.queuedLiveFrame = nil
-                    self.append(nextQueued, sessionID: id)
+                if onAutomaticResult == nil, self.layoutReady, !self.resolvingRegion {
+                    self.resumeAfterRegionSelection(sessionID: id)
                 } else {
                     self.startAutomaticScrollIfReady()
                 }
@@ -389,9 +415,10 @@ final class LongShotSession: NSObject {
             environment.toast.warning("滚动区域发生变化，已保留当前结果；请重新开始")
             finish()
         case StitchingError.reverseScroll where !automatic:
-            preview.updateStatus("当前向上滚动：请回到已截位置，继续向下", isWarning: true)
+            let reverse = direction == .right ? "向左" : "向上"
+            preview.updateStatus("当前\(reverse)滚动：请回到已截位置，继续\(forward)", isWarning: true)
         default:
-            let message = automatic ? "自动滚动已暂停，请回滚少许后继续" : "本帧未拼接：请回滚少许，再缓慢向下滚动"
+            let message = automatic ? "自动滚动已暂停，请回滚少许后继续" : "本帧未拼接：请回滚少许，再缓慢\(forward)滚动"
             preview.updateStatus(message, isWarning: true)
         }
     }
@@ -443,7 +470,8 @@ final class LongShotSession: NSObject {
             return
         }
         let settings = environment.config.settings.longShot
-        let policy = AutomaticScrollPolicy(viewportHeight: scrollViewport.height, configuredStep: settings.scrollStep,
+        let extent = direction == .right ? scrollViewport.width : scrollViewport.height
+        let policy = AutomaticScrollPolicy(viewportLength: extent, configuredStep: settings.scrollStep,
             intervalMilliseconds: settings.scrollIntervalMs, overlap: settings.overlapRatio)
         let target = scrollViewport.center
         guard let window = Self.scrollTargetWindow(at: target, expectedProcess: scrollProcessID),
@@ -493,7 +521,7 @@ final class LongShotSession: NSObject {
                 let grew = try await policy.scrollAndStitch(post: {
                     // Use the proven system input route only while the pointer is still over
                     // the original window. A move immediately stops the remaining wheel pulses.
-                    guard let event = Self.automaticWheel($0, source: eventSource),
+                    guard let event = Self.automaticWheel($0, source: eventSource, direction: direction),
                           let current = CGEvent(source: nil)?.location, current == pointer,
                           !self.preview.isUnderPointer(at: current, desktopTop: desktopTop) else { return false }
                     event.location = current
@@ -568,9 +596,10 @@ final class LongShotSession: NSObject {
         return nil
     }
 
-    static func automaticWheel(_ delta: Int32, source: CGEventSource) -> CGEvent? {
-        guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: 1,
-                                  wheel1: delta, wheel2: 0, wheel3: 0) else { return nil }
+    static func automaticWheel(_ delta: Int32, source: CGEventSource, direction: LongShotDirection = .down) -> CGEvent? {
+        let right = direction == .right
+        guard let event = CGEvent(scrollWheelEvent2Source: source, units: .pixel, wheelCount: right ? 2 : 1,
+                                  wheel1: right ? 0 : delta, wheel2: right ? delta : 0, wheel3: 0) else { return nil }
         event.setIntegerValueField(.eventSourceUserData, value: Self.automaticEventTag)
         return event
     }
@@ -606,7 +635,9 @@ final class LongShotSession: NSObject {
 
     func finish() {
         guard state == .capturing else { return }
-        let finalRect = layoutReady ? selectionRect : nil
+        let horizontal = direction == .right
+        let finalRect = layoutReady || horizontal ? selectionRect : nil
+        let bufferedFrames = horizontal ? [pendingFrame, queuedLiveFrame].compactMap { $0 } : []
         state = .finishing
         stopRegionSelection()
         let id = sessionID
@@ -623,14 +654,18 @@ final class LongShotSession: NSObject {
             }
             guard sessionID == id, state == .finishing else { return }
             let finalFrame = lastFrame
-            stitchingQueue.async { [weak self] in
+            stitchingQueue.async { [weak self, stitcher] in
                 guard let self else { return }
+                // If the AX lookup is still in flight, drain observations in order using the selection.
                 var finalFrameRejected = false
-                if let finalFrame {
-                    do { _ = try self.stitcher.append(finalFrame) }
-                    catch { finalFrameRejected = true }
+                do { try stitcher.appendBufferedFrames() } catch { finalFrameRejected = true }
+                for frame in bufferedFrames + [finalFrame].compactMap({ $0 }) {
+                    do {
+                        try stitcher.append(frame)
+                        finalFrameRejected = false
+                    } catch { finalFrameRejected = true }
                 }
-                let image = try? self.stitcher.finish()
+                let image = stitcher.image
                 let rejected = finalFrameRejected
                 DispatchQueue.main.async {
                     guard self.sessionID == id, self.state == .finishing else { return }
@@ -660,33 +695,39 @@ final class LongShotSession: NSObject {
         preview.close()
         streamer?.stop()
         streamer = nil
-        stitchingQueue.async { [stitcher] in stitcher.reset() }
+        stitcher = LongShotStitcher(direction: .down)
     }
 
     // MARK: - 结果处理
 
     private func presentResult(_ image: CGImage) {
         state = .result
+        let direction = self.direction
         let scale = screen?.scale ?? 1
         let document = EditDocument(baseImage: image, scale: scale, sourceTopLeft: selectionRect?.origin)
         let editor = EditController(environment: environment, image: image, scale: scale,
-                                    style: environment.defaultEditStyle, scrollsLongImage: true, restoring: document)
+                                    style: environment.defaultEditStyle, longShotDirection: direction, restoring: document)
         privacyEditor = editor
         if forcePrivacy || environment.config.settings.privacy.enabled { editor.scanPrivacy() }
+        func outputBounds(_ fraction: ClosedRange<CGFloat>) -> CGRect {
+            LongShotPreviewPanel.croppedBounds(document.outputPixelBounds, direction: direction, fraction: fraction)
+        }
         let renderedOutput: () -> CGImage? = { [weak self] in
             guard let self, let rendered = self.privacyEditor?.renderedImage() else { return nil }
-            return LongShotPreviewPanel.cropVertically(rendered, fraction: self.preview.verticalCropFraction)
+            return LongShotPreviewPanel.crop(rendered, direction: direction, fraction: self.preview.cropFraction)
         }
-        preview.showResult(image, actions: [
+        preview.showResult(image, direction: direction, actions: [
             ("贴图", { [weak self] in
-                guard let self, let editor = self.privacyEditor, let output = renderedOutput() else { return }
-                self.environment.pinGroups.show(output, from: editor.outputTopLeft, scale: scale) {
+                guard let self, let output = renderedOutput() else { return }
+                let topLeft = document.outputTopLeft(for: outputBounds(self.preview.cropFraction))
+                self.environment.pinGroups.show(output, from: topLeft, scale: scale) {
                     self.cancel()
                 }
             }),
             ("复制", { [weak self] in
-                guard let self, let editor = self.privacyEditor, let output = renderedOutput() else { return }
-                self.environment.pinTransfer.copy(output, scale: scale, sourceTopLeft: editor.outputTopLeft,
+                guard let self, let output = renderedOutput() else { return }
+                let topLeft = document.outputTopLeft(for: outputBounds(self.preview.cropFraction))
+                self.environment.pinTransfer.copy(output, scale: scale, sourceTopLeft: topLeft,
                                                   kind: .longShot, successMessage: "已复制长图")
             }),
             ("保存", { [weak self] in
@@ -695,11 +736,7 @@ final class LongShotSession: NSObject {
             }),
         ], theme: environment.theme, privacyEditor: editor, dragImageProvider: renderedOutput, onEdit: { [weak self] in
             guard let self, self.state == .result, let editor = self.privacyEditor else { return }
-            var bounds = editor.document.outputPixelBounds
-            let kept = LongShotPreviewPanel.retainedRows(Int(bounds.height), fraction: self.preview.verticalCropFraction)
-            bounds.origin.y += CGFloat(kept.lowerBound)
-            bounds.size.height = CGFloat(kept.count)
-            editor.applyOutputCrop(bounds)
+            editor.applyOutputCrop(outputBounds(self.preview.cropFraction))
             // 同一个编辑文档交给编辑器，保留已加的遮盖和正在进行的扫描。
             self.privacyEditor = nil
             self.cancel()

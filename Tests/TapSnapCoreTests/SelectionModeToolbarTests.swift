@@ -131,6 +131,25 @@ final class SelectionModeToolbarTests: XCTestCase {
         XCTAssertEqual(received, [CGRect(x: 120, y: 110, width: 250, height: 150)])
     }
 
+    func testLongShotShortcutSelectionOffersRightAndConfirmsDownByDefault() throws {
+        let view = makeView()
+        var right: [CGRect] = []
+        var down: [CGRect] = []
+        view.onHorizontalLongShot = { right.append($0) }
+        view.onFinish = { if let rect = $0 { down.append(rect) } }
+        let region = CGRect(x: 100, y: 100, width: 250, height: 150)
+        try drag(view, from: region.origin, to: CGPoint(x: region.maxX, y: region.maxY))
+
+        let layout = try XCTUnwrap(view.barLayout())
+        XCTAssertEqual(layout.buttons.map(\.action), [.cancel, .confirm, .horizontalLongShot])
+        XCTAssertEqual(layout.primaryAction, .confirm)
+        try click(.horizontalLongShot, in: view)
+        XCTAssertEqual(right, [region])
+        XCTAssertTrue(down.isEmpty)
+        view.keyDown(with: try key(36))
+        XCTAssertEqual(down, [region])
+    }
+
     func testCopyButtonAndCommandCUseOnlyTheFinalSelection() throws {
         let view = makeView()
         var copied: [CGRect] = []
@@ -198,7 +217,9 @@ final class SelectionModeToolbarTests: XCTestCase {
             XCTAssertTrue(view.bounds.contains(layout.background))
             XCTAssertLessThan(layout.background.maxY, outline.minY)
             XCTAssertEqual(layout.background.midX, selected.midX, accuracy: 0.5)
-            XCTAssertTrue(Set(layout.actions.outputActions).isSuperset(of: [.longShot, .record, .pin, .edit, .save]))
+            XCTAssertTrue(Set(layout.actions.outputActions).isSuperset(of: [.longShot, .horizontalLongShot, .record, .pin, .edit, .save]))
+            let downIndex = try XCTUnwrap(layout.actions.outputActions.firstIndex(of: .longShot))
+            XCTAssertEqual(layout.actions.outputActions.dropFirst(downIndex + 1).first, .horizontalLongShot)
             frames.append(layout.background)
 
             let hover = CGPoint(x: layout.background.midX, y: layout.background.midY)
@@ -415,7 +436,9 @@ final class SelectionModeToolbarTests: XCTestCase {
     }
 
     func testQuickToolbarKeepsCommonActionsVisibleInNarrowViewport() throws {
-        let cases: [(CGFloat, [ActionKind])] = [(215, [.longShot, .record]), (224, [.longShot, .record, .edit])]
+        let cases: [(CGFloat, [ActionKind])] = [(186, [.longShot, .horizontalLongShot]),
+                                                 (215, [.longShot, .horizontalLongShot, .record]),
+                                                 (253, [.longShot, .horizontalLongShot, .record, .edit])]
         for (width, actions) in cases {
             let view = makeView(size: CGSize(width: width, height: 400))
             view.onLongShot = { _ in }
@@ -504,6 +527,7 @@ final class SelectionModeToolbarTests: XCTestCase {
         XCTAssertEqual(crossScreen.outputActions, [.ocr, .pin])
         XCTAssertFalse(crossScreen.overflow.contains(.record))
         XCTAssertFalse(crossScreen.overflow.contains(.longShot))
+        XCTAssertFalse(crossScreen.overflow.contains(.horizontalLongShot))
         XCTAssertTrue(crossScreen.overflow.contains(.pen))
 
         let preset = SelectionToolbar.layout(availableWidth: 396, pinned: actions, copiesOnConfirm: false)

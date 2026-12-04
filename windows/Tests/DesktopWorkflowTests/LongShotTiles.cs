@@ -47,6 +47,39 @@ internal static partial class Program
         Console.WriteLine("PASS wide, tall and two-dimensional long-shot preview tile coverage.");
     }
 
+    internal static async Task CheckHorizontalLongShotImmediateFinish()
+    {
+        const int width = 240, height = 96, shift = 57;
+        var sheet = new byte[(width + shift) * height * 4];
+        new Random(991).NextBytes(sheet);
+        for (int i = 3; i < sheet.Length; i += 4) sheet[i] = 255;
+        var full = BitmapSource.Create(width + shift, height, 96, 96, PixelFormats.Bgra32, null, sheet, (width + shift) * 4);
+        var first = Images.CropDetached(full, new Int32Rect(0, 0, width, height));
+        var latest = Images.CropDetached(full, new Int32Rect(shift, 0, width, height));
+        latest.Freeze();
+
+        foreach (bool auto in new[] { false, true })
+        {
+            // Off-desktop coordinates keep UIA from detecting scrollable controls on the test runner.
+            var area = new System.Drawing.Rectangle(-90000, -90000, width, height);
+            var result = new TaskCompletionSource<BitmapSource>();
+            var window = new LongShotWindow(area, _ => latest, image => result.TrySetResult(image),
+                new Settings { LongShotAutoScroll = auto }, first, horizontal: true);
+            window.Loaded += (_, _) => ButtonNamed(window, "完成").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            try
+            {
+                window.Show();
+                var output = await result.Task.WaitAsync(TimeSpan.FromSeconds(10));
+                Require(output.PixelWidth == width + shift && output.PixelHeight == height,
+                    "Finishing during initial viewport resolution must capture the first rightward scroll.");
+                var actual = new byte[sheet.Length];
+                output.CopyPixels(actual, (width + shift) * 4, 0);
+                Require(actual.AsSpan().SequenceEqual(sheet), "Immediate completion dropped or duplicated the last scroll.");
+            }
+            finally { if (window.IsVisible) window.Close(); }
+        }
+    }
+
     internal static void CheckScrollStitcherDisambiguation()
     {
         const int width = 320, height = 240, cardHeight = 40;
@@ -93,8 +126,8 @@ internal static partial class Program
         var second = new ScrollFrame(width, height, BuildRepeatingCards(40, uniqueBadges: true, scrollbarTop: 48, jitter: 2));
         var stitcher = new ScrollStitcher(first);
         var status = stitcher.Append(second);
-        Require(status == ScrollAppendStatus.Added && stitcher.AddedRows == 40,
-            $"Expected tolerant interior disambiguation to stitch 40 rows despite moving scrollbar (got {status}, {stitcher.AddedRows}).");
+        Require(status == ScrollAppendStatus.Added && stitcher.AddedPixels == 40,
+            $"Expected tolerant interior disambiguation to stitch 40 rows despite moving scrollbar (got {status}, {stitcher.AddedPixels}).");
 
         // Case 2: Truly identical repeating cards everywhere must still be rejected as ambiguous.
         var identicalFirst = new ScrollFrame(width, height, BuildRepeatingCards(0, uniqueBadges: false, scrollbarTop: 20, jitter: 0));

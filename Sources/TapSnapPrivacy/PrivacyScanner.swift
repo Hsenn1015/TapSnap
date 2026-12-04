@@ -218,17 +218,25 @@ public enum PrivacyScanner {
 
     /// Overlapping bands keep visual detections near a seam at original resolution.
     static func tileRects(width: Int, height: Int) -> [CGRect] {
-        let tileHeight = 2_048
+        let tileSide = 2_048
         let overlap = 192
-        var top = 0
-        var rects: [CGRect] = []
-        while top < height {
-            let length = min(tileHeight, height - top)
-            rects.append(CGRect(x: 0, y: top, width: width, height: length))
-            if top + length == height { break }
-            top += tileHeight - overlap
+        func bands(_ length: Int) -> [Range<Int>] {
+            var bands: [Range<Int>] = []
+            var start = 0
+            while start < length {
+                let end = min(start + tileSide, length)
+                bands.append(start..<end)
+                if end == length { break }
+                start = end - overlap
+            }
+            return bands
         }
-        return rects
+        // Preserve one horizontal pass for ordinary screenshots. Very wide strips
+        // need overlap along x as well to retain small faces and codes in Vision.
+        let columns = width >= tileSide * 2 && width >= 3 * height ? bands(width) : [0..<width]
+        return bands(height).flatMap { rows in
+            columns.map { CGRect(x: $0.lowerBound, y: rows.lowerBound, width: $0.count, height: rows.count) }
+        }
     }
 
     /// 2D overlapping tiles keep small 10-13px UI text inside Vision's internal detector resolution
