@@ -1290,8 +1290,7 @@ public sealed partial class EditorWindow : Window
         SetPrivacyScanning(true);
         try
         {
-            var image = new CroppedBitmap(source, new Int32Rect(left, top, width, height));
-            image.Freeze();
+            var image = Images.CropDetached(source, new Int32Rect(left, top, width, height));
             var detections = await detectMosaic!(image, item.Style.DetectFaces, item.Style.DetectText);
             if (!IsLoaded) return;
             var boxes = detections.Select(detection => Rect.Intersect(detection, new Rect(0, 0, width, height)))

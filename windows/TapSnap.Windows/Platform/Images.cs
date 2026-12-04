@@ -116,4 +116,25 @@ internal static class Images
         bitmap.Freeze();
         return bitmap;
     }
+
+    /// 将子区域像素独立拷贝为新的冻结 BitmapSource，彻底断开对原整屏/大图（CroppedBitmap.Source）的强引用。
+    public static BitmapSource CropDetached(BitmapSource source, Int32Rect rect)
+    {
+        if (source.PixelWidth <= 0 || source.PixelHeight <= 0) return source;
+        int x = Math.Clamp(rect.X, 0, source.PixelWidth - 1);
+        int y = Math.Clamp(rect.Y, 0, source.PixelHeight - 1);
+        int width = Math.Clamp(rect.Width, 1, source.PixelWidth - x);
+        int height = Math.Clamp(rect.Height, 1, source.PixelHeight - y);
+        var format = source.Format;
+        int stride = (width * format.BitsPerPixel + 7) / 8;
+        var pixels = new byte[stride * height];
+        source.CopyPixels(new Int32Rect(x, y, width, height), pixels, stride, 0);
+        var detached = BitmapSource.Create(
+            width, height,
+            source.DpiX > 0 ? source.DpiX : 96,
+            source.DpiY > 0 ? source.DpiY : 96,
+            format, source.Palette, pixels, stride);
+        detached.Freeze();
+        return detached;
+    }
 }

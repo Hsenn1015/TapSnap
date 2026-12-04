@@ -449,9 +449,7 @@ internal sealed class LongShotResultWindow : Window
         int y = TopPixels(image.PixelHeight, topCut);
         int h = CroppedHeight(image.PixelHeight, topCut, bottomCut);
         if (h == image.PixelHeight) return image;
-        var cropped = new CroppedBitmap(image, new Int32Rect(0, y, image.PixelWidth, h));
-        cropped.Freeze();
-        return cropped;
+        return Images.CropDetached(image, new Int32Rect(0, y, image.PixelWidth, h));
     }
 
     private static StackPanel MakeTrimGroup(string label, Slider slider, TextBlock readout)

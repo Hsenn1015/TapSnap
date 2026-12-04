@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
@@ -20,6 +21,7 @@ internal static partial class Program
                 CheckLongShotTiles();
                 CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
+                CheckDetachedCropReleasesSource();
                 await CheckPinActions();
                 app.Shutdown(0);
             }
@@ -30,6 +32,46 @@ internal static partial class Program
             }
         };
         return app.Run();
+    }
+
+    private static void CheckDetachedCropReleasesSource()
+    {
+        var (crop, parentRef) = CreateDetachedCropWithWeakParent();
+        for (int i = 0; i < 4 && parentRef.IsAlive; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+        }
+        Require(crop is not CroppedBitmap && crop.PixelWidth == 64 && crop.PixelHeight == 64,
+            "Detached crop must return a standalone BitmapSource of exact cropped dimensions.");
+        var sample = new byte[4];
+        crop.CopyPixels(new Int32Rect(10, 10, 1, 1), sample, 4, 0);
+        Require(sample[0] == 0x22 && sample[1] == 0x88 && sample[2] == 0xEE,
+            "Detached crop must preserve exact source pixels.");
+        Require(!parentRef.IsAlive,
+            "Detached crop must not retain the full-screen source BitmapSource.");
+        Console.WriteLine("PASS detached crop preserves pixels and releases full-screen source.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static (BitmapSource Crop, WeakReference ParentRef) CreateDetachedCropWithWeakParent()
+    {
+        const int width = 2048, height = 1024;
+        var pixels = new byte[width * height * 4];
+        for (int y = 100; y < 164; y++)
+            for (int x = 200; x < 264; x++)
+            {
+                int i = (y * width + x) * 4;
+                pixels[i] = 0x22;
+                pixels[i + 1] = 0x88;
+                pixels[i + 2] = 0xEE;
+                pixels[i + 3] = 0xFF;
+            }
+        var fullScreen = BitmapSource.Create(width, height, 192, 192, PixelFormats.Bgr32, null, pixels, width * 4);
+        fullScreen.Freeze();
+        var crop = Images.CropDetached(fullScreen, new Int32Rect(200, 100, 64, 64));
+        return (crop, new WeakReference(fullScreen));
     }
 
     private static async Task CheckPinActions()

@@ -344,20 +344,27 @@ internal sealed class PinManager
         {
             if (onPresented is not null)
             {
-                bool notified = false;
+                Action? pending = onPresented;
+                EventHandler? onRendered = null;
+                EventHandler? onClosed = null;
                 void Notify()
                 {
-                    if (notified) return;
-                    notified = true;
-                    onPresented();
+                    var callback = pending;
+                    if (callback is null) return;
+                    pending = null;
+                    if (onRendered is not null) { pin.ContentRendered -= onRendered; onRendered = null; }
+                    if (onClosed is not null) { pin.Closed -= onClosed; onClosed = null; }
+                    callback();
                     if (activate && !info.ClickThrough && pin.IsVisible)
                     {
                         pin.Activate();
                         Keyboard.Focus(pin);
                     }
                 }
-                pin.ContentRendered += (_, _) => Notify();
-                pin.Closed += (_, _) => Notify();
+                onRendered = (_, _) => Notify();
+                onClosed = (_, _) => Notify();
+                pin.ContentRendered += onRendered;
+                pin.Closed += onClosed;
             }
             pin.Show();
             if (onPresented is null && activate && !info.ClickThrough)
@@ -672,6 +679,7 @@ internal sealed class PinWindow : Window
             ocrCts?.Cancel();
             ocrCts?.Dispose();
             ocrCts = null;
+            imageView.Source = null;
         };
         Activated += (_, _) => Keyboard.Focus(this);
         MouseLeftButtonDown += (_, e) =>

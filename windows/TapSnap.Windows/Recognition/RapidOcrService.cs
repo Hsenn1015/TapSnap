@@ -151,14 +151,25 @@ internal static class RapidOcrService
             return;
         try
         {
+            if (cachedEngine is null)
+                return;
             long elapsedTicks = DateTime.UtcNow.Ticks - Volatile.Read(ref lastActivityTicks);
-            if (cachedEngine is not null && elapsedTicks >= IdleUnloadDelay.Ticks)
+            long remainingTicks = IdleUnloadDelay.Ticks - elapsedTicks;
+            if (remainingTicks <= 0)
                 DisposeEngineNoLock();
+            else
+                IdleTimer.Change(TimeSpan.FromTicks(remainingTicks) + TimeSpan.FromMilliseconds(200), Timeout.InfiniteTimeSpan);
         }
         finally
         {
             Gate.Release();
         }
+    }
+
+    private static void ScheduleIdleUnloadNoLock()
+    {
+        Volatile.Write(ref lastActivityTicks, DateTime.UtcNow.Ticks);
+        IdleTimer.Change(IdleUnloadDelay, Timeout.InfiniteTimeSpan);
     }
 
     private static void DisposeEngineNoLock()
@@ -204,12 +215,12 @@ internal static class RapidOcrService
                     }
                 }
 
-                Volatile.Write(ref lastActivityTicks, DateTime.UtcNow.Ticks);
-                IdleTimer.Change(IdleUnloadDelay, Timeout.InfiniteTimeSpan);
                 return RecognitionEngine.OrderLines(output);
             }
             finally
             {
+                if (cachedEngine is not null)
+                    ScheduleIdleUnloadNoLock();
                 Gate.Release();
             }
         }, cancellationToken).ConfigureAwait(false);
@@ -236,6 +247,7 @@ internal static class RapidOcrService
             engine.InitModels(modelSet, sessionOptions);
             cachedEngine = engine;
             cachedKey = resolved.CacheKey;
+            ScheduleIdleUnloadNoLock();
             return engine;
         }
         catch

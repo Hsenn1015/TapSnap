@@ -250,10 +250,8 @@ internal sealed class AnnotationSurface : FrameworkElement
         if (!crop || Crop is not Rect requested) return result;
         Rect selection = privacyMasks.IntegralBounds(requested);
         if (selection.IsEmpty || selection.Width == 0 || selection.Height == 0) return result;
-        var cropped = new CroppedBitmap(result, new Int32Rect(
+        return Images.CropDetached(result, new Int32Rect(
             (int)selection.X, (int)selection.Y, (int)selection.Width, (int)selection.Height));
-        cropped.Freeze();
-        return cropped;
     }
 
     private void DrawDocument(DrawingContext context, bool preview)

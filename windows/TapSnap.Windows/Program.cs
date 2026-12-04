@@ -750,12 +750,17 @@ internal sealed class TapSnapHost : IDisposable
         if (longImage) editor.UseLongShotLayout();
         if (onPresented is not null)
         {
-            bool notified = false;
+            Action? pending = onPresented;
+            EventHandler? onRendered = null;
+            EventHandler? onClosed = null;
             void Notify()
             {
-                if (notified) return;
-                notified = true;
-                onPresented();
+                var callback = pending;
+                if (callback is null) return;
+                pending = null;
+                if (onRendered is not null) { editor.ContentRendered -= onRendered; onRendered = null; }
+                if (onClosed is not null) { editor.Closed -= onClosed; onClosed = null; }
+                callback();
                 if (editor.IsVisible)
                 {
                     Desktop.BringToFront(editor);
@@ -766,8 +771,10 @@ internal sealed class TapSnapHost : IDisposable
                     }, DispatcherPriority.Input);
                 }
             }
-            editor.ContentRendered += (_, _) => Notify();
-            editor.Closed += (_, _) => Notify();
+            onRendered = (_, _) => Notify();
+            onClosed = (_, _) => Notify();
+            editor.ContentRendered += onRendered;
+            editor.Closed += onClosed;
         }
         editor.Show();
         if (onPresented is null) Desktop.BringToFront(editor);

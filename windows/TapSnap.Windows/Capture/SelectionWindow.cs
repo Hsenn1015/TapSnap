@@ -29,13 +29,14 @@ internal sealed record Selection(BitmapSource Image, DrawingRect ScreenRegion, C
 
 internal sealed class SelectionWindow : Window
 {
-    private readonly BitmapSource screenshot;
+    private BitmapSource? screenshot;
     private readonly DrawingRect monitor;
     private readonly CaptureAction action;
     private readonly bool windowsOnly;
     private readonly Settings settings;
     private readonly CaptureSession session;
     private readonly Canvas canvas = new() { Background = Brushes.Transparent };
+    private readonly Image backgroundImage;
     private readonly Path shade = new() { Fill = SnapTheme.Brush(0, 89), IsHitTestVisible = false };
     private readonly SelectionBorder border;
     private readonly TextBlock dimensions = new() { Foreground = Brushes.White, FontSize = 11 };
@@ -115,8 +116,8 @@ internal sealed class SelectionWindow : Window
         Width = monitor.Width / initialScale;
         Height = monitor.Height / initialScale;
 
-        var image = new Image { Source = screenshot, Stretch = Stretch.Fill, IsHitTestVisible = false, Width = Width, Height = Height };
-        canvas.Children.Add(image);
+        backgroundImage = new Image { Source = screenshot, Stretch = Stretch.Fill, IsHitTestVisible = false, Width = Width, Height = Height };
+        canvas.Children.Add(backgroundImage);
         canvas.Children.Add(shade);
         border = new SelectionBorder(settings.SelectionBorder, settings.SelectionBorderMotion, settings.SelectionBorderPalette)
         {
@@ -254,11 +255,11 @@ internal sealed class SelectionWindow : Window
         };
         SizeChanged += (_, _) =>
         {
-            image.Width = border.Width = ActualWidth;
-            image.Height = border.Height = ActualHeight;
+            backgroundImage.Width = border.Width = ActualWidth;
+            backgroundImage.Height = border.Height = ActualHeight;
             Update();
         };
-        Closed += (_, _) => { closed = true; session.End(); };
+        Closed += (_, _) => { closed = true; ReleaseCaptureResources(); session.End(); };
         canvas.MouseLeftButtonDown += Begin;
         canvas.MouseMove += Move;
         canvas.MouseLeftButtonUp += End;
@@ -488,18 +489,25 @@ internal sealed class SelectionWindow : Window
         {
             if (dismissed) return;
             dismissed = true;
-            foreach (var window in session.Windows)
+            foreach (var window in session.Windows.ToArray())
             {
-                if (window.closed) continue;
-                window.Hide();
-                window.Close();
+                if (!window.closed)
+                {
+                    window.Hide();
+                    window.Close();
+                }
+                window.ReleaseCaptureResources();
             }
+            session.Windows.Clear();
+            session.VisibleWindows = [];
+            session.Result = null;
         }
         bool deferredDismiss = false;
         try
         {
             for (int i = 0; i < screens.Count; i++)
                 session.Windows.Add(new SelectionWindow(screens[i].Bounds, images[i], action, windowsOnly, settings, session, preset));
+            Array.Clear(images);
             if (session.Windows.Count == 0) return null;
             foreach (var window in session.Windows) window.Show();
             var active = session.Windows.FirstOrDefault(w => w.monitor.Contains(Desktop.Cursor)) ?? session.Windows[0];
@@ -925,11 +933,21 @@ internal sealed class SelectionWindow : Window
         if (region is not { Width: > 1, Height: > 1 }) region = null;
     }
 
+    private void ReleaseCaptureResources()
+    {
+        screenshot = null;
+        backgroundImage.Source = null;
+        zoomed.Source = null;
+        canvas.Children.Clear();
+        Content = null;
+    }
+
     private void SamplePixelAt(DrawingPoint pointer)
     {
-        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, screenshot.PixelWidth - 1));
-        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, screenshot.PixelHeight - 1));
-        screenshot.CopyPixels(new Int32Rect(px, py, 1, 1), pixel, 4, 0);
+        if (screenshot is not { } shot) return;
+        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, shot.PixelWidth - 1));
+        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, shot.PixelHeight - 1));
+        shot.CopyPixels(new Int32Rect(px, py, 1, 1), pixel, 4, 0);
         hasSampledPixel = true;
     }
 
@@ -941,12 +959,13 @@ internal sealed class SelectionWindow : Window
 
     private void ShowMagnifier(DrawingPoint pointer)
     {
-        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, screenshot.PixelWidth - 1));
-        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, screenshot.PixelHeight - 1));
+        if (screenshot is not { } shot) return;
+        int px = Math.Clamp(pointer.X - monitor.X, 0, Math.Max(0, shot.PixelWidth - 1));
+        int py = Math.Clamp(pointer.Y - monitor.Y, 0, Math.Max(0, shot.PixelHeight - 1));
         int side = MagnifierSampleSides[Math.Clamp(magnifierZoomIndex, 0, MagnifierSampleSides.Length - 1)];
-        int x = Math.Clamp(px - side / 2, 0, Math.Max(0, screenshot.PixelWidth - side));
-        int y = Math.Clamp(py - side / 2, 0, Math.Max(0, screenshot.PixelHeight - side));
-        zoomed.Source = new CroppedBitmap(screenshot, new Int32Rect(x, y, Math.Min(side, screenshot.PixelWidth), Math.Min(side, screenshot.PixelHeight)));
+        int x = Math.Clamp(px - side / 2, 0, Math.Max(0, shot.PixelWidth - side));
+        int y = Math.Clamp(py - side / 2, 0, Math.Max(0, shot.PixelHeight - side));
+        zoomed.Source = new CroppedBitmap(shot, new Int32Rect(x, y, Math.Min(side, shot.PixelWidth), Math.Min(side, shot.PixelHeight)));
         SamplePixelAt(pointer);
         UpdateColorDisplay();
         var local = Local(pointer);
@@ -1086,20 +1105,19 @@ internal sealed class SelectionWindow : Window
                 image = native is not null && native.PixelWidth == rect.Width && native.PixelHeight == rect.Height
                     ? native : Desktop.CaptureWindow(selectedWindow, rect);
             }
-            else if (monitor.Contains(rect))
+            else if (monitor.Contains(rect) && screenshot is { } shot)
             {
                 var area = SelectionGeometry.OffsetToImage(rect, monitor);
-                var crop = new CroppedBitmap(screenshot, new Int32Rect(area.X, area.Y, area.Width, area.Height));
-                crop.Freeze();
-                image = crop;
+                image = Images.CropDetached(shot, new Int32Rect(area.X, area.Y, area.Width, area.Height));
             }
             else
             {
                 var visual = new DrawingVisual();
                 using (var drawing = visual.RenderOpen())
                     foreach (var window in session.Windows.Where(w => w.monitor.IntersectsWith(rect)))
-                        drawing.DrawImage(window.screenshot, new Rect(window.monitor.X - rect.X, window.monitor.Y - rect.Y,
-                            window.monitor.Width, window.monitor.Height));
+                        if (window.screenshot is { } windowShot)
+                            drawing.DrawImage(windowShot, new Rect(window.monitor.X - rect.X, window.monitor.Y - rect.Y,
+                                window.monitor.Width, window.monitor.Height));
                 var combined = new RenderTargetBitmap(rect.Width, rect.Height, 96, 96, PixelFormats.Pbgra32);
                 combined.Render(visual);
                 combined.Freeze();
