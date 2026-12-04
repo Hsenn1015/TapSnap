@@ -238,4 +238,22 @@ final class RecordingStudioTests: XCTestCase {
         XCTAssertEqual(timeline.debugRowCount, 2)
         XCTAssertEqual(timeline.debugRowOffset, 0)
     }
+
+    func testPreGeneratedZoomSegmentsStayInactiveWhenAutoZoomDisabledByDefault() {
+        let clicks = [
+            RecordingClickSample(time: 1.0, x: 0.3, y: 0.4),
+            RecordingClickSample(time: 4.0, x: 0.7, y: 0.6),
+        ]
+        let generated = RecordingAutoZoomPlanner.generateSegments(from: clicks, duration: 8.0)
+        XCTAssertEqual(generated.count, 2)
+
+        var studio = RecordingStudioSettings()
+        studio.zoomSegments = generated
+        XCTAssertFalse(studio.autoZoomEnabled, "录屏后默认不开启自动缩放")
+        XCTAssertTrue(studio.isVideoIdentity, "关闭自动缩放时即使保留候选缩放段也应保持原画直通")
+
+        let mid = (generated[0].start + generated[0].end) / 2
+        let cam = RecordingStudioCamera.evaluate(at: mid, segments: studio.zoomSegments, enabled: studio.autoZoomEnabled, easing: studio.zoomEasing)
+        XCTAssertEqual(cam.scale, 1.0, accuracy: 0.0001)
+    }
 }

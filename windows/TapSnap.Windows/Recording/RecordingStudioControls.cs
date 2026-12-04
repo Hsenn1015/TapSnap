@@ -50,7 +50,9 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         ToolTip = "点按缩放段编辑（Ctrl/Shift 多选，Delete/Backspace 删除，右键更多操作）";
     }
 
-    internal void Update(RecordingZoomSegment[] items, Guid? selection, HashSet<Guid> multiSelection, double from, double to, double head)
+    private bool autoZoomEnabled;
+
+    internal void Update(RecordingZoomSegment[] items, Guid? selection, HashSet<Guid> multiSelection, double from, double to, double head, bool zoomEnabled = true)
     {
         segments = items;
         selectedId = selection;
@@ -58,6 +60,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         trimStart = from;
         trimEnd = to;
         playhead = head;
+        autoZoomEnabled = zoomEnabled;
         InvalidateVisual();
     }
 
@@ -99,6 +102,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
         }
         else
         {
+            if (!autoZoomEnabled) dc.PushOpacity(0.36);
             var indigo = Color.FromRgb(0x63, 0x66, 0xF1);
             foreach (var seg in segments)
             {
@@ -129,6 +133,7 @@ internal sealed class RecordingZoomTrackControl : FrameworkElement
                     dc.DrawText(text, new Point(rect.Left + 6, rect.Top + (rect.Height - text.Height) / 2));
                 }
             }
+            if (!autoZoomEnabled) dc.Pop();
         }
 
         double left = X(trimStart), right = X(trimEnd);

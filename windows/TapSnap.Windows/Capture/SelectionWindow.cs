@@ -320,16 +320,31 @@ internal sealed class SelectionWindow : Window
             }
             if (start.HasValue || session.Finishing) return;
 
-            // 待选状态：按 Tab 一键选中当前屏幕全屏。
-            if (region is null && !locked && !windowsOnly && actualKey == Key.Tab && Keyboard.Modifiers == ModifierKeys.None)
+            // 按 Tab 一键选中当前屏幕全屏（默认不含任务栏工作区）；已锁定全屏时再按 Tab 可在「不含任务栏 / 含任务栏」间切换。
+            if (!windowsOnly && actualKey == Key.Tab && Keyboard.Modifiers == ModifierKeys.None && !e.IsRepeat)
             {
-                e.Handled = true;
-                ClearSnapPreview();
-                region = monitor;
-                locked = true;
-                PublishSelection();
-                if (ConfirmsOnRelease) _ = Finish(action);
-                return;
+                var workArea = System.Windows.Forms.Screen.FromRectangle(monitor).WorkingArea;
+                if (region is null && !locked)
+                {
+                    e.Handled = true;
+                    ClearSnapPreview();
+                    region = SelectionGeometry.TabFullScreenRegion(monitor, workArea);
+                    locked = true;
+                    PublishSelection();
+                    if (ConfirmsOnRelease) _ = Finish(action);
+                    return;
+                }
+                if (locked && !ConfirmsOnRelease && region is { } current)
+                {
+                    var toggled = SelectionGeometry.TabFullScreenRegion(monitor, workArea, current);
+                    if (toggled != current)
+                    {
+                        e.Handled = true;
+                        region = toggled;
+                        PublishSelection();
+                        return;
+                    }
+                }
             }
 
             // 待选状态：按 Shift 切换取色格式（HEX / RGB / HSL / HSV），按 C 复制当前色值并结束。

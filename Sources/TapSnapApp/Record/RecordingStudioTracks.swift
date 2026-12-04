@@ -20,6 +20,7 @@ final class RecordingZoomTimeline: NSView {
         }
     }
     var isDark = true { didSet { needsDisplay = true } }
+    var isZoomActive = false { didSet { if isZoomActive != oldValue { needsDisplay = true } } }
 
     var onSelect: ((UUID, Bool, Bool) -> Void)?
     var onSeek: ((TimeInterval, Bool) -> Void)?
@@ -78,11 +79,16 @@ final class RecordingZoomTimeline: NSView {
             let size = text.size(withAttributes: attrs)
             text.draw(at: CGPoint(x: track.minX + 10, y: track.midY - size.height / 2), withAttributes: attrs)
         } else {
+            ctx.saveGState()
+            if !isZoomActive {
+                ctx.setAlpha(0.36)
+            }
             for seg in segments {
                 let effective = (drag?.original.id == seg.id ? drag?.current : nil) ?? seg
                 let isSelected = selectedIDs.contains(seg.id) || seg.id == selectedID
                 drawSegment(effective, selected: isSelected, in: ctx)
             }
+            ctx.restoreGState()
         }
 
         if let trimRange {

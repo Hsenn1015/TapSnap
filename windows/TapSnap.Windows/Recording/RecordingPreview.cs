@@ -60,9 +60,8 @@ internal sealed partial class RecordingPreview : IDisposable
             var generated = RecordingStudioMath.GenerateZoomSegments(clickSamples, duration.TotalSeconds, studio.DefaultZoomScale);
             if (generated.Length > 0)
             {
-                studio = studio with { ZoomSegments = generated, AutoZoomEnabled = true };
-                selectedZoomId = generated[0].Id;
-                selectedZoomIds.Add(generated[0].Id);
+                // 预先保留点击跟焦候选段，默认不自动开启缩放，避免刚录完频繁推拉看花眼。
+                studio = studio with { ZoomSegments = generated, AutoZoomEnabled = false };
             }
         }
     }
@@ -817,7 +816,7 @@ internal sealed partial class RecordingPreview : IDisposable
 
             var activeSeg = (selectedZoomId != null ? studio.Segments.FirstOrDefault(s => s.Id == selectedZoomId) : null)
                 ?? (cam.ActiveSegmentId != null ? studio.Segments.FirstOrDefault(s => s.Id == cam.ActiveSegmentId) : null);
-            bool showReticle = !playing && !compareOriginal && studioInspector.ActiveTab == 1 && selectedZoomIds.Count <= 1 && activeSeg != null;
+            bool showReticle = studio.AutoZoomEnabled && !playing && !compareOriginal && studioInspector.ActiveTab == 1 && selectedZoomIds.Count <= 1 && activeSeg != null;
             focusReticle.Visibility = showReticle ? Visibility.Visible : Visibility.Collapsed;
             if (activeSeg != null) focusReticle.SetFocus(activeSeg.FocusX, activeSeg.FocusY);
         }
@@ -895,7 +894,7 @@ internal sealed partial class RecordingPreview : IDisposable
             media.Volume = Math.Clamp(studio.AudioEdits.Gain, 0, 1);
             quickTrackMute.Content = StudioGlyph.Make(studio.AudioEdits.IsMuted ? "mute" : "sound", 11,
                 studio.AudioEdits.IsMuted ? SnapTheme.Brush(0xef4444u) : muted);
-            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head);
+            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head, studio.AutoZoomEnabled);
             audioTrack.Update(studio.AudioEdits, from, to, head);
             studioInspector.Sync(studio, selectedZoomId, selectedZoomIds, marks, ink.Selection, scanningPrivacy, privacyScanMsg);
             UpdateSpecText();
@@ -1302,7 +1301,7 @@ internal sealed partial class RecordingPreview : IDisposable
             startField.Text = TimeText(from);
             endField.Text = TimeText(to);
             timeline.Range(from, to);
-            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head);
+            zoomTrack.Update(studio.Segments, selectedZoomId, selectedZoomIds, from, to, head, studio.AutoZoomEnabled);
             audioTrack.Update(studio.AudioEdits, from, to, head);
             Seek(seek);
             if (export == null && opened) status.Text = RangeText();

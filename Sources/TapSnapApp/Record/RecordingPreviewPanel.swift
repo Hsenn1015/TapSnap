@@ -253,10 +253,12 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
                         defaultScale: self.edits.studio.defaultZoomScale
                     )
                     if !generated.isEmpty {
+                        // 预先生成点击跟焦候选段，但默认关闭自动缩放，避免刚录完播放时频繁推拉看花眼；
+                        // 用户打开「自动缩放镜头」开关或直接拖动缩放段即可立即启用。
                         self.edits.studio.zoomSegments = generated
-                        self.edits.studio.autoZoomEnabled = true
-                        self.selectedZoomID = generated.first?.id
-                        self.selectedZoomIDs = self.selectedZoomID.map { [$0] } ?? []
+                        self.edits.studio.autoZoomEnabled = false
+                        self.selectedZoomID = nil
+                        self.selectedZoomIDs = []
                     }
                 }
                 syncStudioUI(invalidateCache: false)
@@ -958,6 +960,7 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
             aspectPill.selectedIndex = aspectIdx
         }
         stageView.settings = edits.studio
+        zoomTimeline.isZoomActive = edits.studio.autoZoomEnabled
         zoomTimeline.segments = edits.studio.zoomSegments
         zoomTimeline.selectedID = selectedZoomID
         zoomTimeline.selectedIDs = selectedZoomIDs
@@ -994,7 +997,8 @@ final class RecordingPreviewPanel: NSObject, NSWindowDelegate, NSTextFieldDelega
     private func updateFocusReticleVisibility() {
         let activeID = selectedZoomID ?? currentActiveZoomID()
         let selectedSeg = activeID.flatMap { id in edits.studio.zoomSegments.first(where: { $0.id == id }) }
-        let shouldShow = activeTool == nil
+        let shouldShow = edits.studio.autoZoomEnabled
+            && activeTool == nil
             && inspectorModel.selectedTab == .zoom
             && selectedZoomIDs.count <= 1
             && selectedSeg != nil

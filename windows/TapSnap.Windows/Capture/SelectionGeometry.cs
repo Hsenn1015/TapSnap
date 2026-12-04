@@ -69,6 +69,17 @@ internal static class SelectionGeometry
         return Math.Clamp(inside, availableTop + margin, Math.Max(availableTop + margin, availableBottom - toolbarHeight - margin));
     }
 
+    /// 按 Tab 一键全屏：默认优先选中不含任务栏的工作区；若已选中工作区则再按 Tab 切到完整屏幕（含任务栏），反之切回工作区。
+    public static Rectangle TabFullScreenRegion(Rectangle monitor, Rectangle workArea, Rectangle? currentRegion = null)
+    {
+        var usable = Rectangle.Intersect(monitor, workArea);
+        if (usable.Width < 2 || usable.Height < 2) usable = monitor;
+        if (currentRegion is null) return usable;
+        if (usable != monitor && currentRegion.Value == usable) return monitor;
+        if (usable != monitor && currentRegion.Value == monitor) return usable;
+        return currentRegion.Value;
+    }
+
     public static Rectangle PlaceRecordingControls(Rectangle workArea, Rectangle selection, Size size, int inset)
     {
         int lastLeft = Math.Max(workArea.Left, workArea.Right - size.Width);

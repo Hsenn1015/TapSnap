@@ -348,6 +348,29 @@ Check(outL0 == 10000 && outR0 == 10000 && outL1 == -20000 && outR1 == -20000,
 RecordingAudioPcm.ProcessStereo16(pcm, new RecordingAudioEdits(IsMuted: true));
 Check(pcm.All(b => b == 0), "音频静音处理将全部样本清零");
 
+// Tab 一键全屏：默认排除 Windows 任务栏（工作区），再按 Tab 可在工作区与完整屏幕间切换
+var fullMonitor = new Rectangle(0, 0, 1920, 1080);
+var workWithoutTaskbar = new Rectangle(0, 0, 1920, 1032);
+var tabFirst = SelectionGeometry.TabFullScreenRegion(fullMonitor, workWithoutTaskbar);
+Check(tabFirst == workWithoutTaskbar, "首次按 Tab 全屏默认排除底部任务栏");
+var tabSecond = SelectionGeometry.TabFullScreenRegion(fullMonitor, workWithoutTaskbar, tabFirst);
+Check(tabSecond == fullMonitor, "再次按 Tab 切换为含任务栏的完整屏幕");
+var tabThird = SelectionGeometry.TabFullScreenRegion(fullMonitor, workWithoutTaskbar, tabSecond);
+Check(tabThird == workWithoutTaskbar, "第三次按 Tab 切回不含任务栏的工作区");
+var customRect = new Rectangle(100, 100, 500, 400);
+Check(SelectionGeometry.TabFullScreenRegion(fullMonitor, workWithoutTaskbar, customRect) == customRect,
+    "非全屏自定义选区按 Tab 不会被意外覆盖");
+Check(SelectionGeometry.TabFullScreenRegion(fullMonitor, fullMonitor) == fullMonitor,
+    "自动隐藏任务栏时按 Tab 选中完整屏幕");
+
+// 预生成点击缩放段但未开启 AutoZoomEnabled 时，保持 1.0× 原画直通
+var disabledZoomStudio = rawStudio with { ZoomSegments = zoomSegments, AutoZoomEnabled = false };
+var disabledCam = RecordingStudioMath.EvaluateCamera(
+    (zoomSegments[0].Start + zoomSegments[0].End) / 2.0,
+    disabledZoomStudio.Segments, disabledZoomStudio.AutoZoomEnabled, disabledZoomStudio.ZoomEasing);
+Check(disabledZoomStudio.IsVideoIdentity && Math.Abs(disabledCam.Scale - 1.0) < 1e-6,
+    "录屏默认关闭自动缩放时即使保留点击候选段仍保持 1.0x 原画直通");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);
