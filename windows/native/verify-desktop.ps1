@@ -5,6 +5,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
@@ -56,7 +57,7 @@ public static class DesktopProbe {
             try {
                 int header = Marshal.ReadInt32(bytes), width = Marshal.ReadInt32(bytes, 4), height = Marshal.ReadInt32(bytes, 8);
                 if (width != 120 || height != 80 || Marshal.ReadInt16(bytes, 14) != 32)
-                    throw new Exception("Unexpected cropped bitmap dimensions");
+                    throw new Exception(String.Format("Expected 120x80 at 32 bpp, got {0}x{1} at {2} bpp", width, height, Marshal.ReadInt16(bytes, 14)));
                 // DIB rows are bottom-up. An untouched corner is white and the arrow crosses the centre.
                 int clear = header + ((79 - 4) * width + 4) * 4;
                 if (Marshal.ReadByte(bytes, clear) < 240 || Marshal.ReadByte(bytes, clear + 1) < 240)
@@ -76,9 +77,12 @@ public static class DesktopProbe {
         int x = 150, y = 130;
         var fixture = CreateWindowEx(8, "STATIC", "TapSnap desktop regression", 0x90000006, GetSystemMetrics(76) + x - 10, GetSystemMetrics(77) + y - 10, 190, 140, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
         if (fixture == IntPtr.Zero) throw new Exception("Cannot display synthetic desktop fixture");
+        var profile = Directory.CreateTempSubdirectory("TapSnap-desktop-regression-");
         try {
             UpdateWindow(fixture);
-            using (var app = Process.Start(new ProcessStartInfo(executable) { UseShellExecute = false })) {
+            var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+            start.EnvironmentVariables["LOCALAPPDATA"] = profile.FullName;
+            using (var app = Process.Start(start)) {
                 try {
                     IntPtr tray = Wait(app, "TapSnap.Native.Tray", true);
                     Send(tray, 0x312, 1, 0, 0); // WM_HOTKEY capture, same path as Ctrl+1
@@ -96,7 +100,7 @@ public static class DesktopProbe {
                     if (!app.WaitForExit(5000) || app.ExitCode != 0) throw new Exception("Desktop shutdown failed");
                 } finally { if (!app.HasExited) app.Kill(); }
             }
-        } finally { DestroyWindow(fixture); }
+        } finally { DestroyWindow(fixture); profile.Delete(true); }
     }
 }
 '@

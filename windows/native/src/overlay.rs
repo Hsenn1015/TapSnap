@@ -1,4 +1,4 @@
-use std::{cell::RefCell, mem, ptr};
+use std::{cell::{Cell,RefCell}, mem, ptr};
 
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
@@ -11,46 +11,60 @@ use windows_sys::Win32::{
     },
 };
 
-use super::{report, wide};
+use super::{annotation_style::Style, report, wide};
 use crate::capture::{copy_image, save_image, snapshot};
 use crate::pixels::{Frame, Rect};
 
 const CLASS: &str = "TapSnap.Native.Selection";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tool { Select, Arrow, Line, Pen, Box, Ellipse, Text, Blackout }
+enum Tool { Select, Arrow, Line, Pen, Box, Ellipse, Text, Number, Highlight, Mosaic, Eraser, Blackout }
+
+impl Tool {
+    fn setting_name(self) -> &'static str {
+        match self {
+            Self::Select => "Crop", Self::Arrow => "Arrow", Self::Box => "Rectangle",
+            Self::Line => "Line", Self::Pen => "Pen", Self::Text => "Text", Self::Ellipse => "Ellipse",
+            Self::Number => "Number", Self::Highlight => "Highlight", Self::Mosaic => "Mosaic",
+            Self::Eraser => "Eraser", Self::Blackout => "Privacy",
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
-    Tool(Tool), Undo, Redo, Copy, Save, Pin, Ocr, LongShot(bool), Record, Privacy, TextAt(i32,i32), Cancel,
+    Tool(Tool), More, Color, Size, Undo, Redo, Copy, Save, Pin, Ocr, QuickOcr, LongShot(bool), Record, Privacy, TextAt(i32,i32), Cancel,
 }
 
 const BUTTONS: &[(Action, &str)] = &[
     (Action::Tool(Tool::Select), "选区"), (Action::Tool(Tool::Arrow), "箭头"),
     (Action::Tool(Tool::Pen), "画笔"), (Action::Tool(Tool::Line), "直线"),
-    (Action::Tool(Tool::Text), "文字"), (Action::Tool(Tool::Box), "方框"), (Action::Tool(Tool::Ellipse), "椭圆"), (Action::Tool(Tool::Blackout), "遮盖"),
+    (Action::Tool(Tool::Text), "文字"), (Action::Tool(Tool::Box), "方框"), (Action::Tool(Tool::Blackout), "遮盖"), (Action::More,"更多"),
     (Action::Undo, "撤销"), (Action::Copy, "复制"), (Action::Save, "保存"),
     (Action::Pin, "贴图"), (Action::Ocr, "识字"), (Action::Privacy, "手机/邮箱打码"), (Action::LongShot(false), "长截图"),
     (Action::LongShot(true), "横长截"), (Action::Record, "录屏"), (Action::Cancel, "取消"),
 ];
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode { Capture, Pin, Ocr, LongShot, Record, QuickCapture, Privacy }
+pub(super) enum Mode { Capture, Pin, Ocr, QuickOcr, LongShot, Record, QuickCapture, Privacy, Window, Repeat, Monitor, MonitorOcr }
 
 impl Mode {
     fn confirm(self) -> Action {
         match self {
-            Self::Capture | Self::QuickCapture => Action::Copy, Self::Pin => Action::Pin,
-            Self::Ocr => Action::Ocr, Self::LongShot => Action::LongShot(false),
+            Self::Capture | Self::QuickCapture | Self::Window | Self::Repeat | Self::Monitor => Action::Copy, Self::Pin => Action::Pin,
+            Self::Ocr | Self::MonitorOcr => Action::Ocr, Self::QuickOcr => Action::QuickOcr, Self::LongShot => Action::LongShot(false),
             Self::Record => Action::Record, Self::Privacy => Action::Privacy,
         }
     }
 }
 
+enum Edit { Pop(usize), Insert(usize,Mark) }
+
 struct Mark {
     tool: Tool,
     points: Vec<POINT>,
     text: String,
+    style: Style,
 }
 
 struct Session {
@@ -64,13 +78,16 @@ struct Session {
     tool: Tool,
     marks: Vec<Mark>,
     drawing: Option<Mark>,
-    undone: Vec<Mark>,
+    undo: Vec<Edit>,
+    undone: Vec<Edit>,
+    style: Style,
     busy: bool,
     edit: Option<(HWND, POINT)>,
     mode: Mode,
 }
 
 thread_local! {
+    static LAST_SELECTION: Cell<Option<Rect>> = const { Cell::new(None) };
     static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
 }
 
@@ -94,7 +111,7 @@ pub(super) unsafe fn register() -> Result<(), String> {
     Ok(())
 }
 
-pub(super) unsafe fn open(mode: Mode) -> Result<(), String> {
+pub(super) unsafe fn open(mode: Mode, foreground: HWND) -> Result<(), String> {
     let name = wide(CLASS);
     let current = FindWindowW(name.as_ptr(), ptr::null());
     if !current.is_null() {
@@ -106,8 +123,33 @@ pub(super) unsafe fn open(mode: Mode) -> Result<(), String> {
     let mut cursor: POINT = mem::zeroed();
     GetCursorPos(&mut cursor);
     let work_area = monitor_area(cursor, x, y, width, height);
-    let s = Session { screen, region: None, anchor: None, adjusting: None, work_area, dpi: 96,
-        marks: Vec::new(), undone: Vec::new(), drawing: None, tool: Tool::Select, busy: false, edit: None, mode };
+    let bounds = match mode {
+        Mode::Window => {
+            let mut b: RECT = mem::zeroed();
+            if foreground.is_null() || GetWindowRect(foreground, &mut b) == 0 || IsIconic(foreground) != 0 {
+                return Err("未找到可截取的活动窗口。".into());
+            }
+            Some(Rect {left:b.left,top:b.top,right:b.right,bottom:b.bottom})
+        }
+        Mode::Monitor | Mode::MonitorOcr => {
+            let mut info: MONITORINFO = mem::zeroed();
+            info.cbSize = mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&mut info) == 0 { return Err(std::io::Error::last_os_error().to_string()); }
+            let b = info.rcMonitor;
+            Some(Rect {left:b.left,top:b.top,right:b.right,bottom:b.bottom})
+        }
+        Mode::Repeat => Some(LAST_SELECTION.with(Cell::get).ok_or("本次运行还没有截过区域。")?),
+        _ => None,
+    };
+    let region = bounds.map(|b| RECT {
+        left:(b.left-x).clamp(0,width), top:(b.top-y).clamp(0,height),
+        right:(b.right-x).clamp(0,width), bottom:(b.bottom-y).clamp(0,height)
+    });
+    if region.is_some_and(|r| r.right <= r.left || r.bottom <= r.top) {
+        return Err("选区位于当前显示器范围之外。".into());
+    }
+    let s = Session { screen, region, anchor: None, adjusting: None, work_area, dpi: 96,
+        marks: Vec::new(), undo:Vec::new(), style:Style::default(), undone: Vec::new(), drawing: None, tool: Tool::Select, busy: false, edit: None, mode };
     SESSION.with(|cell| cell.replace(Some(s)));
     let window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, name.as_ptr(),
         wide("TapSnap 截图").as_ptr(), WS_POPUP, x, y, width, height, ptr::null_mut(),
@@ -121,6 +163,7 @@ pub(super) unsafe fn open(mode: Mode) -> Result<(), String> {
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(window);
+    if matches!(mode,Mode::MonitorOcr) { action(window,Action::Ocr); }
     Ok(())
 }
 
@@ -202,13 +245,25 @@ unsafe fn down(s: &mut Session, p: POINT) -> Option<Action> {
         }
         if inside(r, p) {
             if s.tool == Tool::Text { return Some(Action::TextAt(p.x,p.y)); }
-            s.drawing = Some(Mark { tool: s.tool, points: vec![p], text: String::new() });
+            if s.tool == Tool::Eraser {
+                if let Some(i) = s.marks.iter().rposition(|m| hit(m,p)) {
+                    let removed = s.marks.remove(i);
+                    s.undo.push(Edit::Insert(i,removed));
+                    s.undone.clear();
+                }
+                return None;
+            }
+            let text = if s.tool == Tool::Number {
+                (s.marks.iter().filter(|m| m.tool == Tool::Number).count()+1).to_string()
+            } else { String::new() };
+            s.drawing = Some(Mark { tool: s.tool, points: vec![p], text, style:s.style });
             return None;
         }
     }
     s.region = None;
     s.marks.clear();
     s.undone.clear();
+    s.undo.clear();
     s.drawing = None;
     s.anchor = Some(p);
     None
@@ -219,8 +274,8 @@ fn moved(s: &mut Session, p: POINT) {
         let end = POINT { x: p.x.clamp(0, s.screen.width as i32), y: p.y.clamp(0, s.screen.height as i32) };
         let mut r = bounds(anchor, end);
         if anchor.x != end.x && anchor.y != end.y {
-            r.right = (r.right+1).min(s.screen.width as i32);
-            r.bottom = (r.bottom+1).min(s.screen.height as i32);
+            if r.right == s.screen.width as i32 - 1 { r.right += 1; }
+            if r.bottom == s.screen.height as i32 - 1 { r.bottom += 1; }
         }
         s.region = Some(r);
     } else if let Some((start, mut r, edges)) = s.adjusting {
@@ -240,7 +295,7 @@ fn moved(s: &mut Session, p: POINT) {
     } else if let (Some(mark), Some(r)) = (&mut s.drawing, s.region) {
         let p = clamp_point(p, r);
         if mark.points.last().is_some_and(|v| v.x == p.x && v.y == p.y) { return; }
-        if mark.tool != Tool::Pen && mark.points.len() > 1 { mark.points.pop(); }
+        if !matches!(mark.tool,Tool::Pen|Tool::Highlight) && mark.points.len() > 1 { mark.points.pop(); }
         mark.points.push(p);
     }
 }
@@ -255,9 +310,8 @@ unsafe fn up(s: &mut Session, p: POINT) {
         s.work_area = monitor_area(end, s.screen.x, s.screen.y, s.screen.width as i32, s.screen.height as i32);
     }
     if let Some(mark) = s.drawing.take() {
-        if mark.points.len() > 1 || mark.tool == Tool::Pen || mark.tool == Tool::Blackout {
-            s.undone.clear();
-            s.marks.push(mark);
+        if mark.points.len() > 1 || matches!(mark.tool, Tool::Pen|Tool::Blackout|Tool::Number) {
+            s.add(mark);
         }
     }
 }
@@ -273,19 +327,136 @@ fn dib_info(w: u32, h: u32) -> BITMAPINFO {
     info
 }
 
+impl Session {
+    fn add(&mut self, mark:Mark) {
+        self.undo.push(Edit::Pop(self.marks.len()));
+        self.undone.clear();
+        self.marks.push(mark);
+    }
+
+    fn apply(&mut self, edit: Edit) -> Edit {
+        match edit {
+            Edit::Pop(i) => Edit::Insert(i,self.marks.remove(i)),
+            Edit::Insert(i,m) => { self.marks.insert(i,m);Edit::Pop(i) }
+        }
+    }
+}
+
+fn hit(mark: &Mark, p:POINT)->bool {
+    let first = mark.points[0];
+    let end = *mark.points.last().unwrap_or(&first);
+    let pad = mark.style.width+5;
+    if mark.tool == Tool::Number { return (p.x-first.x).abs() <= 14 && (p.y-first.y).abs() <= 14; }
+    if mark.tool == Tool::Text { return inside(RECT {left:first.x,top:first.y,right:first.x+mark.text.chars().count() as i32*mark.style.font_size,bottom:first.y+mark.style.font_size+4},p); }
+    if matches!(mark.tool,Tool::Pen|Tool::Line|Tool::Highlight|Tool::Arrow) {
+        return mark.points.windows(2).any(|v|{
+            let dx = f64::from(v[1].x-v[0].x); let dy = f64::from(v[1].y-v[0].y);
+            let sx = f64::from(p.x-v[0].x); let sy = f64::from(p.y-v[0].y);
+            let t = ((dx*sx+dy*sy)/(dx*dx+dy*dy).max(1.0)).clamp(0.0,1.0);
+            (sx-t*dx).hypot(sy-t*dy) <= f64::from(pad)
+        }) || (mark.points.len() == 1 && (p.x-first.x).abs() <= pad && (p.y-first.y).abs() <= pad);
+    }
+    let b = bounds(first,end);
+    inside(RECT {left:b.left-pad,top:b.top-pad,right:b.right+pad+1,bottom:b.bottom+pad+1},p)
+}
+
+unsafe fn options(window:HWND) {
+    let choices = [
+        (Action::Tool(Tool::Ellipse),"椭圆 (O)"),(Action::Tool(Tool::Mosaic),"马赛克 (M)"),
+        (Action::Tool(Tool::Highlight),"荧光笔 (H)"), (Action::Tool(Tool::Number),"序号 (N)"),
+        (Action::Tool(Tool::Eraser),"删除标注 (E)"),(Action::Color,"标注颜色…"),(Action::Size,"粗细 / 大小…"),
+        (Action::Redo,"重做 (Ctrl+Y)"),
+    ];
+    let labels: Vec<_> = choices.iter().map(|c|c.1.to_owned()).collect();
+    if let Some(i) = popup(window,&labels) { action(window,choices[i].0); }
+}
+
+unsafe fn popup(window:HWND,labels:&[String])->Option<usize> {
+    let menu = CreatePopupMenu();
+    if menu.is_null() { return None; }
+    for (i,label) in labels.iter().enumerate() { AppendMenuW(menu,MF_STRING,i+1,wide(label).as_ptr()); }
+    let mut point = mem::zeroed();
+    GetCursorPos(&mut point);
+    let id = TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,point.x,point.y,0,window,ptr::null());
+    DestroyMenu(menu);
+    (id as usize).checked_sub(1).filter(|&i|i<labels.len())
+}
+
+unsafe fn change_style(window:HWND, selected:Action) {
+    let Some((tool,mut style)) = with_session(|s|(s.tool,s.style)) else {return;};
+    if matches!(tool,Tool::Select|Tool::Eraser|Tool::Blackout) { report(window,"先选择要调节的标注工具。"); return; }
+    if selected == Action::Color {
+        use windows_sys::Win32::UI::Controls::Dialogs::*;
+        let mut colors = [0x00ffffff;16];
+        let mut chooser: CHOOSECOLORW = mem::zeroed();
+        chooser.lStructSize = mem::size_of::<CHOOSECOLORW>() as u32;
+        chooser.hwndOwner = window; chooser.rgbResult = style.color; chooser.lpCustColors = colors.as_mut_ptr();
+        chooser.Flags = CC_FULLOPEN | CC_RGBINIT;
+        if ChooseColorW(&mut chooser)==0 { return; }
+        style.color = chooser.rgbResult;
+    } else {
+        let sizes: &[i32] = if tool == Tool::Text { &[14,18,22,28,36,48,72] }
+            else if tool == Tool::Mosaic { &[4,8,12,16,24,32] } else { &[1,2,3,5,8,12,18,24] };
+        let labels: Vec<_> = sizes.iter().map(|size|format!("{size} px")).collect();
+        let Some(i) = popup(window,&labels) else {return;};
+        if tool == Tool::Text { style.font_size = sizes[i]; } else if tool == Tool::Mosaic { style.block = sizes[i]; } else { style.width = sizes[i]; }
+    }
+    with_session(|s| s.style = style);
+    if let Err(e) = style.save(tool.setting_name()) { report(window,&e); }
+}
+
+unsafe fn mosaic(dc:HDC, r:RECT, block:i32) {
+    let (w,h) = (r.right-r.left+1,r.bottom-r.top+1);
+    let (sw,sh) = ((w+block-1)/block,(h+block-1)/block);
+    let small = CreateCompatibleDC(dc);
+    if small.is_null() { return; }
+    let bmp = CreateCompatibleBitmap(dc,sw,sh);
+    if !bmp.is_null() {
+        let old = SelectObject(small,bmp);
+        SetStretchBltMode(small,COLORONCOLOR);
+        if StretchBlt(small,0,0,sw,sh,dc,r.left,r.top,w,h,SRCCOPY) != 0 {
+            let mode = SetStretchBltMode(dc,COLORONCOLOR);
+            StretchBlt(dc,r.left,r.top,w,h,small,0,0,sw,sh,SRCCOPY);
+            SetStretchBltMode(dc,mode);
+        }
+        SelectObject(small,old);
+        DeleteObject(bmp);
+    }
+    DeleteDC(small);
+}
+
 unsafe fn draw_mark(dc: HDC, mark: &Mark) {
     let start = mark.points[0];
     let end = *mark.points.last().unwrap_or(&start);
     let r = bounds(start, end);
+    if mark.tool == Tool::Mosaic { mosaic(dc,r,mark.style.block); return; }
+    if mark.tool == Tool::Number {
+        let size = (mark.style.font_size/2+4).max(10);
+        let area = RECT {left:start.x-size,top:start.y-size,right:start.x+size,bottom:start.y+size};
+        let bg = CreateSolidBrush(mark.style.color);
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let previous = SelectObject(dc,bg);
+        Ellipse(dc,area.left,area.top,area.right,area.bottom);
+        SelectObject(dc,previous); SelectObject(dc,pen); DeleteObject(bg);
+        let color = SetTextColor(dc,0xffffff);
+        let mode = SetBkMode(dc,TRANSPARENT as i32);
+        let mut label_rect = area;
+        DrawTextW(dc,wide(&mark.text).as_ptr(),-1,&mut label_rect,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        SetBkMode(dc,mode); SetTextColor(dc,color);
+        return;
+    }
     if mark.tool == Tool::Text {
         let text: Vec<u16> = mark.text.encode_utf16().collect();
-        let previous = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        let font = CreateFontW(-mark.style.font_size,0,0,0,FW_NORMAL as i32,0,0,0,DEFAULT_CHARSET as u32,
+            0,0,ANTIALIASED_QUALITY as u32,0,wide("Microsoft YaHei UI").as_ptr());
+        let previous = SelectObject(dc, if font.is_null() {GetStockObject(DEFAULT_GUI_FONT)} else {font});
         let old_mode = SetBkMode(dc, TRANSPARENT as i32);
-        let old_color = SetTextColor(dc, 0x003d45f5);
+        let old_color = SetTextColor(dc, mark.style.color);
         TextOutW(dc, start.x, start.y, text.as_ptr(), text.len() as i32);
         SetTextColor(dc, old_color);
         SetBkMode(dc, old_mode);
         SelectObject(dc, previous);
+        if !font.is_null() {DeleteObject(font);}
         return;
     }
     if mark.tool == Tool::Blackout {
@@ -293,7 +464,10 @@ unsafe fn draw_mark(dc: HDC, mark: &Mark) {
         FillRect(dc, &area, GetStockObject(BLACK_BRUSH) as HBRUSH);
         return;
     }
-    let pen = CreatePen(PS_SOLID, 3, 0x003d45f5);
+    let highlighting = mark.tool == Tool::Highlight;
+    let rop = if highlighting { Some(SetROP2(dc, R2_MASKPEN)) } else { None };
+    let (width,color) = if highlighting {(mark.style.width*4, 0x0020faff)} else {(mark.style.width,mark.style.color)};
+    let pen = CreatePen(PS_SOLID, width, color);
     let old_pen = SelectObject(dc, pen);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     let line = |a: POINT, b: POINT| {
@@ -310,18 +484,19 @@ unsafe fn draw_mark(dc: HDC, mark: &Mark) {
                     y: end.y - (length * (angle + side).sin()).round() as i32 });
             }
         }
-        Tool::Pen => {
+        Tool::Pen | Tool::Highlight => {
             if mark.points.len() == 1 { line(start, POINT { x: start.x + 1, y: start.y }); }
             for pair in mark.points.windows(2) { line(pair[0], pair[1]); }
         }
         Tool::Line => line(start, end),
         Tool::Ellipse => { Ellipse(dc, r.left, r.top, r.right + 1, r.bottom + 1); }
         Tool::Box => { Rectangle(dc, r.left, r.top, r.right + 1, r.bottom + 1); }
-        Tool::Blackout | Tool::Select | Tool::Text => {}
+        Tool::Blackout | Tool::Select | Tool::Text | Tool::Number | Tool::Mosaic | Tool::Eraser => {}
     }
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
     DeleteObject(pen);
+    if let Some(mode) = rop {SetROP2(dc,mode);}
 }
 
 unsafe fn button(dc: HDC, bounds: RECT, label: &str, active: bool) {
@@ -363,8 +538,8 @@ unsafe fn paint(dc: HDC, s: &Session) {
         let tip = RECT { left: area.left + 16, top: area.top + 16,
             right: area.left + 16 + 222 * scale / 96, bottom: area.top + 16 + 32 * scale / 96 };
         let hint = match s.mode {
-            Mode::Capture => "拖动框选截图范围 · Esc 取消", Mode::Pin => "框选贴图范围 · Enter 贴图",
-            Mode::Ocr => "框选文字 · Enter 复制识别结果", Mode::LongShot => "框选滚动区域 · Enter 长截图",
+            Mode::Capture | Mode::Window | Mode::Repeat | Mode::Monitor => "拖动框选截图范围 · Esc 取消", Mode::Pin => "框选贴图范围 · Enter 贴图",
+            Mode::Ocr | Mode::MonitorOcr => "框选文字 · Enter 查看识别结果", Mode::QuickOcr => "框选文字 · 松手复制识别结果", Mode::LongShot => "框选滚动区域 · Enter 长截图",
             Mode::Record => "框选录制区域 · Enter 录屏", Mode::QuickCapture => "框选截图范围 · 松手复制",
             Mode::Privacy => "框选截图范围 · Enter 手机/邮箱打码",
         };
@@ -414,9 +589,11 @@ unsafe fn action(window: HWND, selected: Action) {
     match selected {
         Action::TextAt(x,y) => begin_text(window,POINT{x,y}),
         Action::Cancel => { DestroyWindow(window); }
-        Action::Tool(tool) => { with_session(|s| s.tool = tool); }
-        Action::Undo => { with_session(|s| { if let Some(last) = s.marks.pop() { s.undone.push(last); } }); }
-        Action::Redo => { with_session(|s| { if let Some(next) = s.undone.pop() { s.marks.push(next); } }); }
+        Action::More => options(window),
+        Action::Color | Action::Size => change_style(window,selected),
+        Action::Tool(tool) => { let style = Style::load(tool.setting_name()); with_session(|s| {s.tool = tool;s.style = style;}); }
+        Action::Undo => { with_session(|s| { if let Some(edit) = s.undo.pop() { let next = s.apply(edit); s.undone.push(next); } }); }
+        Action::Redo => { with_session(|s| { if let Some(edit) = s.undone.pop() { let next = s.apply(edit); s.undo.push(next); } }); }
         _ => {
             let frame = with_session(|s| {
                 if s.busy || s.anchor.is_some() || s.adjusting.is_some() || s.drawing.is_some() || s.region.is_none() { return None; }
@@ -430,18 +607,31 @@ unsafe fn action(window: HWND, selected: Action) {
             // File and OCR dialogs can pump more window messages.
             let hide = matches!(selected, Action::Pin | Action::LongShot(_) | Action::Record | Action::Privacy);
             if hide { ShowWindow(window, SW_HIDE); }
-            let result = result.and_then(|output| match (selected, output) {
+            let result = result.and_then(|output| {
+                let output = match output {
+                    Output::Image(frame) if matches!(selected, Action::Copy | Action::Pin | Action::Save | Action::Ocr | Action::QuickOcr) => {
+                        let Some(approved) = crate::ocr::review_before_output(frame,window)? else { return Ok(false); };
+                        Output::Image(approved)
+                    }
+                    other => other,
+                };
+                match (selected, output) {
                 (Action::Record, Output::Region(area)) => crate::recording::start(area, window),
                 (Action::Save, Output::Image(frame)) => save_image(&frame, window),
                 (Action::Copy, Output::Image(frame)) => copy_image(&frame, window).map(|()| true),
                 (Action::Privacy, Output::Image(frame)) => crate::ocr::redact(&frame).and_then(|masked| crate::pin::show(&masked)).map(|()| true),
                 (Action::Pin, Output::Image(frame)) => crate::pin::show(&frame).map(|()| true),
-                (Action::Ocr, Output::Image(frame)) => crate::ocr::copy_text(&frame, window).map(|()| true),
+                (Action::QuickOcr, Output::Image(frame)) => crate::ocr::copy_text(&frame, window).map(|()| true),
+                (Action::Ocr, Output::Image(frame)) => crate::ocr::read_text(&frame).and_then(|text|super::text_reader::show(&text)).map(|()| true),
                 (Action::LongShot(horizontal), Output::Image(frame)) => crate::longshot::start(&frame, horizontal).map(|()| true),
                 _ => unreachable!(),
+                }
             });
             with_session(|s| s.busy = false);
-            if matches!(result, Ok(true)) { DestroyWindow(window); return; }
+            if matches!(result, Ok(true)) {
+                if let Some(Ok(r)) = with_session(|s| absolute_region(s)) { LAST_SELECTION.with(|last| last.set(Some(r))); }
+                DestroyWindow(window); return;
+            }
             if hide { ShowWindow(window, SW_SHOW); SetForegroundWindow(window); }
             if let Err(error) = result { report(window, &error); }
         }
@@ -469,8 +659,7 @@ unsafe fn finish_text(window: HWND, commit: bool) {
         let length = GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32);
         if length > 0 {
             with_session(|s| {
-                s.undone.clear();
-                s.marks.push(Mark { tool: Tool::Text, points: vec![p], text: String::from_utf16_lossy(&text[..length as usize]) });
+                s.add(Mark { tool: Tool::Text, points: vec![p], style:s.style, text: String::from_utf16_lossy(&text[..length as usize]) });
             });
         }
     }
@@ -536,7 +725,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }).unwrap_or(false);
             if changed {
                 ReleaseCapture();
-                if with_session(|s| matches!(s.mode,Mode::QuickCapture) && s.region.is_some()).unwrap_or(false) { action(window,Action::Copy); return 0; }
+                let quick = with_session(|s| (s.region.is_some() && matches!(s.mode, Mode::QuickCapture | Mode::QuickOcr)).then(|| s.mode.confirm())).flatten();
+                if let Some(selected) = quick { action(window,selected); return 0; }
                 InvalidateRect(window, ptr::null(), 0);
             }
         }
@@ -565,7 +755,13 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     0x5a if ctrl => Some(Action::Undo),
                     0x50 if shift => Some(Action::Pin),
                     0x41 if !ctrl && !shift => Some(Action::Tool(Tool::Arrow)),
-                    0x50 if !ctrl && !shift => Some(Action::Tool(Tool::Pen)),
+                    0x42 if !ctrl && !shift => Some(Action::Tool(Tool::Pen)),
+                    0x4f if !ctrl && !shift => Some(Action::Tool(Tool::Ellipse)),
+                    0x48 if !ctrl && !shift => Some(Action::Tool(Tool::Highlight)),
+                    0x4e if !ctrl && !shift => Some(Action::Tool(Tool::Number)),
+                    0x4d if !ctrl && !shift => Some(Action::Tool(Tool::Mosaic)),
+                    0x45 if !ctrl && !shift => Some(Action::Tool(Tool::Eraser)),
+                    0x44 if !ctrl && !shift => Some(Action::Tool(Tool::Blackout)),
                     0x52 if !ctrl && !shift => Some(Action::Tool(Tool::Box)),
                     0x54 if !ctrl && !shift => Some(Action::Tool(Tool::Text)),
                     0x4c if !ctrl && !shift => Some(Action::Tool(Tool::Line)),
@@ -594,7 +790,7 @@ mod tests {
             region: Some(RECT { left: 2, top: 1, right: 7, bottom: 4 }),
             work_area: RECT { left: 0, top: 0, right: 800, bottom: 600 },
             anchor: None, adjusting: None, dpi: 96, tool: Tool::Select,
-            marks: Vec::new(), undone: Vec::new(), drawing: None, busy: false, edit: None, mode: Mode::Capture,
+            marks: Vec::new(), undo:Vec::new(), style:Style::default(), undone: Vec::new(), drawing: None, busy: false, edit: None, mode: Mode::Capture,
         }
     }
 
@@ -614,7 +810,7 @@ mod tests {
     #[test]
     fn manual_redaction_is_in_exported_pixels_and_never_in_raw_capture() {
         let mut s = selection();
-        s.marks.push(Mark { tool: Tool::Blackout, points: vec![POINT {x:3,y:2}, POINT {x:4,y:2}], text:String::new() });
+        s.marks.push(Mark { tool: Tool::Blackout, points: vec![POINT {x:3,y:2}, POINT {x:4,y:2}], text:String::new(), style:Style::default() });
         let annotated = unsafe { export(&s,true) }.unwrap();
         assert_eq!((annotated.x, annotated.y),(-98,-7));
         let index = (annotated.width as usize+1)*4;

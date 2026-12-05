@@ -140,15 +140,18 @@ fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
     validate(frame)?;
     let mut output = Vec::new();
     {
+        let alpha = frame.bgra.chunks_exact(4).any(|p| p[3] != 255);
+        let channels = if alpha { 4 } else { 3 };
         let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
-        encoder.set_color(png::ColorType::Rgb);
+        encoder.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
         let mut stream = writer.stream_writer().map_err(|error| error.to_string())?;
-        let mut rgb = vec![0; frame.width as usize * 3];
+        let mut rgb = vec![0; frame.width as usize * channels];
         for row in frame.bgra.chunks_exact(frame.width as usize * 4) {
-            for (input, dst) in row.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
-                dst.copy_from_slice(&[input[2], input[1], input[0]]);
+            for (input, dst) in row.chunks_exact(4).zip(rgb.chunks_exact_mut(channels)) {
+                dst[..3].copy_from_slice(&[input[2], input[1], input[0]]);
+                if alpha { dst[3] = input[3]; }
             }
             stream.write_all(&rgb).map_err(|error| error.to_string())?;
         }
@@ -266,6 +269,10 @@ pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
 }
 
 pub(crate) fn choose_output(owner: HWND, basename: &str, filter: &str, extension: &str) -> Result<Option<PathBuf>, String> {
+    Ok(choose_output_type(owner, basename, filter, extension)?.map(|(path, _)| path))
+}
+
+pub(crate) fn choose_output_type(owner: HWND, basename: &str, filter: &str, extension: &str) -> Result<Option<(PathBuf, u32)>, String> {
     let mut name = vec![0u16; 32_768];
     for (slot, value) in name.iter_mut().zip(basename.encode_utf16()) {
         *slot = value;
@@ -286,7 +293,7 @@ pub(crate) fn choose_output(owner: HWND, basename: &str, filter: &str, extension
         return if error == 0 { Ok(None) } else { Err(format!("保存对话框失败 (0x{error:X})。")) };
     }
     let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
-    Ok(Some(PathBuf::from(OsString::from_wide(&name[..end]))))
+    Ok(Some((PathBuf::from(OsString::from_wide(&name[..end])), dialog.nFilterIndex)))
 }
 
 pub fn save_image(frame: &Frame, owner: HWND) -> Result<bool, String> {
@@ -350,7 +357,8 @@ fn encode_system_image(frame: &Frame, extension: &str) -> windows::core::Result<
         };
         let stream = InMemoryRandomAccessStream::new()?;
         let encoder = BitmapEncoder::CreateAsync(encoder_id, &stream)?.get()?;
-        encoder.SetPixelData(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
+        let alpha = if matches!(extension, "tif" | "tiff" | "gif") { BitmapAlphaMode::Straight } else { BitmapAlphaMode::Ignore };
+        encoder.SetPixelData(BitmapPixelFormat::Bgra8, alpha,
             frame.width, frame.height, 96.0, 96.0, &frame.bgra)?;
         encoder.FlushAsync()?.get()?;
         let size = u32::try_from(stream.Size()?).map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "图像太大。"))?;
@@ -379,13 +387,15 @@ pub fn read_image(path: &Path) -> Result<Frame, String> {
         let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
         let width = decoder.OrientedPixelWidth()?;
         let height = decoder.OrientedPixelHeight()?;
-        let data = decoder.GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Ignore,
+        if !(1..=512 * 1024 * 1024).contains(&Frame::byte_len(width, height).unwrap_or(usize::MAX)) {
+            return Err(windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "图片超过 512 MB 的贴图大小限制。"));
+        }
+        let data = decoder.GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Straight,
             &BitmapTransform::new()?, ExifOrientationMode::RespectExifOrientation, ColorManagementMode::ColorManageToSRgb)?.get()?;
-        let mut bgra = data.DetachPixelData()?.to_vec();
+        let bgra = data.DetachPixelData()?.to_vec();
         if Frame::byte_len(width, height) != Some(bgra.len()) {
             return Err(windows::core::Error::new(windows::Win32::Foundation::E_UNEXPECTED, "读取的图像尺寸不匹配。"));
         }
-        for pixel in bgra.chunks_exact_mut(4) { pixel[3] = 255; }
         Ok(Frame { x: 0, y: 0, width, height, bgra })
     })
 }
@@ -396,4 +406,61 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
     temporary.write_all(bytes).and_then(|()| temporary.flush()).map_err(|e| e.to_string())?;
     temporary.persist(path).map(drop).map_err(|e| format!("保存截图失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> Frame {
+        Frame { x: -10, y: 0, width: 2, height: 2,
+            bgra: vec![1, 90, 230, 255, 2, 70, 130, 255, 3, 50, 60, 255, 4, 30, 30, 255] }
+    }
+
+    #[test]
+    fn native_png_and_tiff_round_trip_preserves_pixel_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = fixture();
+        for name in ["截图.png", "截图.tiff"] {
+            let path = dir.path().join(name);
+            save_image_to_path(&frame, &path).unwrap();
+            let decoded = read_image(&path).unwrap();
+            assert_eq!((decoded.width, decoded.height), (2, 2));
+            assert_eq!(decoded.bgra, frame.bgra);
+        }
+    }
+
+    #[test]
+    fn clipboard_history_png_retains_transparency() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("透明.png");
+        let mut frame = fixture();
+        frame.bgra[3] = 128;
+        save_image_to_path(&frame, &path).unwrap();
+        let decoded = read_image(&path).unwrap();
+        assert_eq!(decoded.bgra[3], 128);
+    }
+
+    #[test]
+    fn png_jpeg_gif_bmp_and_webp_have_their_actual_container_signatures() {
+        let dir = tempfile::tempdir().unwrap();
+        let frame = fixture();
+        for (name, signature) in [("a.png", &b"\x89PNG"[..]), ("a.jpg", b"\xff\xd8"), ("a.bmp", b"BM"),
+            ("a.gif", b"GIF"), ("a.webp", b"RIFF")] {
+            let path = dir.path().join(name);
+            save_image_to_path(&frame, &path).unwrap();
+            assert!(fs::read(path).unwrap().starts_with(signature));
+        }
+    }
+
+    #[test]
+    fn failed_encoding_preserves_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("已有.png");
+        fs::write(&path, b"existing screenshot").unwrap();
+        let mut frame = fixture();
+        frame.bgra.pop();
+        assert!(save_image_to_path(&frame, &path).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"existing screenshot");
+    }
 }

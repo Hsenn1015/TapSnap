@@ -1,4 +1,4 @@
-use crate::capture::{choose_output, copy_file, snapshot_region};
+use crate::capture::{choose_output_type, copy_file, snapshot_region};
 use crate::pixels::Rect;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "video.rs"]
 mod video;
+#[path = "recording_audio.rs"]
+mod audio;
 
 const IDLE: u8 = 0;
 const RECORDING: u8 = 1;
@@ -30,18 +32,24 @@ pub fn stop_if_active() -> bool {
 pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {
     if rect.right <= rect.left || rect.bottom <= rect.top { return Err("录屏区域为空。".into()); }
     if is_active() { return Err("请先结束当前录屏。".into()); }
-    let filter = "MP4 视频\0*.mp4\0GIF 动图\0*.gif\0\0";
-    let Some(path) = choose_output(owner, "TapSnap-录屏", filter, "mp4")? else { return Ok(false); };
+    let filter = "MP4 视频（无声）\0*.mp4\0MP4 视频（系统声音）\0*.mp4\0MP4 视频（麦克风）\0*.mp4\0MP4 视频（系统声音与麦克风）\0*.mp4\0GIF 动图\0*.gif\0\0";
+    let Some((path, choice)) = choose_output_type(owner, "TapSnap-录屏", filter, "mp4")? else { return Ok(false); };
     let gif = match path.extension().and_then(|ext| ext.to_str()) {
         Some(ext) if ext.eq_ignore_ascii_case("mp4") => false,
         Some(ext) if ext.eq_ignore_ascii_case("gif") => true,
         _ => return Err("请选择 MP4 或 GIF 文件。".into()),
     };
+    let audio = match choice {
+        2 if !gif => audio::Mode::System,
+        3 if !gif => audio::Mode::Microphone,
+        4 if !gif => audio::Mode::Both,
+        _ => audio::Mode::Silent,
+    };
     STATE.compare_exchange(IDLE, RECORDING, Ordering::AcqRel, Ordering::Acquire)
         .map_err(|_| "请先结束当前录屏。")?;
     let overlay = owner as usize;
     if let Err(error) = std::thread::Builder::new().name("tapsnap-recorder".into()).spawn(move || {
-        let result = record(rect, &path, gif, overlay as HWND);
+        let result = record(rect, &path, gif, audio, overlay as HWND);
         STATE.store(IDLE, Ordering::Release);
         if let Err(error) = result {
             let message: Vec<u16> = error.encode_utf16().chain([0]).collect();
@@ -54,7 +62,7 @@ pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {
     Ok(true)
 }
 
-fn record(rect: Rect, path: &Path, gif: bool, overlay: HWND) -> Result<(), String> {
+fn record(rect: Rect, path: &Path, gif: bool, audio: audio::Mode, overlay: HWND) -> Result<(), String> {
     let timeout = Instant::now() + Duration::from_secs(2);
     while unsafe { IsWindowVisible(overlay) } != 0 {
         if Instant::now() > timeout { return Err("截图窗口仍在屏幕上，无法开始录屏。".into()); }
@@ -63,9 +71,20 @@ fn record(rect: Rect, path: &Path, gif: bool, overlay: HWND) -> Result<(), Strin
     let staging = tempfile::Builder::new().prefix(".tapsnap-recording-").suffix(if gif { ".gif" } else { ".mp4" })
         .tempfile_in(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?.into_temp_path();
     let controls = Controls::new(rect)?;
-    let mut last = snapshot_region(rect)?;
-    let mut encoder = video::Encoder::new(&staging, last.width, last.height, gif)?;
+    let width = rect.right.abs_diff(rect.left);
+    let height = rect.bottom.abs_diff(rect.top);
+    let mut encoder = match video::Encoder::new(&staging, width, height, gif, audio) {
+        Err(error) if audio != audio::Mode::Silent => {
+            let message: Vec<u16> = format!("{error}\n请检查音频设备和麦克风权限。是否改为无声录制？").encode_utf16().chain([0]).collect();
+            if unsafe { MessageBoxW(controls.0, message.as_ptr(), w!("TapSnap 录屏"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } != IDYES {
+                return Ok(());
+            }
+            video::Encoder::new(&staging, width, height, false, audio::Mode::Silent)?
+        }
+        result => result?,
+    };
     let start = Instant::now();
+    let mut last = snapshot_region(rect)?;
     let mut last_time = Duration::ZERO;
     let interval = Duration::from_secs_f64(1.0 / video::FPS as f64);
     let mut next = start + interval;
@@ -93,10 +112,14 @@ fn record(rect: Rect, path: &Path, gif: bool, overlay: HWND) -> Result<(), Strin
         next = start + stamp + interval;
     };
     encoder.push(&last, last_time, start.elapsed().saturating_sub(last_time).max(Duration::from_millis(1)))?;
-    encoder.finish()?;
+    let audio_warning = encoder.finish()?;
     staging.persist(path).map_err(|e| format!("保存录屏失败：{e}"))?;
     if outcome == COPY {
         copy_file(path, controls.0).map_err(|e| format!("录屏已保存到 {}。{e}", path.display()))?;
+    }
+    if let Some(warning) = audio_warning {
+        let message: Vec<u16> = warning.encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(controls.0, message.as_ptr(), w!("录屏已保存"), MB_OK | MB_ICONWARNING); }
     }
     Ok(())
 }

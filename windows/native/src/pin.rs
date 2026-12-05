@@ -1,11 +1,15 @@
-use crate::capture::{copy_image, save_image};
+use crate::capture::{copy_image, copy_unicode, read_image, save_image, save_image_to_path};
 use crate::pixels::Frame;
+use serde_json::{json, Value};
+use std::cell::RefCell;
+use std::fs;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -13,7 +17,98 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+#[path = "pin_store.rs"]
+mod store;
+
+struct Pin {
+    frame: Frame,
+    id: String,
+    source_text: Option<String>,
+    double_click_close: bool,
+}
+
+thread_local! { static OPEN: RefCell<Vec<(String, HWND)>> = const { RefCell::new(Vec::new()) }; }
+
+pub fn restore_session() {
+    let Ok(data) = store::read() else { return };
+    let mut budget = store::MAX_BYTES;
+    for row in data["Open"].as_array().unwrap().iter().take(40) {
+        if row["ContentBytes"].as_u64().unwrap_or(0) > budget { continue; }
+        let Ok(path) = store::image_path(row["Id"].as_str().unwrap()) else { continue };
+        if let Ok(frame) = read_image(&path) {
+            let bytes = frame.bgra.len() as u64;
+            if bytes <= budget && open_saved(frame, row, &data).is_ok() { budget -= bytes; }
+        }
+    }
+}
+
+pub fn restore_closed() -> Result<(), String> {
+    let mut data = store::read()?;
+    let old = data["Closed"].as_array().unwrap().first().ok_or("暂无可恢复的贴图")?.clone();
+    let mut row = old.clone();
+    let frame = read_image(&store::image_path(row["Id"].as_str().ok_or("贴图编号无效")?)?)?;
+    row["ClickThrough"] = json!(false);
+    row["ContentBytes"] = json!(frame.bgra.len());
+    data["AllHidden"] = json!(false);
+    if let Some(hidden) = data["HiddenGroups"].as_array_mut() { hidden.retain(|g| g != &row["Group"]); }
+    let window = open_saved(frame, &row, &data)?;
+    data["Closed"].as_array_mut().unwrap().remove(0);
+    data["Open"].as_array_mut().unwrap().push(row);
+    if let Err(error) = store::commit(&mut data) { unsafe { DestroyWindow(window); } return Err(error); }
+    refresh_visibility(&data);
+    Ok(())
+}
+
+pub fn toggle_all() -> Result<(), String> {
+    let mut data = store::read()?;
+    data["AllHidden"] = json!(data["AllHidden"] != true);
+    store::commit(&mut data)?;
+    refresh_visibility(&data);
+    Ok(())
+}
+
+fn refresh_visibility(data: &Value) {
+    let windows = OPEN.with_borrow(Clone::clone);
+    for (id, window) in windows {
+        if let Some(row) = data["Open"].as_array().unwrap().iter().find(|r| r["Id"] == id) {
+            unsafe { ShowWindow(window, if store::hidden(data,row) { SW_HIDE } else { SW_SHOWNOACTIVATE }); }
+        }
+    }
+}
+
+fn dismiss(id: &str) {
+    let window = OPEN.with_borrow(|list| list.iter().find(|(other,_)| other == id).map(|(_,w)| *w));
+    if let Some(hwnd) = window { unsafe { DestroyWindow(hwnd); } }
+}
+
+fn open_saved(frame: Frame, row: &Value, data: &Value) -> Result<HWND,String> {
+    let id = row["Id"].as_str().ok_or("无效的贴图编号")?.to_owned();
+    let frame = oriented(frame, row);
+    let pin = Pin { frame, id, source_text:row["SourceText"].as_str().map(str::to_owned),
+        double_click_close: data["Preferences"]["DoubleClickToClose"] != false };
+    let hwnd = create(pin, row, true)?;
+    if !store::hidden(data,row) { unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE); } }
+    Ok(hwnd)
+}
+
 pub fn show(frame: &Frame) -> Result<(), String> {
+    show_new(frame, None)
+}
+
+pub fn from_clipboard(owner: HWND) -> Result<(), String> {
+    use crate::history::{current, Content};
+    match current(owner)? {
+        Content::Image(mut frame) => {
+            let mut point: POINT = unsafe { zeroed() };
+            unsafe { GetCursorPos(&mut point); }
+            frame.x = point.x; frame.y = point.y;
+            show(&frame)
+        }
+        Content::Text(text) => show_new(&render_text(&text)?, Some(text)),
+    }
+}
+
+fn show_new(frame: &Frame, source_text: Option<String>) -> Result<(), String> {
     let bytes = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|count| count.checked_mul(4));
@@ -23,11 +118,38 @@ pub fn show(frame: &Frame) -> Result<(), String> {
         return Err("贴图图像尺寸无效".into());
     }
 
+    if frame.bgra.len() as u64 > store::MAX_BYTES { return Err("贴图超过 512 MB 上限".into()); }
+    let mut data = store::read()?;
+    let id = store::new_id()?;
+    let mut row = json!({"Id":id, "Group":"默认", "X":frame.x, "Y":frame.y,
+        "Topmost":data["Preferences"]["DefaultTopmost"] != false,
+        "Opacity":data["Preferences"]["DefaultOpacity"].as_f64().unwrap_or(1.0),
+        "ClickThrough":false, "ContentBytes":frame.bgra.len(), "SourceText":source_text});
+    let pin = Pin { frame:frame.clone(), id:id.clone(), source_text, double_click_close:data["Preferences"]["DoubleClickToClose"] != false };
+    let hwnd = create(pin, &row, false)?;
+    unsafe { remember_bounds(hwnd, &mut row); }
+    let path = store::image_path(&id)?;
+    let save = (|| {
+        fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+        save_image_to_path(frame,&path)?;
+        data["Open"].as_array_mut().unwrap().push(row.clone());
+        store::commit(&mut data)
+    })();
+    if let Err(error) = save {
+        unsafe { DestroyWindow(hwnd); }
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    if !store::hidden(&data,&row) { unsafe { ShowWindow(hwnd, SW_SHOW); } }
+    Ok(())
+}
+
+fn create(pin: Pin, row: &Value, restoring: bool) -> Result<HWND,String> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = wide("TapSnap.Rust.Pin");
         let definition = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -37,15 +159,39 @@ pub fn show(frame: &Frame) -> Result<(), String> {
         if RegisterClassW(&definition) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(format!("无法注册贴图窗口：{}", std::io::Error::last_os_error()));
         }
+        let mut ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+        if row["Topmost"] != false { ex |= WS_EX_TOPMOST; }
+        if row["ClickThrough"] == true { ex |= WS_EX_TRANSPARENT; }
+        let (x,y) = (row["X"].as_i64().unwrap_or(0) as i32, row["Y"].as_i64().unwrap_or(0) as i32);
         let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class.as_ptr(), wide("TapSnap 贴图").as_ptr(),
-            WS_POPUP, frame.x, frame.y, frame.width as i32, frame.height as i32,
+            ex, class.as_ptr(), wide("TapSnap 贴图").as_ptr(),
+            WS_POPUP, x, y, pin.frame.width as i32, pin.frame.height as i32,
             null_mut(), null_mut(), instance, null(),
         );
         if hwnd.is_null() {
             return Err(format!("无法创建贴图窗口：{}", std::io::Error::last_os_error()));
         }
-        let image = Rc::into_raw(Rc::new(frame.clone()));
+        let scale = dpi(hwnd);
+        let monitor = MonitorFromPoint(POINT { x,y },MONITOR_DEFAULTTONEAREST);
+        let mut screen: MONITORINFO = zeroed(); screen.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor,&mut screen) != 0 {
+            let area = screen.rcWork;
+            let (w,h) = if restoring {
+                ((row["Width"].as_f64().unwrap_or(pin.frame.width as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32,
+                 (row["Height"].as_f64().unwrap_or(pin.frame.height as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32)
+            } else {
+                let fit = (f64::from(area.right-area.left)/pin.frame.width as f64)
+                    .min(f64::from(area.bottom-area.top)/pin.frame.height as f64).min(1.0);
+                ((pin.frame.width as f64 * fit).round().max(1.0) as i32,(pin.frame.height as f64 * fit).round().max(1.0) as i32)
+            };
+            let (px,py) = if restoring && !MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONULL).is_null() { (x,y) }
+                else { (x.clamp(area.left,(area.right-w).max(area.left)), y.clamp(area.top,(area.bottom-h).max(area.top))) };
+            SetWindowPos(hwnd,null_mut(),px,py,w,h,SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+        let opacity = row["Opacity"].as_f64().unwrap_or(1.0).clamp(0.15,1.0);
+        SetLayeredWindowAttributes(hwnd,0,(255.0*opacity).round() as u8,LWA_ALPHA);
+        let id = pin.id.clone();
+        let image = Rc::into_raw(Rc::new(pin));
         SetLastError(0);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, image as isize);
         if GetLastError() != 0 {
@@ -54,39 +200,81 @@ pub fn show(frame: &Frame) -> Result<(), String> {
             DestroyWindow(hwnd);
             return Err(format!("无法初始化贴图窗口：{error}"));
         }
-        ShowWindow(hwnd, SW_SHOW);
+        OPEN.with_borrow_mut(|list| list.push((id,hwnd)));
+        Ok(hwnd)
     }
-    Ok(())
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Frame;
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Pin;
     if raw.is_null() {
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_NCDESTROY {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        OPEN.with_borrow_mut(|list| list.retain(|(_,w)| *w != hwnd));
         drop(Rc::from_raw(raw));
         return DefWindowProcW(hwnd, msg, w, l);
     }
     // Menus and file dialogs run nested message loops that can close this pin.
     Rc::increment_strong_count(raw);
-    let frame = Rc::from_raw(raw);
+    let pin = Rc::from_raw(raw);
     match msg {
-        WM_PAINT => paint(hwnd, &frame),
+        WM_PAINT => paint(hwnd, &pin.frame),
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTCAPTION as LRESULT,
-        WM_NCRBUTTONUP | WM_CONTEXTMENU => menu(hwnd, l, &frame),
-        WM_MOUSEWHEEL => zoom(hwnd, ((w >> 16) as i16) as f64, &frame),
+        WM_NCRBUTTONUP | WM_CONTEXTMENU => menu(hwnd, l, &pin),
+        WM_NCLBUTTONDBLCLK if pin.double_click_close => { SendMessageW(hwnd,WM_CLOSE,0,0); }
+        WM_MOUSEWHEEL => {
+            zoom(hwnd, ((w >> 16) as i16) as f64, &pin.frame);
+            SetTimer(hwnd,1,200,None);
+        }
+        WM_EXITSIZEMOVE | WM_TIMER => {
+            KillTimer(hwnd,1);
+            if let Ok(mut data) = store::read() {
+                if let Some(row) = data["Open"].as_array_mut().unwrap().iter_mut().find(|r| r["Id"] == pin.id) {
+                    remember_bounds(hwnd, row);
+                    let _ = store::commit(&mut data);
+                }
+            }
+        }
+        WM_CLOSE => {
+            let save = (|| {
+                let mut data = store::read()?;
+                let open = data["Open"].as_array_mut().unwrap();
+                if let Some(i) = open.iter().position(|r| r["Id"] == pin.id) {
+                    let mut row = open.remove(i);
+                    remember_bounds(hwnd, &mut row);
+                    data["Closed"].as_array_mut().unwrap().insert(0,row);
+                    store::commit(&mut data)?;
+                }
+                Ok(())
+            })();
+            match save {
+                Ok(()) => { DestroyWindow(hwnd); }
+                Err(e) => report(hwnd, Err(e)),
+            }
+        }
         WM_KEYDOWN if matches!(w as u16, VK_ESCAPE | VK_DELETE | VK_BACK) => {
-            DestroyWindow(hwnd);
+            SendMessageW(hwnd,WM_CLOSE,0,0);
         }
         WM_KEYDOWN if w == b'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
-            report(hwnd, copy_image(&frame, hwnd));
+            if let Some(text) = pin.source_text.as_deref() { report(hwnd,copy_unicode(text,hwnd)); }
+            else { report(hwnd, copy_image(&pin.frame, hwnd)); }
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     0
+}
+
+unsafe fn dpi(hwnd: HWND) -> f64 { GetDpiForWindow(hwnd).max(96) as f64 / 96.0 }
+
+unsafe fn remember_bounds(hwnd: HWND, row: &mut Value) {
+    let mut r:RECT = zeroed();
+    if GetWindowRect(hwnd,&mut r) == 0 { return; }
+    let scale=dpi(hwnd);
+    row["X"]=json!(r.left); row["Y"]=json!(r.top);
+    row["Width"]=json!((r.right-r.left) as f64/scale); row["Height"]=json!((r.bottom-r.top) as f64/scale);
 }
 
 unsafe fn paint(hwnd: HWND, frame: &Frame) {
@@ -127,7 +315,7 @@ unsafe fn zoom(hwnd: HWND, delta: f64, frame: &Frame) {
         width as i32, height as i32, SWP_NOACTIVATE | SWP_NOZORDER);
 }
 
-unsafe fn menu(hwnd: HWND, position: LPARAM, frame: &Frame) {
+unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -135,6 +323,7 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, frame: &Frame) {
     for (command, label) in [(1, "复制图片\tCtrl+C"), (2, "另存为"), (3, "关闭贴图\tEsc")] {
         AppendMenuW(menu, MF_STRING, command, wide(label).as_ptr());
     }
+    if pin.source_text.is_some() { AppendMenuW(menu, MF_STRING, 4, wide("复制文字").as_ptr()); }
     let (x, y) = if position == -1 {
         let mut bounds: RECT = zeroed();
         GetWindowRect(hwnd, &mut bounds);
@@ -146,11 +335,70 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, frame: &Frame) {
     DestroyMenu(menu);
     if IsWindow(hwnd) != 0 {
         match command {
-            1 => report(hwnd, copy_image(frame, hwnd)),
-            2 => report(hwnd, save_image(frame, hwnd).map(|_| ())),
-            3 => { DestroyWindow(hwnd); }
+            1 => report(hwnd, copy_image(&pin.frame, hwnd)),
+            2 => report(hwnd, save_image(&pin.frame, hwnd).map(|_| ())),
+            3 => { SendMessageW(hwnd,WM_CLOSE,0,0); }
+            4 => { if let Some(s)=pin.source_text.as_deref() { report(hwnd,copy_unicode(s,hwnd)); } }
             _ => {}
         }
+    }
+}
+
+fn oriented(frame: Frame,row: &Value) -> Frame {
+    let turns = row["QuarterTurns"].as_i64().unwrap_or(0).rem_euclid(4);
+    let flip_x = row["FlipHorizontal"]==true;
+    let flip_y = row["FlipVertical"]==true;
+    if turns==0 && !flip_x && !flip_y { return frame; }
+    let (w,h)=(frame.width,frame.height);
+    let (width,height)=if turns%2==0 {(w,h)} else {(h,w)};
+    let mut bgra=vec![0;frame.bgra.len()];
+    for y in 0..h { for x in 0..w {
+        let (mut px,mut py)=match turns {1=>(h-1-y,x),2=>(w-1-x,h-1-y),3=>(y,w-1-x),_=>(x,y)};
+        if flip_x {px=width-1-px;} if flip_y {py=height-1-py;}
+        let src=(y as usize*w as usize+x as usize)*4; let dst=(py as usize*width as usize+px as usize)*4;
+        bgra[dst..dst+4].copy_from_slice(&frame.bgra[src..src+4]);
+    }}
+    Frame {x:frame.x,y:frame.y,width,height,bgra}
+}
+
+fn render_text(text:&str) -> Result<Frame,String> {
+    unsafe {
+        let mut units=wide(text);
+        let dc=CreateCompatibleDC(null_mut());
+        if dc.is_null(){return Err("无法绘制文字贴图".into());}
+        let font=CreateFontW(-20,0,0,0,400,0,0,0,DEFAULT_CHARSET as u32,
+            OUT_DEFAULT_PRECIS as u32,CLIP_DEFAULT_PRECIS as u32,CLEARTYPE_QUALITY as u32,0,wide("Microsoft YaHei UI").as_ptr());
+        let old_font=if !font.is_null(){SelectObject(dc,font)}else{null_mut()};
+        let result=(|| {
+            let flags=DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL;
+            let mut bounds=RECT{left:0,top:0,right:540,bottom:0};
+            let count=(units.len()-1) as i32;
+            if DrawTextW(dc,units.as_mut_ptr(),count,&mut bounds,flags|DT_CALCRECT)==0{return Err("剪贴板文字为空".into());}
+            let (width,height)=((bounds.right+24).clamp(40,1024),(bounds.bottom+24).max(36));
+            if height>32767{return Err("文字过长，请选择一部分再贴图".into());}
+            let mut format:BITMAPINFO=zeroed();
+            format.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
+            format.bmiHeader.biWidth=width;format.bmiHeader.biHeight=-height;
+            format.bmiHeader.biPlanes=1;format.bmiHeader.biBitCount=32;
+            let mut bits=null_mut();
+            let bitmap=CreateDIBSection(dc,&format,DIB_RGB_COLORS,&mut bits,null_mut(),0);
+            if bitmap.is_null(){return Err("无法分配文字贴图".into());}
+            let old=SelectObject(dc,bitmap);
+            let mut canvas=RECT{left:0,top:0,right:width,bottom:height};
+            FillRect(dc,&canvas,GetStockObject(WHITE_BRUSH) as HBRUSH);
+            canvas.left=12;canvas.top=12;canvas.right-=12;canvas.bottom-=12;
+            SetTextColor(dc,0x00252525);SetBkMode(dc,TRANSPARENT as i32);
+            DrawTextW(dc,units.as_mut_ptr(),count,&mut canvas,flags);
+            GdiFlush();
+            let mut bgra=std::slice::from_raw_parts(bits.cast::<u8>(), width as usize*height as usize*4).to_vec();
+            for pixel in bgra.chunks_exact_mut(4){pixel[3]=255;}
+            SelectObject(dc,old);DeleteObject(bitmap);
+            let mut pos:POINT=zeroed(); GetCursorPos(&mut pos);
+            Ok(Frame{x:pos.x,y:pos.y,width:width as u32,height:height as u32,bgra})
+        })();
+        if !font.is_null(){SelectObject(dc,old_font);DeleteObject(font);}
+        DeleteDC(dc);
+        result
     }
 }
 

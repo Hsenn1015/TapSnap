@@ -28,7 +28,7 @@ thread_local! {
     static RETRIES: Cell<(u32, u8)> = const { Cell::new((0, 0)) };
 }
 
-enum Content { Image(Frame), Text(String) }
+pub(crate) enum Content { Image(Frame), Text(String) }
 
 fn folder() -> io::Result<PathBuf> { Ok(directory()?.join("Clipboard")) }
 
@@ -154,12 +154,42 @@ unsafe fn bitmap() -> Option<Frame> {
     Some(Frame { x:0, y:0, width, height, bgra })
 }
 
-unsafe fn read_clipboard() -> Option<Content> {
+fn png_image(bytes: &[u8]) -> Option<Frame> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let (width, height) = (reader.info().width, reader.info().height);
+    if u64::from(width) * u64::from(height) > MAX_IMAGE_PIXELS { return None; }
+    let mut pixels = vec![0; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    let mut bgra = Vec::with_capacity(Frame::byte_len(width, height)?);
+    use png::ColorType::*;
+    let channels = info.color_type.samples();
+    for p in pixels[..info.buffer_size()].chunks_exact(channels) {
+        match info.color_type {
+            Rgb => bgra.extend_from_slice(&[p[2],p[1],p[0],255]),
+            Rgba => bgra.extend_from_slice(&[p[2],p[1],p[0],p[3]]),
+            Grayscale => bgra.extend_from_slice(&[p[0],p[0],p[0],255]),
+            GrayscaleAlpha => bgra.extend_from_slice(&[p[0],p[0],p[0],p[1]]),
+            Indexed => return None,
+        }
+    }
+    if bgra.len() != Frame::byte_len(width,height)? { return None; }
+    Some(Frame { x:0, y:0, width, height, bgra })
+}
+
+unsafe fn read_clipboard(for_history: bool) -> Option<Content> {
     let exclude = RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
     let include = RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr());
-    if IsClipboardFormatAvailable(exclude) != 0
-        || (IsClipboardFormatAvailable(include) != 0 && data(include,64,|b| Some(*b.first()? == 0)).unwrap_or(true)) {
+    if for_history && (IsClipboardFormatAvailable(exclude) != 0
+        || (IsClipboardFormatAvailable(include) != 0 && data(include,64,|b| Some(*b.first()? == 0)).unwrap_or(true))) {
         return None;
+    }
+    let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
+    if IsClipboardFormatAvailable(png) != 0 {
+        if let Some(frame) = data(png, MAX_BYTES as usize, png_image) {
+            return Some(Content::Image(frame));
+        }
     }
     if IsClipboardFormatAvailable(CF_BITMAP.into()) != 0 {
         if let Some(frame) = bitmap() { return Some(Content::Image(frame)); }
@@ -171,6 +201,14 @@ unsafe fn read_clipboard() -> Option<Content> {
         if chars.is_empty() || chars.len() > MAX_TEXT { None }
         else { Some(Content::Text(String::from_utf16_lossy(&chars))) }
     })
+}
+
+pub(crate) fn current(window: HWND) -> Result<Content, String> {
+    unsafe {
+        if OpenClipboard(window) == 0 { return Err("剪贴板暂时被占用".into()); }
+        let _guard = Clipboard;
+        read_clipboard(false).ok_or_else(|| "剪贴板没有可贴的图片或文字".into())
+    }
 }
 
 unsafe extern "system" fn retry(window:HWND, _:u32, _:usize, _:u32) {
@@ -192,7 +230,7 @@ pub fn changed(window: HWND) {
             return;
         }
         let guard = Clipboard;
-        let content = read_clipboard();
+        let content = read_clipboard(true);
         LAST_SEQUENCE.set(Some(GetClipboardSequenceNumber()));
         drop(guard);
         if let Some(content) = content { let _ = add(content); }

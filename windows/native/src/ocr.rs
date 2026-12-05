@@ -63,7 +63,6 @@ fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
             }
         }
     }
-    if lines.is_empty() { return Err("选区内没有识别到文字。".into()); }
     Ok(lines)
 }
 
@@ -73,22 +72,28 @@ fn read_lines(frame: &Frame) -> Result<Vec<Line>, String> {
         .map_err(|_| "文字识别线程已退出。")?
 }
 
-pub fn copy_text(frame: &Frame, owner: HWND) -> Result<(), String> {
+pub fn read_text(frame: &Frame) -> Result<String, String> {
     let text = read_lines(frame)?.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\r\n");
-    copy_unicode(&text, owner)
+    if text.is_empty() { return Err("选区内没有识别到文字。".into()); }
+    Ok(text)
 }
 
-pub fn redact(frame: &Frame) -> Result<Frame, String> {
+pub fn copy_text(frame: &Frame, owner: HWND) -> Result<(), String> {
+    copy_unicode(&read_text(frame)?, owner)
+}
+
+fn preferences() -> Result<serde_json::Value, String> {
     let settings = crate::settings::directory().and_then(|dir| crate::settings::read_json(&dir.join("recognition.json")));
-    let settings = match settings {
-        Ok(settings) => settings,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Value::Null,
-        Err(e) => return Err(format!("无法读取识别设置：{e}")),
-    };
-    let lines = read_lines(frame)?;
-    let mut output = frame.clone();
+    match settings {
+        Ok(settings) => Ok(settings),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Err(e) => Err(format!("无法读取识别设置：{e}")),
+    }
+}
+
+fn mask_lines(frame: &mut Frame, lines: Vec<Line>, settings: &serde_json::Value) -> bool {
     let mut matched = false;
-    for line in lines.into_iter().filter(|line| crate::privacy::should_mask(&line.text, &settings)) {
+    for line in lines.into_iter().filter(|line| crate::privacy::should_mask(&line.text, settings)) {
         matched = true;
         // Cover the entire OCR line so punctuation and partially segmented words are included.
         let left = (line.bounds.left - 2).clamp(0, frame.width as i32) as usize;
@@ -97,11 +102,27 @@ pub fn redact(frame: &Frame) -> Result<Frame, String> {
         let bottom = (line.bounds.bottom + 2).clamp(0, frame.height as i32) as usize;
         for y in top..bottom {
             let row = y * frame.width as usize;
-            for pixel in output.bgra[(row + left) * 4..(row + right) * 4].chunks_exact_mut(4) {
+            for pixel in frame.bgra[(row + left) * 4..(row + right) * 4].chunks_exact_mut(4) {
                 pixel.copy_from_slice(&[0, 0, 0, 255]);
             }
         }
     }
-    if !matched { return Err("当前启用的规则未识别到手机号或邮箱，可以使用手动遮盖。".into()); }
+    matched
+}
+
+pub fn redact(frame: &Frame) -> Result<Frame, String> {
+    let mut output = frame.clone();
+    let lines = read_lines(frame)?;
+    if !mask_lines(&mut output, lines, &preferences()?) {
+        return Err("当前启用的规则未识别到手机号或邮箱，可以使用手动遮盖。".into());
+    }
     Ok(output)
+}
+
+pub fn review_before_output(mut frame: Frame, owner: HWND) -> Result<Option<Frame>, String> {
+    let settings = preferences()?;
+    if settings["ScanAutomatically"] != true { return Ok(Some(frame)); }
+    let lines = read_lines(&frame)?;
+    mask_lines(&mut frame, lines, &settings);
+    Ok(crate::review::confirm(&frame, owner)?.then_some(frame))
 }

@@ -45,8 +45,11 @@ windows = { version = "0.58", features = [
     "Security_Cryptography",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
+    "Win32_Media_Multimedia",
     "Win32_System_Com",
+    "Win32_System_Performance",
     "Win32_System_WinRT",
 ] }
 

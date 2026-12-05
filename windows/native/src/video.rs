@@ -1,4 +1,5 @@
 use crate::pixels::Frame;
+use super::audio::{Mode, Track};
 use std::fs::File;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -15,7 +16,7 @@ pub(super) enum Encoder {
 }
 
 impl Encoder {
-    pub fn new(path: &Path, width: u32, height: u32, gif_format: bool) -> Result<Self, String> {
+    pub fn new(path: &Path, width: u32, height: u32, gif_format: bool, audio: Mode) -> Result<Self, String> {
         if gif_format {
             let width = u16::try_from(width).map_err(|_| "GIF 宽度超限。")?;
             let height = u16::try_from(height).map_err(|_| "GIF 高度超限。")?;
@@ -24,7 +25,7 @@ impl Encoder {
             gif.set_repeat(gif::Repeat::Infinite).map_err(|e| e.to_string())?;
             Ok(Self::Gif(gif))
         } else {
-            Mp4::new(path, width, height).map(Self::Mp4).map_err(|e| format!("无法初始化系统 H.264 编码器：{e}"))
+            Mp4::new(path, width, height, audio).map(Self::Mp4).map_err(|e| format!("创建 MP4 录制流失败：{e}"))
         }
     }
 
@@ -40,15 +41,34 @@ impl Encoder {
         }
     }
 
-    pub fn finish(self) -> Result<(), String> {
+    pub fn finish(self) -> Result<Option<String>, String> {
         match self {
-            Self::Mp4(mp4) => unsafe { mp4.writer.Finalize() }.map_err(|e| e.to_string()),
-            Self::Gif(gif) => gif.into_inner().map(drop).map_err(|e| e.to_string()),
+            Self::Mp4(mut mp4) => unsafe {
+                if let Some(audio) = mp4.audio.as_mut() {
+                    audio.write_until(&mp4.writer, mp4.last_end, true).map_err(|e| e.to_string())?;
+                }
+                mp4.writer.Finalize().map_err(|e| e.to_string())?;
+                Ok(mp4.audio.as_mut().and_then(|a| a.warning.take()))
+            },
+            Self::Gif(gif) => gif.into_inner().map(|_| None).map_err(|e| e.to_string()),
         }
     }
 }
 
 struct Foundation;
+impl Foundation {
+    fn start() -> windows::core::Result<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
+                CoUninitialize();
+                return Err(error);
+            }
+        }
+        Ok(Self)
+    }
+}
+
 impl Drop for Foundation {
     fn drop(&mut self) {
         unsafe { let _ = MFShutdown(); CoUninitialize(); }
@@ -58,21 +78,18 @@ impl Drop for Foundation {
 pub(super) struct Mp4 {
     writer: IMFSinkWriter,
     stream: u32,
+    audio: Option<Track>,
+    last_end: Duration,
     _foundation: Foundation,
 }
 
 impl Mp4 {
-    fn new(path: &Path, width: u32, height: u32) -> windows::core::Result<Self> {
+    fn new(path: &Path, width: u32, height: u32, audio: Mode) -> windows::core::Result<Self> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let width = width.next_multiple_of(2);
         let height = height.next_multiple_of(2);
         unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
-                CoUninitialize();
-                return Err(error);
-            }
-            let foundation = Foundation;
+            let foundation = Foundation::start()?;
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None)?;
             let output = video_type(&MFVideoFormat_H264, width, height)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, (u64::from(width) * u64::from(height) * 4).clamp(500_000, 40_000_000) as u32)?;
@@ -80,12 +97,14 @@ impl Mp4 {
             let input = video_type(&MFVideoFormat_NV12, width, height)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
             writer.SetInputMediaType(stream, &input, None)?;
+            let mut audio = Track::add(&writer, audio)?;
             writer.BeginWriting()?;
-            Ok(Self { writer, stream, _foundation: foundation })
+            if let Some(audio) = audio.as_mut() { audio.begin()?; }
+            Ok(Self { writer, stream, audio, last_end: Duration::ZERO, _foundation: foundation })
         }
     }
 
-    fn push(&self, frame: &Frame, time: Duration, duration: Duration) -> windows::core::Result<()> {
+    fn push(&mut self, frame: &Frame, time: Duration, duration: Duration) -> windows::core::Result<()> {
         let size = u64::from(frame.width.next_multiple_of(2)) * u64::from(frame.height.next_multiple_of(2)) * 3 / 2;
         let size = u32::try_from(size).map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "录制区域太大。"))?;
         unsafe {
@@ -99,7 +118,12 @@ impl Mp4 {
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime((time.as_nanos() / 100) as i64)?;
             sample.SetSampleDuration((duration.as_nanos() / 100).max(1) as i64)?;
-            self.writer.WriteSample(self.stream, &sample)
+            self.writer.WriteSample(self.stream, &sample)?;
+            self.last_end = time + duration;
+            if let Some(audio) = self.audio.as_mut() {
+                audio.write_until(&self.writer, self.last_end, false)?;
+            }
+            Ok(())
         }
     }
 }
@@ -160,9 +184,10 @@ mod tests {
 
     #[test]
     fn writes_playable_animated_gif_frames() {
-        let path = std::env::temp_dir().join(format!("tapsnap-gif-test-{}.gif", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.gif");
         let frame = Frame { x: 0, y: 0, width: 2, height: 2, bgra: [0, 0, 255, 255].repeat(4) };
-        let mut encoder = Encoder::new(&path, 2, 2, true).unwrap();
+        let mut encoder = Encoder::new(&path, 2, 2, true, Mode::Silent).unwrap();
         let interval = Duration::from_millis(100);
         encoder.push(&frame, Duration::ZERO, interval).unwrap();
         encoder.push(&frame, interval, interval).unwrap();
@@ -172,7 +197,41 @@ mod tests {
             assert_eq!(decoder.read_next_frame().unwrap().unwrap().delay, 10);
         }
         assert!(decoder.read_next_frame().unwrap().is_none());
-        drop(decoder);
-        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn windows_can_decode_the_saved_mp4_with_precise_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("原生录屏.mp4");
+        let frame = Frame { x: -20, y: 0, width: 63, height: 63, bgra: [10, 80, 220, 255].repeat(63 * 63) };
+        let mut encoder = Encoder::new(&path, 63, 63, false, Mode::Silent).unwrap();
+        for i in 0..5 {
+            encoder.push(&frame, Duration::from_millis(i * 100), Duration::from_millis(100)).unwrap();
+        }
+        encoder.finish().unwrap();
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        unsafe {
+            let _foundation = Foundation::start().unwrap();
+            let reader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None).unwrap();
+            let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+            let native = reader.GetNativeMediaType(stream, 0).unwrap();
+            assert_eq!(native.GetGUID(&MF_MT_SUBTYPE).unwrap(), MFVideoFormat_H264);
+            assert_eq!(native.GetUINT64(&MF_MT_FRAME_SIZE).unwrap(), (64u64 << 32) | 64);
+            let decoded = MFCreateMediaType().unwrap();
+            decoded.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).unwrap();
+            decoded.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).unwrap();
+            reader.SetCurrentMediaType(stream, None, &decoded).unwrap();
+            let mut frames = 0;
+            for _ in 0..16 {
+                let (mut sample, mut flags) = (None, 0);
+                reader.ReadSample(stream, 0, None, Some(&mut flags), None, Some(&mut sample)).unwrap();
+                if let Some(sample) = sample {
+                    assert!(sample.GetTotalLength().unwrap() >= 64 * 64 * 3 / 2);
+                    frames += 1;
+                }
+                if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 { break; }
+            }
+            assert_eq!(frames, 5);
+        }
     }
 }

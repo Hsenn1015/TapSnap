@@ -197,4 +197,18 @@ mod tests {
         let shifted: Vec<_> = (0..120).map(|i| (i + 2) % 8).collect();
         assert!(displacement(&repeated, &shifted).is_none());
     }
+
+    #[test]
+    fn size_limit_keeps_the_last_matching_frame() {
+        let page = page();
+        let first = page.crop(Rect { left:0, top:0, right:80, bottom:80 }).unwrap();
+        let next = page.crop(Rect { left:0, top:24, right:80, bottom:104 }).unwrap();
+        let mut stitcher = Stitcher::new(&first,false).unwrap();
+        // Exercise the limit before allocating hundreds of megabytes for a test image.
+        stitcher.image.height = (MAX_PIXELS / 80) as u32;
+        assert_eq!(stitcher.append(next.clone()), Progress::Limit);
+        assert_eq!(stitcher.image.bgra, first.bgra);
+        stitcher.image.height = 80;
+        assert_eq!(stitcher.append(next), Progress::Added);
+    }
 }

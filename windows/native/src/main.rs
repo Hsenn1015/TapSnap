@@ -14,6 +14,8 @@ mod ocr;
 mod pin;
 #[cfg(windows)]
 mod recording;
+#[cfg(windows)]
+mod review;
 #[cfg(any(windows, test))]
 mod pixels;
 #[cfg(any(windows, test))]

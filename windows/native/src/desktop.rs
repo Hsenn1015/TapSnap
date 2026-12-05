@@ -15,12 +15,21 @@ use windows_sys::Win32::{
 mod overlay;
 #[path = "shortcut_window.rs"]
 mod shortcut_window;
+#[path = "text_reader.rs"]
+mod text_reader;
+#[path="annotation_style.rs"]
+mod annotation_style;
 use overlay::Mode;
 
 const TRAY_EVENT: u32 = WM_APP + 1;
 const CAPTURE: usize = 1;
 const HISTORY: usize = 6;
-const PRIVACY: usize = 9;
+const PIN_CLIPBOARD: usize = 9;
+const PRIVACY: usize = 18;
+const RESTORE_PIN: usize = 19;
+const TOGGLE_PINS: usize = 20;
+const MONITOR: usize = 21;
+const DELAY: usize = 22;
 const QUIT: usize = 16;
 const SETTINGS: usize = 17;
 const SHIFT_CONTROL: u32 = MOD_SHIFT | MOD_CONTROL;
@@ -40,7 +49,11 @@ const COMMANDS: &[Command] = &[
     Command {key:"ocr", label:"文字识别", default:(SHIFT_CONTROL,0x4f), mode:Some(Mode::Ocr)},
     Command {key:"history", label:"剪贴板历史", default:(SHIFT_CONTROL,0x48), mode:None},
     Command {key:"quickCapture", label:"极速截图", default:(0,0), mode:Some(Mode::QuickCapture)},
-    Command {key:"quickOcr", label:"极速取字", default:(0,0), mode:Some(Mode::Ocr)},
+    Command {key:"quickOcr", label:"极速取字", default:(0,0), mode:Some(Mode::QuickOcr)},
+    Command {key:"clipboardPin", label:"贴图（剪贴板）", default:(SHIFT_CONTROL,0x56), mode:None},
+    Command {key:"appSnapshot", label:"截取活动窗口", default:(0,0), mode:Some(Mode::Window)},
+    Command {key:"repeatLastSelection", label:"重截上次区域", default:(0,0), mode:Some(Mode::Repeat)},
+    Command {key:"ocrFull", label:"全屏文字识别", default:(0,0), mode:Some(Mode::MonitorOcr)},
 ];
 
 fn shortcut_label(mods: u32, vk: u32) -> String {
@@ -89,6 +102,7 @@ unsafe fn tray(window: HWND, operation: u32) -> bool {
 }
 
 unsafe fn choose_tray_action(window: HWND) {
+    let foreground = GetForegroundWindow();
     let menu = CreatePopupMenu();
     if menu.is_null() { return; }
     for (i, cmd) in COMMANDS.iter().enumerate() {
@@ -96,6 +110,10 @@ unsafe fn choose_tray_action(window: HWND) {
         let label = if key == 0 { cmd.label.into() } else { format!("{}\t{}",cmd.label,shortcut_label(mods,key)) };
         AppendMenuW(menu, MF_STRING, i+1, wide(&label).as_ptr());
     }
+    AppendMenuW(menu, MF_STRING, MONITOR,wide("全屏截图").as_ptr());
+    AppendMenuW(menu, MF_STRING, DELAY,wide("延时截图（3 秒）").as_ptr());
+    AppendMenuW(menu, MF_STRING, RESTORE_PIN, wide("恢复上次关闭的贴图").as_ptr());
+    AppendMenuW(menu, MF_STRING, TOGGLE_PINS, wide("显示 / 隐藏所有贴图").as_ptr());
     AppendMenuW(menu, MF_STRING, PRIVACY, wide("手机/邮箱打码").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
@@ -106,12 +124,16 @@ unsafe fn choose_tray_action(window: HWND) {
     let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, window, ptr::null());
     DestroyMenu(menu);
     PostMessageW(window, WM_NULL, 0, 0);
-    dispatch(window, command as usize);
+    dispatch(window, command as usize,foreground);
 }
 
-unsafe fn dispatch(window: HWND, id: usize) {
+unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
     match id {
+        DELAY => { if SetTimer(window,DELAY,3000,None) == 0 { report(window,"无法启动延时截图。"); } }
         HISTORY => crate::history::show(window),
+        PIN_CLIPBOARD => if let Err(e) = crate::pin::from_clipboard(window) { report(window,&e); },
+        RESTORE_PIN => if let Err(e) = crate::pin::restore_closed() { report(window,&e); },
+        TOGGLE_PINS => if let Err(e) = crate::pin::toggle_all() { report(window,&e); },
         SETTINGS => shortcut_window::show(window),
         QUIT => {
             if crate::recording::stop_if_active() {
@@ -123,12 +145,12 @@ unsafe fn dispatch(window: HWND, id: usize) {
         _ => {
             let mode = if id == PRIVACY {
                 Some(Mode::Privacy)
-            } else {
+            } else if id == MONITOR { Some(Mode::Monitor) } else {
                 id.checked_sub(1).and_then(|i| COMMANDS.get(i)).and_then(|cmd| cmd.mode)
             };
             if let Some(mode) = mode {
                 if matches!(mode,Mode::Record) && crate::recording::stop_if_active() { return; }
-                if let Err(error) = overlay::open(mode) { report(window,&error); }
+                if let Err(error) = overlay::open(mode,foreground) { report(window,&error); }
             }
         }
     }
@@ -136,9 +158,10 @@ unsafe fn dispatch(window: HWND, id: usize) {
 
 unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
-        WM_HOTKEY => dispatch(window,w),
+        WM_HOTKEY => dispatch(window,w,GetForegroundWindow()),
+        WM_TIMER if w == DELAY => { KillTimer(window, DELAY); dispatch(window,CAPTURE,GetForegroundWindow()); }
         WM_CLIPBOARDUPDATE => crate::history::changed(window),
-        TRAY_EVENT if l as u32 == WM_LBUTTONDBLCLK => dispatch(window,CAPTURE),
+        TRAY_EVENT if l as u32 == WM_LBUTTONDBLCLK => dispatch(window,CAPTURE,GetForegroundWindow()),
         TRAY_EVENT if l as u32 == WM_RBUTTONUP => choose_tray_action(window),
         WM_DESTROY => {
             tray(window, NIM_DELETE);
@@ -198,6 +221,7 @@ unsafe fn message_loop() -> Result<(), String> {
         return Err("无法添加 TapSnap 通知区域图标。".into());
     }
     AddClipboardFormatListener(window);
+    crate::pin::restore_session();
     let mut conflicts = Vec::new();
     for (i, cmd) in COMMANDS.iter().enumerate() {
         let (mods,key) = crate::settings::shortcut(cmd.key,cmd.default);
