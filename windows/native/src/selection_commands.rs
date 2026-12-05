@@ -19,7 +19,7 @@ const TOOLS: &[(Tool, &str, &str, u8)] = &[
     (Tool::Spotlight, "tool:Spotlight", "聚光灯", b'S'),
     (Tool::Eraser, "tool:Eraser", "橡皮擦", b'E'),
     (Tool::Magnifier, "tool:Magnifier", "放大镜", b'G'),
-    (Tool::Blackout, "tool:Privacy", "隐私遮盖", b'D'),
+    (Tool::Blackout, "tool:Privacy", "隐私打码", b'D'),
     (Tool::Select, "tool:Crop", "裁剪", b'C'),
     (Tool::Watermark, "tool:Watermark", "水印", b'W'),
     (Tool::PathTag, "tool:PathTag", "路径标签", b'U'),
@@ -47,8 +47,17 @@ const OUTPUTS: &[(Action, &str, &str)] = &[
 fn available() -> impl Iterator<Item = (Action, &'static str, &'static str)> {
     TOOLS
         .iter()
-        .map(|&(t, id, title, _)| (Action::Tool(t), id, title))
+        .map(|&(t, id, title, _)| (in_selection(Action::Tool(t)), id, title))
         .chain(OUTPUTS.iter().copied())
+}
+
+// The legacy selection requests a privacy scan before opening the masking tool.
+pub(super) fn in_selection(a: Action) -> Action {
+    if a == Action::Tool(Tool::Blackout) {
+        Action::Privacy
+    } else {
+        a
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -336,6 +345,7 @@ mod tests {
         session.view = Some(crate::desktop::editor_view::View::new());
         let edit = super::super::toolbar(&session, session.region.unwrap());
         assert!(edit.iter().any(|(_, a, _)| *a == Action::Tool(Tool::Arrow)));
+        assert!(available().any(|(a, id, _)| id == "tool:Privacy" && a == Action::Privacy));
         assert_eq!(available().count(), 29);
         for (a, id, _) in available() {
             let chosen = Preferences::read(&json!({"SelectionToolbarActions":[id]}))

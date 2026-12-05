@@ -1020,7 +1020,12 @@ unsafe fn options(window: HWND) {
         let labels: Vec<_> = rest
             .iter()
             .map(|&(a, title)| {
-                if let Some((mods, key)) = s.commands.hint(a) {
+                let binding = match (editing, a) {
+                    (false, Action::Privacy) => s.commands.hint(Action::Tool(Tool::Blackout)),
+                    (false, Action::Tool(Tool::Blackout)) => None,
+                    _ => s.commands.hint(a),
+                };
+                if let Some((mods, key)) = binding {
                     format!("{title}\t{}", super::shortcut_label(mods, key))
                 } else {
                     title.to_owned()
@@ -2202,8 +2207,17 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         (0, VK_ESCAPE) => Some(Action::Cancel),
                         (0, VK_RETURN) => with_session(window, |s| s.mode.confirm()),
                         _ => with_session(window, |s| {
-                            s.commands.action((mods, w as u32)).filter(|a| {
-                                s.view.is_some() || !matches!(a, Action::Zoom(_) | Action::Fit)
+                            let a = s.commands.action((mods, w as u32))?;
+                            if s.view.is_some() {
+                                return Some(a);
+                            }
+                            if matches!(a, Action::Zoom(_) | Action::Fit) {
+                                return None;
+                            }
+                            Some(if s.region.is_some() {
+                                selection_commands::in_selection(a)
+                            } else {
+                                a
                             })
                         })
                         .flatten(),

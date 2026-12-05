@@ -161,6 +161,22 @@ public static class DesktopProbe {
         Send(hwnd, 0x200, 1, endX, endY);
         Send(hwnd, 0x202, 0, endX, endY);
     }
+    static uint corner, centre;
+    static void SampleDesktop(int x,int y) {
+        var dc=GetDC(IntPtr.Zero);
+        try {
+            corner=GetPixel(dc,x+4,y+4);
+            centre=GetPixel(dc,x+60,y+40);
+        } finally {ReleaseDC(IntPtr.Zero,dc);}
+        if(corner==0xffffffff || centre==0xffffffff) throw new Exception("Cannot read source desktop pixels");
+        Console.WriteLine("Source desktop COLORREF corner={0:X6}, centre={1:X6}",corner,centre);
+    }
+    static void ExpectPixel(IntPtr bytes,int offset,uint expected,string label) {
+        int r=Marshal.ReadByte(bytes,offset+2), g=Marshal.ReadByte(bytes,offset+1), b=Marshal.ReadByte(bytes,offset);
+        int er=(int)(expected&255), eg=(int)((expected>>8)&255), eb=(int)((expected>>16)&255);
+        if(Math.Abs(r-er)>3 || Math.Abs(g-eg)>3 || Math.Abs(b-eb)>3)
+            throw new Exception(String.Format("{0}: expected source RGB({1},{2},{3}), got ({4},{5},{6})",label,er,eg,eb,r,g,b));
+    }
     static void VerifyClipboard(IntPtr owner, bool expectArrow=true) {
         for (int i = 0; !OpenClipboard(owner); ++i) {
             if (i == 50) throw new Exception("Clipboard is busy");
@@ -174,10 +190,9 @@ public static class DesktopProbe {
                 int header = Marshal.ReadInt32(bytes), width = Marshal.ReadInt32(bytes, 4), height = Marshal.ReadInt32(bytes, 8);
                 if (width != 120 || height != 80 || Marshal.ReadInt16(bytes, 14) != 32)
                     throw new Exception(String.Format("Expected 120x80 at 32 bpp, got {0}x{1} at {2} bpp", width, height, Marshal.ReadInt16(bytes, 14)));
-                // DIB rows are bottom-up. An untouched corner is white and the arrow crosses the centre.
+                // DIB rows are bottom-up. Compare to the desktop actually presented by Windows.
                 int clear = header + ((79 - 4) * width + 4) * 4;
-                if (Marshal.ReadByte(bytes, clear) < 240 || Marshal.ReadByte(bytes, clear + 1) < 240)
-                    throw new Exception("The crop did not preserve the fixture's white pixels");
+                ExpectPixel(bytes,clear,corner,"Untouched crop corner");
                 bool marked = false;
                 for (int y = 37; y <= 43; ++y)
                     for (int x = 56; x <= 64; ++x) {
@@ -186,10 +201,8 @@ public static class DesktopProbe {
                     }
                 if (marked!=expectArrow) throw new Exception(expectArrow ? "Arrow annotation missing from clipboard export" : "Reopened screenshot still contains its erased arrow");
                 if (!expectArrow) {
-                    int centre = header + ((79 - 40) * width + 60) * 4;
-                    for (int channel=0; channel<3; channel++)
-                        if (Marshal.ReadByte(bytes, centre + channel)<240)
-                            throw new Exception("Erasing the restored arrow did not expose the original white pixel");
+                    int offset = header + ((79 - 40) * width + 60) * 4;
+                    ExpectPixel(bytes,offset,centre,"Original desktop after erasing the restored arrow");
                 }
             } finally { GlobalUnlock(data); }
         } finally { CloseClipboard(); }
@@ -248,6 +261,7 @@ public static class DesktopProbe {
                     Drag(hover,x+5,y+5,x+5,y+5);
                     Wait(app,"TapSnap.Native.Selection",false);
                     ExpectSize(fixture,190,140);
+                    SampleDesktop(GetSystemMetrics(76)+x,GetSystemMetrics(77)+y);
                     Send(tray, 0x312, 1, 0, 0); // WM_HOTKEY capture, same path as Ctrl+1
                     IntPtr selection = Wait(app, "TapSnap.Native.Selection", true);
                     Drag(selection, x, y, x + 120, y + 80);
