@@ -10,12 +10,18 @@ use windows_sys::{
     w,
     Win32::{
         Foundation::{
-            GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+            CloseHandle, GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT,
+            RECT, WPARAM,
         },
         Graphics::{Dwm::DwmFlush, Gdi::*},
         System::{
-            LibraryLoader::GetModuleHandleW, RemoteDesktop::*, StationsAndDesktops::*,
-            Threading::GetCurrentThreadId,
+            LibraryLoader::GetModuleHandleW,
+            RemoteDesktop::*,
+            StationsAndDesktops::*,
+            Threading::{
+                GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW,
+                PROCESS_QUERY_LIMITED_INFORMATION,
+            },
         },
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
@@ -288,13 +294,97 @@ unsafe fn above(over: HWND, under: HWND) -> bool {
     false
 }
 
+// Shell OOBE/lock surfaces can occupy a higher window band than application TOPMOST windows.
+// Identify the actual owner and hit-tested surface across the fixture before reporting this case.
+unsafe fn system_cover(hit: HWND, target: HWND) -> Option<String> {
+    let root = GetAncestor(hit, GA_ROOT);
+    if root.is_null() || IsWindowVisible(root) == 0 || !above(root, target) {
+        return None;
+    }
+    let mut cls = [0u16; 128];
+    let len = GetClassNameW(hit, cls.as_mut_ptr(), cls.len() as i32);
+    if len <= 0 || String::from_utf16_lossy(&cls[..len as usize]) != "Windows.UI.Core.CoreWindow" {
+        return None;
+    }
+    let mut pid = 0;
+    GetWindowThreadProcessId(hit, &mut pid);
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return None;
+    }
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut path = vec![0u16; 32768];
+    let mut used = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut used);
+    CloseHandle(process);
+    if ok == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&path[..used as usize]);
+    let normalized = path.to_ascii_lowercase();
+    let is_system = std::env::var("SystemRoot")
+        .is_ok_and(|root| normalized.starts_with(&format!("{}\\", root.to_ascii_lowercase())));
+    let microsoft_package = std::env::var("ProgramFiles").is_ok_and(|root| {
+        normalized.starts_with(&format!(
+            "{}\\windowsapps\\microsoft.",
+            root.to_ascii_lowercase()
+        )) || normalized.starts_with(&format!(
+            "{}\\windowsapps\\microsoftwindows.",
+            root.to_ascii_lowercase()
+        ))
+    });
+    if !(is_system || microsoft_package) {
+        return None;
+    }
+    let mut upper: RECT = mem::zeroed();
+    let mut lower: RECT = mem::zeroed();
+    if GetWindowRect(root, &mut upper) == 0
+        || GetWindowRect(target, &mut lower) == 0
+        || upper.left > lower.left
+        || upper.top > lower.top
+        || upper.right < lower.right
+        || upper.bottom < lower.bottom
+    {
+        return None;
+    }
+    let mut pixels = Vec::new();
+    for (x, y) in [
+        (lower.left + 8, lower.top + 8),
+        (lower.right - 9, lower.top + 8),
+        (
+            (lower.left + lower.right) / 2,
+            (lower.top + lower.bottom) / 2,
+        ),
+        (lower.left + 8, lower.bottom - 9),
+        (lower.right - 9, lower.bottom - 9),
+    ] {
+        if GetAncestor(WindowFromPhysicalPoint(POINT { x, y }), GA_ROOT) != root {
+            return None;
+        }
+        let px = crate::capture::snapshot_recording(
+            Rect {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            },
+            false,
+        )
+        .ok()?;
+        pixels.push(px.bgra);
+    }
+    Some(format!("system CoreWindow pid={pid} image={path}, root {}, above fixture {}, five BGRA samples {pixels:?}",describe(root),describe(target)))
+}
+
 unsafe fn wait_surface(
     point: POINT,
     source: HWND,
     cover: HWND,
     covered: bool,
     input: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let target = if covered { cover } else { source };
     let expected = if covered { 0 } else { 255 };
     let square = Rect {
@@ -312,7 +402,12 @@ unsafe fn wait_surface(
             && screen.bgra == [expected, expected, expected, 255]
             && (!covered || foremost)
         {
-            return Ok(());
+            return Ok(None);
+        }
+        if start.elapsed() > Duration::from_secs(2) {
+            if let Some(system) = system_cover(hit, target) {
+                return Ok(Some(system));
+            }
         }
         if start.elapsed() > Duration::from_secs(5) {
             return Err(format!("Desktop {input}, point ({},{}), expected {} from {}, hit {}, screen BGRA {:?}, cover above target={foremost}, source {}, cover {}",
@@ -366,8 +461,9 @@ pub(super) fn verify() -> Result<(), String> {
                 x: (visible.left + visible.right) / 2,
                 y: (visible.top + visible.bottom) / 2,
             };
+            let mut obstructions = Vec::new();
             if desktop.visible {
-                wait_surface(center, white, black, false, &input)?;
+                obstructions.extend(wait_surface(center, white, black, false, &input)?);
             }
             SendMessageW(black, SHOW_COVER, 0, 0);
             let mut upper: RECT = mem::zeroed();
@@ -406,7 +502,7 @@ pub(super) fn verify() -> Result<(), String> {
                 }
             }
             if desktop.visible {
-                wait_surface(center, white, black, true, &input)?;
+                obstructions.extend(wait_surface(center, white, black, true, &input)?);
             }
             let (image, method) = capture_window(white, outer, visible)?;
             if method == WindowSource::Desktop {
@@ -414,8 +510,6 @@ pub(super) fn verify() -> Result<(), String> {
                     "Window capture fell back to desktop pixels on {input}"
                 ));
             }
-            println!("Window capture via {method:?}; independent foreground black/background white checked. {}. {input}",
-            if desktop.visible{"Presented desktop pixels changed white to black"}else{"No interactive input session; presentation not sampled"});
             if image.width != 160 || image.height != 110 {
                 return Err(format!(
                     "Wrong window size {}×{}",
@@ -433,7 +527,18 @@ pub(super) fn verify() -> Result<(), String> {
                 return Err("Window capture changed the source Z-order".into());
             }
             if desktop.visible {
-                wait_surface(center, white, black, true, &input)?;
+                obstructions.extend(wait_surface(center, white, black, true, &input)?);
+            }
+            println!("Window capture via {method:?}, independent foreground black/background white verified; {input}");
+            if !desktop.visible {
+                println!("No interactive input session; presentation not sampled.");
+            } else if obstructions.is_empty() {
+                println!("Presented desktop pixels changed white to black and remained black.");
+            } else {
+                println!("The system shell obscured the fixture; desktop presentation of the fixture was not verified.");
+                for obstruction in obstructions {
+                    println!("{obstruction}");
+                }
             }
             Ok(())
         }
