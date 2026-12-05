@@ -34,12 +34,14 @@ fn folder() -> io::Result<PathBuf> { Ok(directory()?.join("Clipboard")) }
 
 fn image_name(row: &Value) -> Option<&str> {
     let name = row["ImagePath"].as_str()?;
-    let id = row["Id"].as_str()?;
-    if id.len() != 36 || !id.bytes().enumerate().all(|(i,b)| {
-        if [8,13,18,23].contains(&i) { b == b'-' } else { b.is_ascii_hexdigit() }
-    }) { return None; }
-    (name.len() == 40 && name.get(..36)?.eq_ignore_ascii_case(id)
-        && name.get(36..)?.eq_ignore_ascii_case(".png")).then_some(name)
+    if name.chars().any(|c| c.is_control() || matches!(c, '/' | '\\' | ':')) { return None; }
+    let file = Path::new(name);
+    if !file.extension()?.to_str()?.eq_ignore_ascii_case("png") { return None; }
+    let stem = file.file_stem()?.to_str()?.split('.').next()?.to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    (!device).then_some(name)
 }
 
 fn load(folder: &Path) -> io::Result<Vec<Value>> {
@@ -61,7 +63,7 @@ fn persist(folder: &Path, rows: Vec<Value>, removed: &[Value]) -> io::Result<()>
     write_json(&folder.join("index.json"), &data)?;
     for row in removed {
         if let Some(name) = image_name(row) {
-            if !data.as_array().unwrap().iter().any(|other| image_name(other) == Some(name)) {
+            if !data.as_array().unwrap().iter().any(|other| image_name(other).is_some_and(|n| n.eq_ignore_ascii_case(name))) {
                 let _ = fs::remove_file(folder.join(name));
             }
         }
@@ -72,6 +74,18 @@ fn persist(folder: &Path, rows: Vec<Value>, removed: &[Value]) -> io::Result<()>
 fn size(folder: &Path, row: &Value) -> u64 {
     if let Some(name) = image_name(row) { fs::metadata(folder.join(name)).map_or(0, |m| m.len()) }
     else { row["Text"].as_str().map_or(0, |s| 2 * s.encode_utf16().count() as u64) }
+}
+
+fn trim(folder: &Path, rows: &mut Vec<Value>) -> Vec<Value> {
+    let mut total: u64 = rows.iter().map(|r| size(folder,r)).sum();
+    let mut removed = Vec::new();
+    while !rows.is_empty() && (rows.len() > MAX_COUNT || total > MAX_BYTES) {
+        let i = rows.iter().rposition(|r| r["Pinned"] != true).unwrap_or(rows.len() - 1);
+        let victim = rows.remove(i);
+        total = total.saturating_sub(size(folder, &victim));
+        removed.push(victim);
+    }
+    removed
 }
 
 fn add(content: Content) -> Result<(), String> {
@@ -97,14 +111,7 @@ fn add(content: Content) -> Result<(), String> {
         }
     };
     rows.insert(0, json!({"Id":id, "Date":date, "Text":text, "ImagePath":name, "Pinned":false}));
-    let mut total: u64 = rows.iter().map(|r| size(&folder,r)).sum();
-    let mut removed = Vec::new();
-    while !rows.is_empty() && (rows.len() > MAX_COUNT || total > MAX_BYTES) {
-        let i = rows.iter().rposition(|r| r["Pinned"] != true).unwrap_or(rows.len() - 1);
-        let victim = rows.remove(i);
-        total = total.saturating_sub(size(&folder, &victim));
-        removed.push(victim);
-    }
+    let removed = trim(&folder, &mut rows);
     if let Err(error) = persist(&folder, rows, &removed) {
         if let Some(name) = name { let _ = fs::remove_file(folder.join(name)); }
         return Err(error.to_string());
@@ -182,7 +189,8 @@ unsafe fn read_clipboard(for_history: bool) -> Option<Content> {
     let exclude = RegisterClipboardFormatW(wide("ExcludeClipboardContentFromMonitorProcessing").as_ptr());
     let include = RegisterClipboardFormatW(wide("CanIncludeInClipboardHistory").as_ptr());
     if for_history && (IsClipboardFormatAvailable(exclude) != 0
-        || (IsClipboardFormatAvailable(include) != 0 && data(include,64,|b| Some(*b.first()? == 0)).unwrap_or(true))) {
+        || (IsClipboardFormatAvailable(include) != 0 && data(include,64,|b|
+            Some(u32::from_le_bytes(b.get(..4)?.try_into().ok()?) == 0)).unwrap_or(true))) {
         return None;
     }
     let png = RegisterClipboardFormatW(wide("PNG").as_ptr());
@@ -239,6 +247,44 @@ pub fn changed(window: HWND) {
 
 pub fn show(window: HWND) {
     if let Err(error) = unsafe { choose(window) } { report(window, &error); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stores_existing_index_and_retains_pinned_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut rows: Vec<_> = (0..=MAX_COUNT).map(|i| json!({
+            "Id":i.to_string(), "Text":format!("text {i}"), "Date":"2026-12-05",
+            "ImagePath":null, "Pinned":i == MAX_COUNT, "FutureField":"preserved"
+        })).collect();
+        let removed = trim(tmp.path(), &mut rows);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0]["Id"], (MAX_COUNT-1).to_string());
+        persist(tmp.path(), rows, &removed).unwrap();
+        let loaded=load(tmp.path()).unwrap();
+        assert_eq!(loaded.len(),MAX_COUNT);
+        assert_eq!(loaded.last().unwrap()["FutureField"],"preserved");
+        assert!(loaded.last().unwrap()["Pinned"].as_bool().unwrap());
+    }
+
+    #[test]
+    fn rejects_damaged_indices_and_unsafe_image_paths() {
+        let tmp=tempfile::tempdir().unwrap();
+        let index=tmp.path().join("index.json");
+        fs::write(&index,b"[").unwrap();
+        assert!(load(tmp.path()).is_err());
+        assert_eq!(fs::read(&index).unwrap(),b"[");
+        let id="b61a89cc-f024-4bcb-9468-22b8bd430d69";
+        let good=json!({"Id":id, "ImagePath":format!("{id}.png")});
+        assert!(image_name(&good).is_some());
+        for name in ["../outside.png","C:\\outside.png","index.json","safe.png:stream","CON.png"] {
+            let row=json!({"Id":id, "ImagePath":name});
+            assert!(image_name(&row).is_none());
+        }
+    }
 }
 
 unsafe fn choose(window: HWND) -> Result<(), String> {

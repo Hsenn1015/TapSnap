@@ -14,8 +14,8 @@ use windows_sys::Win32::System::DataExchange::{
 };
 use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
-use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::Controls::Dialogs::*;
+use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
@@ -103,7 +103,14 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32) -> Result<Frame, String> 
         let mut info: BITMAPINFO = zeroed();
         info.bmiHeader = bitmap_header(width, -height);
         let mut data: *mut c_void = null_mut();
-        surface.bitmap = CreateDIBSection(surface.screen, &info, DIB_RGB_COLORS, &mut data, null_mut(), 0);
+        surface.bitmap = CreateDIBSection(
+            surface.screen,
+            &info,
+            DIB_RGB_COLORS,
+            &mut data,
+            null_mut(),
+            0,
+        );
         if surface.bitmap.is_null() || data.is_null() {
             return Err(last_error("创建截图缓冲区失败"));
         }
@@ -112,7 +119,17 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32) -> Result<Frame, String> 
             return Err(last_error("加载截图缓冲区失败"));
         }
         surface.previous = previous;
-        if BitBlt(surface.memory, 0, 0, width, height, surface.screen, x, y, SRCCOPY | CAPTUREBLT) == 0
+        if BitBlt(
+            surface.memory,
+            0,
+            0,
+            width,
+            height,
+            surface.screen,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        ) == 0
             || GdiFlush() == 0
         {
             return Err(last_error("读取屏幕像素失败"));
@@ -122,13 +139,21 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32) -> Result<Frame, String> 
         for pixel in bgra.chunks_exact_mut(4) {
             pixel[3] = 255;
         }
-        Ok(Frame { x, y, width: width as u32, height: height as u32, bgra })
+        Ok(Frame {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+            bgra,
+        })
     }
 }
 
 fn validate(frame: &Frame) -> Result<(), String> {
-    if frame.width == 0 || frame.height == 0
-        || frame.width > i32::MAX as u32 || frame.height > i32::MAX as u32
+    if frame.width == 0
+        || frame.height == 0
+        || frame.width > i32::MAX as u32
+        || frame.height > i32::MAX as u32
         || Frame::byte_len(frame.width, frame.height) != Some(frame.bgra.len())
     {
         return Err("截图数据不完整。".into());
@@ -136,14 +161,18 @@ fn validate(frame: &Frame) -> Result<(), String> {
     Ok(())
 }
 
-fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
     validate(frame)?;
     let mut output = Vec::new();
     {
         let alpha = frame.bgra.chunks_exact(4).any(|p| p[3] != 255);
         let channels = if alpha { 4 } else { 3 };
         let mut encoder = png::Encoder::new(&mut output, frame.width, frame.height);
-        encoder.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
+        encoder.set_color(if alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
         encoder.set_depth(png::BitDepth::Eight);
         let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
         let mut stream = writer.stream_writer().map_err(|error| error.to_string())?;
@@ -151,7 +180,9 @@ fn encode_png(frame: &Frame) -> Result<Vec<u8>, String> {
         for row in frame.bgra.chunks_exact(frame.width as usize * 4) {
             for (input, dst) in row.chunks_exact(4).zip(rgb.chunks_exact_mut(channels)) {
                 dst[..3].copy_from_slice(&[input[2], input[1], input[0]]);
-                if alpha { dst[3] = input[3]; }
+                if alpha {
+                    dst[3] = input[3];
+                }
             }
             stream.write_all(&rgb).map_err(|error| error.to_string())?;
         }
@@ -194,7 +225,9 @@ impl ClipboardMemory {
 impl Drop for ClipboardMemory {
     fn drop(&mut self) {
         if !self.0.is_null() {
-            unsafe { GlobalFree(self.0); }
+            unsafe {
+                GlobalFree(self.0);
+            }
         }
     }
 }
@@ -224,7 +257,9 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
-        unsafe { CloseClipboard(); }
+        unsafe {
+            CloseClipboard();
+        }
     }
 }
 
@@ -233,7 +268,10 @@ pub fn copy_image(frame: &Frame, owner: HWND) -> Result<(), String> {
     let header = bitmap_header(frame.width as i32, frame.height as i32);
     let mut dib = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + frame.bgra.len());
     let header_bytes = unsafe {
-        std::slice::from_raw_parts((&header as *const BITMAPINFOHEADER).cast::<u8>(), size_of::<BITMAPINFOHEADER>())
+        std::slice::from_raw_parts(
+            (&header as *const BITMAPINFOHEADER).cast::<u8>(),
+            size_of::<BITMAPINFOHEADER>(),
+        )
     };
     dib.extend_from_slice(header_bytes);
     // Traditional clipboard readers expect a bottom-up DIB with positive height.
@@ -251,28 +289,55 @@ pub fn copy_image(frame: &Frame, owner: HWND) -> Result<(), String> {
 }
 
 pub(crate) fn copy_unicode(text: &str, owner: HWND) -> Result<(), String> {
-    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    let bytes: Vec<u8> = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
     let memory = ClipboardMemory::from_bytes(&bytes)?;
     let _clipboard = Clipboard::open_for_write(owner)?;
     memory.publish(CF_UNICODETEXT.into())
 }
 
 pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
-    let header = DROPFILES { pFiles: size_of::<DROPFILES>() as u32, fWide: 1, ..unsafe { zeroed() } };
+    let header = DROPFILES {
+        pFiles: size_of::<DROPFILES>() as u32,
+        fWide: 1,
+        ..unsafe { zeroed() }
+    };
     let mut bytes = unsafe {
-        std::slice::from_raw_parts((&header as *const DROPFILES).cast::<u8>(), size_of::<DROPFILES>())
-    }.to_vec();
-    bytes.extend(path.as_os_str().encode_wide().chain([0,0]).flat_map(u16::to_le_bytes));
+        std::slice::from_raw_parts(
+            (&header as *const DROPFILES).cast::<u8>(),
+            size_of::<DROPFILES>(),
+        )
+    }
+    .to_vec();
+    bytes.extend(
+        path.as_os_str()
+            .encode_wide()
+            .chain([0, 0])
+            .flat_map(u16::to_le_bytes),
+    );
     let memory = ClipboardMemory::from_bytes(&bytes)?;
     let _clipboard = Clipboard::open_for_write(owner)?;
     memory.publish(CF_HDROP.into())
 }
 
-pub(crate) fn choose_output(owner: HWND, basename: &str, filter: &str, extension: &str) -> Result<Option<PathBuf>, String> {
+pub(crate) fn choose_output(
+    owner: HWND,
+    basename: &str,
+    filter: &str,
+    extension: &str,
+) -> Result<Option<PathBuf>, String> {
     Ok(choose_output_type(owner, basename, filter, extension)?.map(|(path, _)| path))
 }
 
-pub(crate) fn choose_output_type(owner: HWND, basename: &str, filter: &str, extension: &str) -> Result<Option<(PathBuf, u32)>, String> {
+pub(crate) fn choose_output_type(
+    owner: HWND,
+    basename: &str,
+    filter: &str,
+    extension: &str,
+) -> Result<Option<(PathBuf, u32)>, String> {
     let mut name = vec![0u16; 32_768];
     for (slot, value) in name.iter_mut().zip(basename.encode_utf16()) {
         *slot = value;
@@ -290,29 +355,53 @@ pub(crate) fn choose_output_type(owner: HWND, basename: &str, filter: &str, exte
     dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
     if unsafe { GetSaveFileNameW(&mut dialog) } == 0 {
         let error = unsafe { CommDlgExtendedError() };
-        return if error == 0 { Ok(None) } else { Err(format!("保存对话框失败 (0x{error:X})。")) };
+        return if error == 0 {
+            Ok(None)
+        } else {
+            Err(format!("保存对话框失败 (0x{error:X})。"))
+        };
     }
-    let end = name.iter().position(|&unit| unit == 0).unwrap_or(name.len());
-    Ok(Some((PathBuf::from(OsString::from_wide(&name[..end])), dialog.nFilterIndex)))
+    let end = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    Ok(Some((
+        PathBuf::from(OsString::from_wide(&name[..end])),
+        dialog.nFilterIndex,
+    )))
 }
 
 pub fn save_image(frame: &Frame, owner: HWND) -> Result<bool, String> {
     const FILTER: &str = "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0WebP 图片\0*.webp\0BMP 图片\0*.bmp\0TIFF 图片\0*.tiff;*.tif\0GIF 图片\0*.gif\0HEIC 图片（需要系统编码器）\0*.heic;*.heif\0AVIF 图片（需要系统编码器）\0*.avif\0\0";
-    let Some(path) = choose_output(owner, "TapSnap", FILTER, "png")? else { return Ok(false); };
+    let Some(path) = choose_output(owner, "TapSnap", FILTER, "png")? else {
+        return Ok(false);
+    };
     save_image_to_path(frame, &path)?;
     Ok(true)
 }
 
 pub fn save_image_to_path(frame: &Frame, path: &Path) -> Result<(), String> {
-    let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    let extension = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let bytes = match extension.as_str() {
         "png" => encode_png(frame)?,
         "webp" => {
             validate(frame)?;
             let mut rgba = frame.bgra.clone();
-            for pixel in rgba.chunks_exact_mut(4) { pixel.swap(0, 2); }
+            for pixel in rgba.chunks_exact_mut(4) {
+                pixel.swap(0, 2);
+            }
             let mut bytes = Vec::new();
-            image_webp::WebPEncoder::new(&mut bytes).encode(&rgba, frame.width, frame.height, image_webp::ColorType::Rgba8)
+            image_webp::WebPEncoder::new(&mut bytes)
+                .encode(
+                    &rgba,
+                    frame.width,
+                    frame.height,
+                    image_webp::ColorType::Rgba8,
+                )
                 .map_err(|e| e.to_string())?;
             bytes
         }
@@ -325,48 +414,81 @@ pub fn save_image_to_path(frame: &Frame, path: &Path) -> Result<(), String> {
     write_atomic(path, &bytes)
 }
 
-fn imaging_worker<T: Send>(f: impl FnOnce() -> windows::core::Result<T> + Send) -> Result<T, String> {
+pub(crate) fn imaging_worker<T: Send>(
+    f: impl FnOnce() -> windows::core::Result<T> + Send,
+) -> Result<T, String> {
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    std::thread::scope(|s| s.spawn(|| {
-        unsafe { RoInitialize(RO_INIT_MULTITHREADED)?; }
-        let result = f();
-        unsafe { RoUninitialize(); }
-        result
-    }).join()).map_err(|_| "图像处理线程已退出。")?.map_err(|e| e.to_string())
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            unsafe {
+                RoInitialize(RO_INIT_MULTITHREADED)?;
+            }
+            let result = f();
+            unsafe {
+                RoUninitialize();
+            }
+            result
+        })
+        .join()
+    })
+    .map_err(|_| "图像处理线程已退出。")?
+    .map_err(|e| e.to_string())
 }
 
 fn encode_system_image(frame: &Frame, extension: &str) -> windows::core::Result<Vec<u8>> {
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapEncoder, BitmapPixelFormat};
     use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
-        let encoder_id = match extension {
-            "jpg" | "jpeg" => BitmapEncoder::JpegEncoderId()?,
-            "bmp" => BitmapEncoder::BmpEncoderId()?,
-            "tiff" | "tif" => BitmapEncoder::TiffEncoderId()?,
-            "gif" => BitmapEncoder::GifEncoderId()?,
-            "heic" | "heif" => BitmapEncoder::HeifEncoderId()?,
-            _ => {
-                let mut found = None;
-                for codec in BitmapEncoder::GetEncoderInformationEnumerator()? {
-                    if codec.FileExtensions()?.into_iter().any(|s| s.to_string_lossy().trim_start_matches('.').eq_ignore_ascii_case(extension)) {
-                        found = Some(codec.CodecId()?);
-                        break;
-                    }
+    let encoder_id = match extension {
+        "jpg" | "jpeg" => BitmapEncoder::JpegEncoderId()?,
+        "bmp" => BitmapEncoder::BmpEncoderId()?,
+        "tiff" | "tif" => BitmapEncoder::TiffEncoderId()?,
+        "gif" => BitmapEncoder::GifEncoderId()?,
+        "heic" | "heif" => BitmapEncoder::HeifEncoderId()?,
+        _ => {
+            let mut found = None;
+            for codec in BitmapEncoder::GetEncoderInformationEnumerator()? {
+                if codec.FileExtensions()?.into_iter().any(|s| {
+                    s.to_string_lossy()
+                        .trim_start_matches('.')
+                        .eq_ignore_ascii_case(extension)
+                }) {
+                    found = Some(codec.CodecId()?);
+                    break;
                 }
-                found.ok_or_else(|| windows::core::Error::new(windows::Win32::Foundation::E_NOTIMPL, "系统缺少此格式的图像编码器。"))?
             }
-        };
-        let stream = InMemoryRandomAccessStream::new()?;
-        let encoder = BitmapEncoder::CreateAsync(encoder_id, &stream)?.get()?;
-        let alpha = if matches!(extension, "tif" | "tiff" | "gif") { BitmapAlphaMode::Straight } else { BitmapAlphaMode::Ignore };
-        encoder.SetPixelData(BitmapPixelFormat::Bgra8, alpha,
-            frame.width, frame.height, 96.0, 96.0, &frame.bgra)?;
-        encoder.FlushAsync()?.get()?;
-        let size = u32::try_from(stream.Size()?).map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "图像太大。"))?;
-        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
-        reader.LoadAsync(size)?.get()?;
-        let mut bytes = vec![0; size as usize];
-        reader.ReadBytes(&mut bytes)?;
-        Ok(bytes)
+            found.ok_or_else(|| {
+                windows::core::Error::new(
+                    windows::Win32::Foundation::E_NOTIMPL,
+                    "系统缺少此格式的图像编码器。",
+                )
+            })?
+        }
+    };
+    let stream = InMemoryRandomAccessStream::new()?;
+    let encoder = BitmapEncoder::CreateAsync(encoder_id, &stream)?.get()?;
+    let alpha = if matches!(extension, "tif" | "tiff" | "gif") {
+        BitmapAlphaMode::Straight
+    } else {
+        BitmapAlphaMode::Ignore
+    };
+    encoder.SetPixelData(
+        BitmapPixelFormat::Bgra8,
+        alpha,
+        frame.width,
+        frame.height,
+        96.0,
+        96.0,
+        &frame.bgra,
+    )?;
+    encoder.FlushAsync()?.get()?;
+    let size = u32::try_from(stream.Size()?).map_err(|_| {
+        windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "图像太大。")
+    })?;
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    reader.LoadAsync(size)?.get()?;
+    let mut bytes = vec![0; size as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
 }
 
 pub fn read_image(path: &Path) -> Result<Frame, String> {
@@ -387,16 +509,36 @@ pub fn read_image(path: &Path) -> Result<Frame, String> {
         let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
         let width = decoder.OrientedPixelWidth()?;
         let height = decoder.OrientedPixelHeight()?;
-        if !(1..=512 * 1024 * 1024).contains(&Frame::byte_len(width, height).unwrap_or(usize::MAX)) {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_BOUNDS, "图片超过 512 MB 的贴图大小限制。"));
+        if !(1..=512 * 1024 * 1024).contains(&Frame::byte_len(width, height).unwrap_or(usize::MAX))
+        {
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_BOUNDS,
+                "图片超过 512 MB 的贴图大小限制。",
+            ));
         }
-        let data = decoder.GetPixelDataTransformedAsync(BitmapPixelFormat::Bgra8, BitmapAlphaMode::Straight,
-            &BitmapTransform::new()?, ExifOrientationMode::RespectExifOrientation, ColorManagementMode::ColorManageToSRgb)?.get()?;
+        let data = decoder
+            .GetPixelDataTransformedAsync(
+                BitmapPixelFormat::Bgra8,
+                BitmapAlphaMode::Straight,
+                &BitmapTransform::new()?,
+                ExifOrientationMode::RespectExifOrientation,
+                ColorManagementMode::ColorManageToSRgb,
+            )?
+            .get()?;
         let bgra = data.DetachPixelData()?.to_vec();
         if Frame::byte_len(width, height) != Some(bgra.len()) {
-            return Err(windows::core::Error::new(windows::Win32::Foundation::E_UNEXPECTED, "读取的图像尺寸不匹配。"));
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_UNEXPECTED,
+                "读取的图像尺寸不匹配。",
+            ));
         }
-        Ok(Frame { x: 0, y: 0, width, height, bgra })
+        Ok(Frame {
+            x: 0,
+            y: 0,
+            width,
+            height,
+            bgra,
+        })
     })
 }
 
@@ -404,8 +546,14 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // Write beside the target so replacing an existing screenshot is one filesystem operation.
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
-    temporary.write_all(bytes).and_then(|()| temporary.flush()).map_err(|e| e.to_string())?;
-    temporary.persist(path).map(drop).map_err(|e| format!("保存截图失败：{e}"))
+    temporary
+        .write_all(bytes)
+        .and_then(|()| temporary.flush())
+        .map_err(|e| e.to_string())?;
+    temporary
+        .persist(path)
+        .map(drop)
+        .map_err(|e| format!("保存截图失败：{e}"))
 }
 
 #[cfg(test)]
@@ -413,8 +561,15 @@ mod tests {
     use super::*;
 
     fn fixture() -> Frame {
-        Frame { x: -10, y: 0, width: 2, height: 2,
-            bgra: vec![1, 90, 230, 255, 2, 70, 130, 255, 3, 50, 60, 255, 4, 30, 30, 255] }
+        Frame {
+            x: -10,
+            y: 0,
+            width: 2,
+            height: 2,
+            bgra: vec![
+                1, 90, 230, 255, 2, 70, 130, 255, 3, 50, 60, 255, 4, 30, 30, 255,
+            ],
+        }
     }
 
     #[test]
@@ -445,8 +600,13 @@ mod tests {
     fn png_jpeg_gif_bmp_and_webp_have_their_actual_container_signatures() {
         let dir = tempfile::tempdir().unwrap();
         let frame = fixture();
-        for (name, signature) in [("a.png", &b"\x89PNG"[..]), ("a.jpg", b"\xff\xd8"), ("a.bmp", b"BM"),
-            ("a.gif", b"GIF"), ("a.webp", b"RIFF")] {
+        for (name, signature) in [
+            ("a.png", &b"\x89PNG"[..]),
+            ("a.jpg", b"\xff\xd8"),
+            ("a.bmp", b"BM"),
+            ("a.gif", b"GIF"),
+            ("a.webp", b"RIFF"),
+        ] {
             let path = dir.path().join(name);
             save_image_to_path(&frame, &path).unwrap();
             assert!(fs::read(path).unwrap().starts_with(signature));

@@ -19,6 +19,10 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[path = "pin_store.rs"]
 mod store;
+#[path = "pin_groups.rs"]
+mod group_editor;
+
+pub fn groups(owner: HWND) -> Result<(), String> { group_editor::show(owner) }
 
 struct Pin {
     frame: Frame,
@@ -86,13 +90,13 @@ fn open_saved(frame: Frame, row: &Value, data: &Value) -> Result<HWND,String> {
     let frame = oriented(frame, row);
     let pin = Pin { frame, id, source_text:row["SourceText"].as_str().map(str::to_owned),
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false };
-    let hwnd = create(pin, row, true)?;
+    let hwnd = create(pin, row, true, false)?;
     if !store::hidden(data,row) { unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE); } }
     Ok(hwnd)
 }
 
 pub fn show(frame: &Frame) -> Result<(), String> {
-    show_new(frame, None)
+    show_new(frame, None, true)
 }
 
 pub fn from_clipboard(owner: HWND) -> Result<(), String> {
@@ -102,13 +106,13 @@ pub fn from_clipboard(owner: HWND) -> Result<(), String> {
             let mut point: POINT = unsafe { zeroed() };
             unsafe { GetCursorPos(&mut point); }
             frame.x = point.x; frame.y = point.y;
-            show(&frame)
+            show_new(&frame,None,false)
         }
-        Content::Text(text) => show_new(&render_text(&text)?, Some(text)),
+        Content::Text(text) => show_new(&render_text(&text)?, Some(text), false),
     }
 }
 
-fn show_new(frame: &Frame, source_text: Option<String>) -> Result<(), String> {
+fn show_new(frame: &Frame, source_text: Option<String>, at_selection: bool) -> Result<(), String> {
     let bytes = (frame.width as usize)
         .checked_mul(frame.height as usize)
         .and_then(|count| count.checked_mul(4));
@@ -126,7 +130,7 @@ fn show_new(frame: &Frame, source_text: Option<String>) -> Result<(), String> {
         "Opacity":data["Preferences"]["DefaultOpacity"].as_f64().unwrap_or(1.0),
         "ClickThrough":false, "ContentBytes":frame.bgra.len(), "SourceText":source_text});
     let pin = Pin { frame:frame.clone(), id:id.clone(), source_text, double_click_close:data["Preferences"]["DoubleClickToClose"] != false };
-    let hwnd = create(pin, &row, false)?;
+    let hwnd = create(pin, &row, false, at_selection)?;
     unsafe { remember_bounds(hwnd, &mut row); }
     let path = store::image_path(&id)?;
     let save = (|| {
@@ -144,7 +148,7 @@ fn show_new(frame: &Frame, source_text: Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn create(pin: Pin, row: &Value, restoring: bool) -> Result<HWND,String> {
+fn create(pin: Pin, row: &Value, restoring: bool, at_selection: bool) -> Result<HWND,String> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = wide("TapSnap.Rust.Pin");
@@ -174,7 +178,12 @@ fn create(pin: Pin, row: &Value, restoring: bool) -> Result<HWND,String> {
         let scale = dpi(hwnd);
         let monitor = MonitorFromPoint(POINT { x,y },MONITOR_DEFAULTTONEAREST);
         let mut screen: MONITORINFO = zeroed(); screen.cbSize = size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor,&mut screen) != 0 {
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let fits_desktop = x >= left && y >= top
+            && i64::from(x) + i64::from(pin.frame.width) <= i64::from(left) + i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN))
+            && i64::from(y) + i64::from(pin.frame.height) <= i64::from(top) + i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN));
+        if !(at_selection && fits_desktop) && GetMonitorInfoW(monitor,&mut screen) != 0 {
             let area = screen.rcWork;
             let (w,h) = if restoring {
                 ((row["Width"].as_f64().unwrap_or(pin.frame.width as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32,
@@ -324,6 +333,16 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
         AppendMenuW(menu, MF_STRING, command, wide(label).as_ptr());
     }
     if pin.source_text.is_some() { AppendMenuW(menu, MF_STRING, 4, wide("复制文字").as_ptr()); }
+    let groups = store::read().map(|data| group_editor::names(&data)).unwrap_or_default();
+    if !groups.is_empty() {
+        let submenu = CreatePopupMenu();
+        if !submenu.is_null() {
+            for (i, group) in groups.iter().enumerate() {
+                AppendMenuW(submenu, MF_STRING, 100 + i, wide(&group.replace('&',"&&")).as_ptr());
+            }
+            AppendMenuW(menu, MF_POPUP, submenu as usize, wide("移动到分组").as_ptr());
+        }
+    }
     let (x, y) = if position == -1 {
         let mut bounds: RECT = zeroed();
         GetWindowRect(hwnd, &mut bounds);
@@ -339,6 +358,9 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
             2 => report(hwnd, save_image(&pin.frame, hwnd).map(|_| ())),
             3 => { SendMessageW(hwnd,WM_CLOSE,0,0); }
             4 => { if let Some(s)=pin.source_text.as_deref() { report(hwnd,copy_unicode(s,hwnd)); } }
+            i if i >= 100 => {
+                if let Some(group)=groups.get((i-100) as usize){report(hwnd,group_editor::move_pin(&pin.id,group));}
+            }
             _ => {}
         }
     }
@@ -405,5 +427,21 @@ fn render_text(text:&str) -> Result<Frame,String> {
 unsafe fn report(hwnd: HWND, result: Result<(), String>) {
     if let Err(message) = result {
         MessageBoxW(hwnd, wide(&message).as_ptr(), wide("TapSnap").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn restored_pin_applies_saved_rotation_then_flipping() {
+        let frame = Frame { x: -9, y: 4, width: 3, height: 2,
+            bgra: (0..6).flat_map(|b| [b,0,0,255]).collect() };
+        let rotated = oriented(frame.clone(), &json!({"QuarterTurns":1}));
+        assert_eq!((rotated.width,rotated.height), (2,3));
+        let blue = |f:&Frame| f.bgra.chunks_exact(4).map(|p|p[0]).collect::<Vec<_>>();
+        assert_eq!(blue(&rotated), [3,0,4,1,5,2]);
+        let flipped = oriented(frame, &json!({"QuarterTurns":1,"FlipHorizontal":true}));
+        assert_eq!(blue(&flipped), [0,3,1,4,2,5]);
     }
 }

@@ -24,6 +24,8 @@ mod privacy;
 mod settings;
 #[cfg(any(windows, test))]
 mod stitching;
+#[cfg(any(windows, test))]
+mod table;
 
 #[cfg(windows)]
 fn main() {

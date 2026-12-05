@@ -1,0 +1,472 @@
+use super::{trim, video};
+use crate::capture::copy_file;
+use crate::pixels::{Frame, Rect};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::time::Instant;
+use windows::core::PCWSTR;
+use windows::Win32::Media::MediaFoundation::{
+    IMFPMediaPlayer, MFPCreateMediaPlayer, MFP_OPTION_NONE,
+};
+use windows_sys::w;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const VIEW_W: i32 = 706;
+const VIEW_H: i32 = 300;
+const PREV: usize = 100;
+const NEXT: usize = 101;
+const SEEK: usize = 102;
+const PLAY: usize = 103;
+const RESET: usize = 104;
+const SAVE: usize = 105;
+const COPY: usize = 106;
+const CANCEL: usize = 107;
+
+struct Review {
+    info: trim::Info,
+    frame: Frame,
+    anchor: Option<(i32, i32)>,
+    mask: Option<Rect>,
+    command: usize,
+}
+
+impl Review {
+    fn viewport(&self) -> Rect {
+        let scale =
+            (VIEW_W as f64 / self.info.width as f64).min(VIEW_H as f64 / self.info.height as f64);
+        let width = (f64::from(self.info.width) * scale).round().max(1.0) as i32;
+        let height = (f64::from(self.info.height) * scale).round().max(1.0) as i32;
+        let left = 8 + (VIEW_W - width) / 2;
+        let top = 8 + (VIEW_H - height) / 2;
+        Rect {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    fn image_point(&self, x: i32, y: i32) -> (i32, i32) {
+        let view = self.viewport();
+        let convert = |p: i32, lo: i32, hi: i32, count: u32| {
+            ((i64::from(p.clamp(lo, hi)) - i64::from(lo)) * i64::from(count) / i64::from(hi - lo))
+                as i32
+        };
+        (
+            convert(x, view.left, view.right, self.info.width),
+            convert(y, view.top, view.bottom, self.info.height),
+        )
+    }
+
+    fn drag(&mut self, x: i32, y: i32) {
+        if let Some((x0, y0)) = self.anchor {
+            let (x, y) = self.image_point(x, y);
+            let rect = Rect {
+                left: x0.min(x),
+                top: y0.min(y),
+                right: x0.max(x),
+                bottom: y0.max(y),
+            };
+            self.mask = (rect.right > rect.left && rect.bottom > rect.top).then_some(rect);
+        }
+    }
+
+    unsafe fn paint(&self, window: HWND) {
+        let mut paint = std::mem::zeroed();
+        let dc = BeginPaint(window, &mut paint);
+        let background = RECT {
+            left: 8,
+            right: 8 + VIEW_W,
+            top: 8,
+            bottom: 8 + VIEW_H,
+        };
+        FillRect(dc, &background, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        let viewport = self.viewport();
+        let mut bitmap: BITMAPINFO = std::mem::zeroed();
+        bitmap.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: self.frame.width as i32,
+            biHeight: -(self.frame.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let w = viewport.right - viewport.left;
+        let h = viewport.bottom - viewport.top;
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(
+            dc,
+            viewport.left,
+            viewport.top,
+            w,
+            h,
+            0,
+            0,
+            self.frame.width as i32,
+            self.frame.height as i32,
+            self.frame.bgra.as_ptr().cast(),
+            &bitmap,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        if let Some(rect) = self.mask {
+            let project = |value, origin, display: i32, pixels: u32| {
+                origin + (i64::from(value) * i64::from(display) / i64::from(pixels)) as i32
+            };
+            let covering = RECT {
+                left: project(rect.left, viewport.left, w, self.info.width),
+                top: project(rect.top, viewport.top, h, self.info.height),
+                right: project(rect.right, viewport.left, w, self.info.width),
+                bottom: project(rect.bottom, viewport.top, h, self.info.height),
+            };
+            FillRect(dc, &covering, GetStockObject(BLACK_BRUSH) as HBRUSH);
+        }
+        EndPaint(window, &paint);
+    }
+}
+
+unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(window, GWLP_USERDATA, create.lpCreateParams as isize);
+    }
+    let data = GetWindowLongPtrW(window, GWLP_USERDATA) as *mut Review;
+    if data.is_null() {
+        return DefWindowProcW(window, msg, wp, lp);
+    }
+    let state = &mut *data;
+    let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
+    match msg {
+        WM_PAINT => {
+            state.paint(window);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let r = state.viewport();
+            if r.left <= x && x < r.right && r.top <= y && y < r.bottom {
+                state.anchor = Some(state.image_point(x, y));
+                SetCapture(window);
+            }
+            0
+        }
+        WM_MOUSEMOVE if state.anchor.is_some() => {
+            state.drag(x, y);
+            InvalidateRect(window, null(), 0);
+            0
+        }
+        WM_LBUTTONUP if state.anchor.is_some() => {
+            state.drag(x, y);
+            state.anchor = None;
+            ReleaseCapture();
+            InvalidateRect(window, null(), 0);
+            0
+        }
+        WM_CAPTURECHANGED => {
+            state.anchor = None;
+            0
+        }
+        WM_COMMAND if wp >> 16 == BN_CLICKED as usize => {
+            state.command = wp & 0xffff;
+            0
+        }
+        WM_CLOSE => {
+            state.command = CANCEL;
+            0
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            DefWindowProcW(window, msg, wp, lp)
+        }
+        _ => DefWindowProcW(window, msg, wp, lp),
+    }
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+struct ReviewWindow(HWND);
+impl Drop for ReviewWindow {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyWindow(self.0);
+        }
+    }
+}
+
+unsafe fn child(
+    parent: HWND,
+    class: *const u16,
+    text: &str,
+    x: i32,
+    y: i32,
+    width: i32,
+    id: usize,
+    style: u32,
+) -> Result<HWND, String> {
+    let hwnd = CreateWindowExW(
+        0,
+        class,
+        wide(text).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        x,
+        y,
+        width,
+        25,
+        parent,
+        id as HMENU,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    if hwnd.is_null() {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(hwnd)
+    }
+}
+
+unsafe fn number(edit: HWND) -> Result<f64, String> {
+    let mut buffer = [0u16; 80];
+    let len = GetWindowTextW(edit, buffer.as_mut_ptr(), 80);
+    String::from_utf16_lossy(&buffer[..len as usize])
+        .trim()
+        .parse()
+        .map_err(|_| "时间格式无效，请输入秒数。".into())
+}
+
+struct Playback {
+    player: IMFPMediaPlayer,
+    surface: ReviewWindow,
+    _foundation: video::Foundation,
+}
+impl Drop for Playback {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.player.Shutdown();
+        }
+    }
+}
+impl Playback {
+    unsafe fn open(src: &Path, owner: HWND) -> Result<Self, String> {
+        let foundation = video::Foundation::start().map_err(|e| e.to_string())?;
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("TapSnap 视频播放"),
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            720,
+            460,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let surface = ReviewWindow(hwnd);
+        let wide: Vec<u16> = src.as_os_str().encode_wide().chain([0]).collect();
+        let mut player = None;
+        MFPCreateMediaPlayer(
+            PCWSTR(wide.as_ptr()),
+            true,
+            MFP_OPTION_NONE,
+            None,
+            windows::Win32::Foundation::HWND(hwnd),
+            Some(&mut player),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self {
+            player: player.ok_or("系统播放器无法打开此录屏。")?,
+            surface,
+            _foundation: foundation,
+        })
+    }
+}
+
+pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
+    let info = trim::info(src, gif)?;
+    let first = trim::thumbnail(src, gif, 0.0, info)?;
+    let mut state = Box::new(Review {
+        info,
+        frame: first,
+        anchor: None,
+        mask: None,
+        command: 0,
+    });
+    unsafe {
+        let class = w!("TapSnapNativeRecordingReview");
+        let registration = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class,
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&registration) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let window = CreateWindowExW(
+            0,
+            class,
+            w!("TapSnap 录屏预览与裁剪"),
+            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            738,
+            495,
+            null_mut(),
+            null_mut(),
+            registration.hInstance,
+            (&mut *state as *mut Review).cast(),
+        );
+        if window.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let _window = ReviewWindow(window);
+        let label = |text, x, y, width| child(window, w!("STATIC"), text, x, y, width, 0, 0);
+        let edit = |text, x, y| {
+            child(
+                window,
+                w!("EDIT"),
+                text,
+                x,
+                y,
+                72,
+                0,
+                WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            )
+        };
+        let button =
+            |text, x, y, width, id| child(window, w!("BUTTON"), text, x, y, width, id, WS_TABSTOP);
+        label("预览秒数", 8, 320, 75)?;
+        let seek = edit("0", 87, 316)?;
+        button("查看", 163, 316, 65, SEEK)?;
+        button("上一帧", 232, 316, 76, PREV)?;
+        button("下一帧", 312, 316, 76, NEXT)?;
+        button("播放原片", 392, 316, 98, PLAY)?;
+        label(&format!("共 {:.3} 秒", info.seconds), 506, 320, 155)?;
+        label("保留时间（秒）", 8, 351, 130)?;
+        let from = edit("0", 145, 347)?;
+        let to = edit(&format!("{:.3}", info.seconds), 224, 347)?;
+        label("打码时间（秒）", 308, 351, 135)?;
+        let mask_from = edit("0", 450, 347)?;
+        let mask_to = edit(&format!("{:.3}", info.seconds), 528, 347)?;
+        button("清除打码", 607, 347, 99, RESET)?;
+        label("在画面中拖出矩形即可打码。", 8, 386, 340)?;
+        button("保存", 371, 397, 96, SAVE)?;
+        button("保存并复制", 473, 397, 121, COPY)?;
+        button("取消", 600, 397, 104, CANCEL)?;
+        ShowWindow(window, SW_SHOWNORMAL);
+        let mut play = None::<Playback>;
+        let mut gif_play = None::<(Instant, trim::GifPlayback)>;
+        SetTimer(window, 1, 70, None);
+        loop {
+            let mut message = std::mem::zeroed();
+            if GetMessageW(&mut message, null_mut(), 0, 0) <= 0 {
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if play.as_ref().is_some_and(|p| IsWindow(p.surface.0) == 0) {
+                play.take();
+            }
+            let cmd = std::mem::take(&mut state.command);
+            let action = (|| -> Result<bool, String> {
+                match cmd {
+                    CANCEL => return Ok(true),
+                    RESET => {
+                        state.mask = None;
+                        InvalidateRect(window, null(), 0);
+                    }
+                    SAVE | COPY => {
+                        let choice = trim::Edit {
+                            start: number(from)?,
+                            end: number(to)?,
+                            mask: state.mask,
+                            mask_start: number(mask_from)?,
+                            mask_end: number(mask_to)?,
+                        };
+                        choice.validate(info.seconds)?;
+                        play.take();
+                        let output = tempfile::Builder::new()
+                            .suffix(if gif { ".gif" } else { ".mp4" })
+                            .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
+                            .map_err(|e| e.to_string())?
+                            .into_temp_path();
+                        trim::export(src, &output, gif, info, choice)?;
+                        output.persist(dest).map_err(|e| e.to_string())?;
+                        if cmd == COPY {
+                            copy_file(dest, window)?;
+                        }
+                        return Ok(true);
+                    }
+                    PLAY if gif => {
+                        gif_play = if gif_play.is_some() {
+                            None
+                        } else {
+                            Some((Instant::now(), trim::GifPlayback::new(src)?))
+                        };
+                    }
+                    PLAY => {
+                        play.take();
+                        play = Some(Playback::open(src, window)?);
+                    }
+                    PREV | NEXT | SEEK => {
+                        gif_play = None;
+                        let delta = match cmd {
+                            PREV => -1.0 / 15.0,
+                            NEXT => 1.0 / 15.0,
+                            _ => 0.0,
+                        };
+                        let entered = number(seek)?;
+                        if !entered.is_finite() {
+                            return Err("请输入有效预览秒数。".into());
+                        }
+                        let sec = (entered + delta).clamp(0.0, (info.seconds - 0.001).max(0.0));
+                        state.frame = trim::thumbnail(src, gif, sec, info)?;
+                        SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
+                        InvalidateRect(window, null(), 0);
+                    }
+                    0 if message.message == WM_TIMER && gif_play.is_some() => {
+                        let (started, playback) = gif_play.as_mut().unwrap();
+                        let sec = started.elapsed().as_secs_f64();
+                        if sec >= info.seconds {
+                            gif_play = None;
+                        } else if let Some(frame) = playback.advance_to(sec)? {
+                            state.frame = frame;
+                            SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
+                            InvalidateRect(window, null(), 0);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(false)
+            })();
+            match action {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) => {
+                    gif_play = None;
+                    MessageBoxW(
+                        window,
+                        wide(&error).as_ptr(),
+                        w!("TapSnap 录屏"),
+                        MB_OK | MB_ICONERROR,
+                    );
+                }
+            }
+        }
+        KillTimer(window, 1);
+    }
+    Ok(())
+}

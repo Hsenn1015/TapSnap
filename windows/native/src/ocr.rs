@@ -19,6 +19,7 @@ impl Drop for Apartment {
 struct Line {
     text: String,
     bounds: Rect,
+    words: Vec<(i32, i32, String)>,
 }
 
 fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
@@ -50,15 +51,18 @@ fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
             for line in result.Lines().map_err(|e| e.to_string())? {
                 let text = line.Text().map_err(|e| e.to_string())?.to_string();
                 let mut bounds = Rect { left: i32::MAX, top: i32::MAX, right: 0, bottom: 0 };
+                let mut words = Vec::new();
                 for word in line.Words().map_err(|e| e.to_string())? {
                     let area = word.BoundingRect().map_err(|e| e.to_string())?;
+                    words.push((left as i32 + (area.X + area.Width/2.0) as i32,
+                        top as i32 + (area.Y + area.Height/2.0) as i32, word.Text().map_err(|e| e.to_string())?.to_string()));
                     bounds.left = bounds.left.min(left as i32 + area.X.floor() as i32);
                     bounds.top = bounds.top.min(top as i32 + area.Y.floor() as i32);
                     bounds.right = bounds.right.max(left as i32 + (area.X + area.Width).ceil() as i32);
                     bounds.bottom = bounds.bottom.max(top as i32 + (area.Y + area.Height).ceil() as i32);
                 }
                 if !text.trim().is_empty() && bounds.right > bounds.left && bounds.bottom > bounds.top {
-                    lines.push(Line { text, bounds });
+                    lines.push(Line { text, bounds, words });
                 }
             }
         }
@@ -76,6 +80,79 @@ pub fn read_text(frame: &Frame) -> Result<String, String> {
     let text = read_lines(frame)?.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\r\n");
     if text.is_empty() { return Err("选区内没有识别到文字。".into()); }
     Ok(text)
+}
+
+pub fn table_csv(frame: &Frame) -> Result<String, String> {
+    let grid = crate::table::Grid::detect(frame).ok_or("没有检测到表格线，试试框选得更紧一些。")?;
+    let lines = read_lines(frame)?;
+    if lines.is_empty() { return Err("表格中没有识别到文字。".into()); }
+    Ok(grid.csv(lines.into_iter().flat_map(|line| line.words)))
+}
+
+pub fn barcode_text(frame: &Frame) -> Result<String, String> {
+    let codes = rxing::helpers::detect_multiple_in_luma(crate::table::luminance(frame), frame.width, frame.height)
+        .map_err(|_| "选区内没有识别到二维码或条形码。")?;
+    if codes.is_empty() { return Err("选区内没有识别到二维码或条形码。".into()); }
+    Ok(codes.iter().map(|c| c.getText()).collect::<Vec<_>>().join("\r\n"))
+}
+
+pub fn formula(frame: &Frame) -> Result<String, String> {
+    use std::{io::{Read, Write}, os::windows::process::CommandExt, path::PathBuf, process::{Command, Stdio}, time::{Duration,Instant}};
+    let settings = preferences()?;
+    let python = match settings["FormulaPython"].as_str().filter(|s| !s.trim().is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => crate::settings::directory().map_err(|e| e.to_string())?.join("formula-runtime/Scripts/python.exe"),
+    };
+    if !python.is_absolute() || !python.is_file() { return Err("请先运行 Recognition 目录中的 Install-Formula.ps1，安装本机公式模型。".into()); }
+    let bytes = crate::capture::encode_png(frame)?;
+    let mut child = Command::new(python)
+        .args(["-c", include_str!("../../TapSnap.Windows/Recognition/formula_recognize.py")])
+        .env("PYTHONUTF8","1").creation_flags(0x08000000)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|e| format!("无法启动本机公式模型：{e}"))?;
+    let mut input = child.stdin.take().ok_or("无法连接公式模型。")?;
+    let output = child.stdout.take().ok_or("无法读取公式结果。")?;
+    let start = Instant::now();
+    std::thread::scope(|scope| {
+        let write = scope.spawn(move || input.write_all(&bytes));
+        let read = scope.spawn(move || {
+            let mut json = String::new();
+            output.take(1024*1024).read_to_string(&mut json).map(|_| json)
+        });
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(40)),
+                other => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(other.err().map_or_else(|| "公式识别超时。".into(), |e| e.to_string()));
+                }
+            }
+        };
+        if !status.success() { return Err("本机公式模型未返回结果，请检查模型安装。".into()); }
+        write.join().map_err(|_| "输入公式图片失败。")?.map_err(|e| e.to_string())?;
+        let json = read.join().map_err(|_| "读取公式结果失败。")?.map_err(|e| e.to_string())?;
+        let value: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        value["latex"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| "公式模型未返回 LaTeX。".into())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rxing::{BarcodeFormat, MultiFormatWriter, Writer};
+    #[test]
+    fn reads_qr_on_a_nonsquare_screenshot() {
+        let qr = MultiFormatWriter.encode("TapSnap-123", &BarcodeFormat::QR_CODE, 120, 120).unwrap();
+        let mut frame = Frame{x:0,y:0,width:180,height:140,bgra:Vec::new()};
+        for y in 0..140 { for x in 0..180 {
+            let black = (20..140).contains(&x) && (10..130).contains(&y) && qr.get(x-20,y-10);
+            let v = if black {0} else {255};
+            frame.bgra.extend([v,v,v,255]);
+        }}
+        assert_eq!(barcode_text(&frame).unwrap(), "TapSnap-123");
+    }
 }
 
 pub fn copy_text(frame: &Frame, owner: HWND) -> Result<(), String> {

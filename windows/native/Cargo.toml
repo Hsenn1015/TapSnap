@@ -20,6 +20,7 @@ embed-resource = "3"
 gif = "0.13"
 image-webp = "0.2"
 png = "0.17"
+rxing = { version = "=0.7.1", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
@@ -41,9 +42,14 @@ windows = { version = "0.58", features = [
     "Foundation_Collections",
     "Globalization",
     "Graphics_Imaging",
+    "Media_Editing",
+    "Media_MediaProperties",
     "Media_Ocr",
+    "Media_Transcoding",
     "Security_Cryptography",
+    "Storage",
     "Storage_Streams",
+    "UI",
     "Win32_Foundation",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",

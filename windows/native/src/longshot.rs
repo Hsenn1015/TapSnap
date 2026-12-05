@@ -59,6 +59,7 @@ pub fn start(first: &Frame, horizontal: bool) -> Result<(), String> {
         let hwnd = CreateWindowExW(ex, class.as_ptr(), wide("TapSnap 长截图").as_ptr(), style,
             x, y, width, height, null_mut(), null_mut(), instance, null());
         if hwnd.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let session = Rc::new(Session {
             stitcher: RefCell::new(stitcher), rect, horizontal,
             finished: Cell::new(false), was_mismatch: Cell::new(false),
@@ -121,16 +122,36 @@ unsafe fn position(region: Rect, style: u32, ex: u32) -> Result<(i32, i32, i32, 
     let mut size = RECT { left: 0, top: 0, right: 310, bottom: 38 };
     if AdjustWindowRectEx(&mut size, style, 0, ex) == 0 { return Err(std::io::Error::last_os_error().to_string()); }
     let (w, h) = (size.right - size.left, size.bottom - size.top);
-    let area = info.rcWork;
-    let x = region.left.clamp(area.left, (area.right - w).max(area.left));
-    let y = region.top.clamp(area.top, (area.bottom - h).max(area.top));
-    for (left, top) in [(x, region.bottom + 5), (x, region.top - h - 5),
-        (region.right + 5, y), (region.left - w - 5, y)] {
-        if left >= area.left && top >= area.top && left + w <= area.right && top + h <= area.bottom {
-            return Ok((left, top, w, h, true));
+    let primary = info.rcWork;
+    let mut areas = vec![primary];
+    unsafe extern "system" fn collect(monitor:HMONITOR,_:HDC,_:*mut RECT,param:LPARAM)->BOOL {
+        let mut info:MONITORINFO=zeroed();
+        info.cbSize=size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor,&mut info)!=0 {
+            (*(param as *mut Vec<RECT>)).push(info.rcWork);
+        }
+        1
+    }
+    EnumDisplayMonitors(null_mut(),null(),Some(collect),(&mut areas as *mut Vec<RECT>) as isize);
+    for area in areas {
+        if let Some((left,top))=toolbar_position(region, area, w, h) {return Ok((left,top,w,h,true));}
+    }
+    let x = region.left.clamp(primary.left, (primary.right - w).max(primary.left));
+    let y = region.top.clamp(primary.top, (primary.bottom - h).max(primary.top));
+    Ok((x, y, w, h, false))
+}
+
+fn toolbar_position(region:Rect, area:RECT, width:i32, height:i32) -> Option<(i32,i32)> {
+    let x=region.left.clamp(area.left,(area.right-width).max(area.left));
+    let y=region.top.clamp(area.top,(area.bottom-height).max(area.top));
+    for (left,top) in [(x,region.bottom+5),(x,region.top-height-5),(region.right+5,y),(region.left-width-5,y),(x,y)] {
+        let right=left+width; let bottom=top+height;
+        let intersects=left<region.right && right>region.left && top<region.bottom && bottom>region.top;
+        if !intersects && left>=area.left && top>=area.top && right<=area.right && bottom<=area.bottom {
+            return Some((left,top));
         }
     }
-    Ok((x, y, w, h, false))
+    None
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -290,4 +311,18 @@ unsafe fn scroll_once(hwnd:HWND,session:&Session) {
 
 unsafe fn title(hwnd: HWND, status: &str) {
     SetWindowTextW(hwnd, wide(&format!("TapSnap 长截图 · {status}")).as_ptr());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn toolbar_can_use_a_second_monitor_with_negative_coordinates() {
+        let selected = Rect { left:0, top:0, right:1920, bottom:1080 };
+        let same = RECT { left:0, top:0, right:1920, bottom:1040 };
+        let other = RECT { left:-1280, top:-240, right:0, bottom:740 };
+        assert!(toolbar_position(selected, same, 340, 72).is_none());
+        let (x,y) = toolbar_position(selected, other,340,72).unwrap();
+        assert!(x >= -1280 && x + 340 <= 0 && y >= -240 && y + 72 <= 740);
+    }
 }

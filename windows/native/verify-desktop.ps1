@@ -7,6 +7,7 @@ using System;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading;
 
 public static class DesktopProbe {
@@ -17,9 +18,14 @@ public static class DesktopProbe {
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    delegate bool EnumWindow(IntPtr hwnd, IntPtr unused);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindow visitor, IntPtr unused);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr hwnd, StringBuilder name, int max);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder name, int max);
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint message, UIntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern bool OpenClipboard(IntPtr hwnd);
     [DllImport("user32.dll")] static extern bool CloseClipboard();
+    [DllImport("user32.dll")] static extern bool EmptyClipboard();
     [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
@@ -34,7 +40,20 @@ public static class DesktopProbe {
             if ((window != IntPtr.Zero) == open) return window;
             Thread.Sleep(50);
         }
-        throw new Exception("Window state timed out: " + cls + ", open=" + open);
+        var info = new StringBuilder();
+        EnumWindows((hwnd, unused) => {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            if (pid == app.Id) {
+                var kind = new StringBuilder(100);
+                var title = new StringBuilder(100);
+                GetClassName(hwnd,kind,100);
+                GetWindowText(hwnd,title,100);
+                info.Append(" [" + kind + ": " + title + "]");
+            }
+            return true;
+        }, IntPtr.Zero);
+        throw new Exception("Window state timed out: " + cls + ", open=" + open + ", process=" +
+            (app.HasExited ? app.ExitCode.ToString("X8") : "running") + ", owned windows=" + info);
     }
     static void Send(IntPtr hwnd, uint msg, uint w, int x, int y) {
         if (!PostMessage(hwnd, msg, new UIntPtr(w), new IntPtr((y << 16) | (x & 65535))))
@@ -72,6 +91,24 @@ public static class DesktopProbe {
             } finally { GlobalUnlock(data); }
         } finally { CloseClipboard(); }
     }
+    static void VerifyStoredImage(string folder) {
+        var timer = Stopwatch.StartNew();
+        while (timer.ElapsedMilliseconds < 15000) {
+            if (File.Exists(Path.Combine(folder, "index.json"))) {
+                var files = Directory.GetFiles(folder, "*.png");
+                foreach (var file in files) {
+                    var image = File.ReadAllBytes(file);
+                    if (image.Length >= 24 && image[0] == 0x89 && image[1] == 0x50
+                        && image[16] == 0 && image[17] == 0 && image[18] == 0 && image[19] == 120
+                        && image[20] == 0 && image[21] == 0 && image[22] == 0 && image[23] == 80
+                        && File.ReadAllText(Path.Combine(folder, "index.json")).Contains(Path.GetFileNameWithoutExtension(file)))
+                        return;
+                }
+            }
+            Thread.Sleep(50);
+        }
+        throw new Exception("Expected indexed 120x80 PNG was not saved in " + folder);
+    }
     public static void Run(string executable) {
         SetThreadDpiAwarenessContext(new IntPtr(-4));
         int x = 150, y = 130;
@@ -93,12 +130,33 @@ public static class DesktopProbe {
                     Send(selection, 0x100, 13, 0, 0);
                     Wait(app, "TapSnap.Native.Selection", false);
                     VerifyClipboard(fixture);
+                    VerifyStoredImage(Path.Combine(profile.FullName, "TapSnap", "Clipboard"));
+                    Send(tray, 0x312, 9, 0, 0); // Pin the clipboard image.
+                    IntPtr pin = Wait(app, "TapSnap.Rust.Pin", true);
+                    VerifyStoredImage(Path.Combine(profile.FullName, "TapSnap", "Pins"));
+                    Send(pin, 0x100, 27, 0, 0); // Close and archive the pin.
+                    Wait(app, "TapSnap.Rust.Pin", false);
+                    Send(tray, 0x312, 19, 0, 0); // Restore the last closed pin.
+                    Wait(app, "TapSnap.Rust.Pin", true);
                     Send(tray, 0x312, 1, 0, 0);
                     Send(Wait(app, "TapSnap.Native.Selection", true), 0x100, 27, 0, 0);
                     Wait(app, "TapSnap.Native.Selection", false);
                     Send(tray, 0x10, 0, 0, 0);
                     if (!app.WaitForExit(5000) || app.ExitCode != 0) throw new Exception("Desktop shutdown failed");
                 } finally { if (!app.HasExited) app.Kill(); }
+            }
+            // Clear the input so restoration must use the saved pin session.
+            if (!OpenClipboard(fixture)) throw new Exception("Cannot clear regression clipboard");
+            try { if (!EmptyClipboard()) throw new Exception("Cannot empty regression clipboard"); }
+            finally { CloseClipboard(); }
+            using (var restored = Process.Start(start)) {
+                try {
+                    var tray = Wait(restored, "TapSnap.Native.Tray", true);
+                    Wait(restored, "TapSnap.Rust.Pin", true);
+                    Send(tray, 0x10, 0, 0, 0);
+                    if (!restored.WaitForExit(5000) || restored.ExitCode != 0)
+                        throw new Exception("Restored TapSnap session did not close");
+                } finally { if (!restored.HasExited) restored.Kill(); }
             }
         } finally { DestroyWindow(fixture); profile.Delete(true); }
     }

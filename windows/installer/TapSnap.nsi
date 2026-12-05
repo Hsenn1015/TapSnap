@@ -7,7 +7,7 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 
 !ifndef PAYLOAD
-    !error "Define PAYLOAD as the self-contained dotnet publish directory."
+    !error "Define PAYLOAD as the packaged Windows application directory."
 !endif
 !ifndef OUTPUT
     !error "Define OUTPUT as the setup EXE path."
@@ -22,17 +22,20 @@ SetCompressor /SOLID lzma
     !error "Define FILE_VERSION as four numeric version components."
 !endif
 
-!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TapSnap"
+!ifndef PRODUCT_NAME
+    !define PRODUCT_NAME "TapSnap"
+!endif
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${PRODUCT_NAME}"
 !define RUN_KEY "Software\Microsoft\Windows\CurrentVersion\Run"
 
-Name "TapSnap"
+Name "${PRODUCT_NAME}"
 OutFile "${OUTPUT}"
-InstallDir "$LOCALAPPDATA\Programs\TapSnap"
+InstallDir "$LOCALAPPDATA\Programs\${PRODUCT_NAME}"
 InstallDirRegKey HKCU "${UNINSTALL_KEY}" "InstallLocation"
-BrandingText "TapSnap ${VERSION} · ${ARCH}"
+BrandingText "${PRODUCT_NAME} ${VERSION} · ${ARCH}"
 VIProductVersion "${FILE_VERSION}"
-VIAddVersionKey /LANG=1033 "ProductName" "TapSnap"
-VIAddVersionKey /LANG=1033 "FileDescription" "TapSnap ${ARCH} Setup"
+VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT_NAME}"
+VIAddVersionKey /LANG=1033 "FileDescription" "${PRODUCT_NAME} ${ARCH} Setup"
 VIAddVersionKey /LANG=1033 "FileVersion" "${FILE_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "TapSnap contributors"
@@ -111,8 +114,8 @@ Section "TapSnap"
     SetOutPath "$INSTDIR\app"
     File /r "${PAYLOAD}\*"
     WriteUninstaller "$INSTDIR\Uninstall.exe"
-    CreateShortcut "$SMPROGRAMS\TapSnap.lnk" "$INSTDIR\app\TapSnap.exe"
-    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "TapSnap"
+    CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\app\TapSnap.exe"
+    WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT_NAME}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "TapSnap"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
@@ -129,7 +132,7 @@ Section "Uninstall"
     ${If} $0 == '"$INSTDIR\app\TapSnap.exe"'
         DeleteRegValue HKCU "${RUN_KEY}" "TapSnap"
     ${EndIf}
-    Delete "$SMPROGRAMS\TapSnap.lnk"
+    Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
     RMDir /r "$INSTDIR\app"
     Delete "$INSTDIR\Uninstall.exe"
