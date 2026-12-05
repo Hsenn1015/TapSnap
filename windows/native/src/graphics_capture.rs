@@ -439,10 +439,21 @@ pub(crate) fn window(hwnd: sys::HWND) -> Result<Frame, String> {
     if unsafe { GetWindowThreadProcessId(hwnd, &mut pid) == 0 || pid == GetCurrentProcessId() } {
         return Err("请选择其他应用的窗口".into());
     }
-    capture_window(hwnd, outer, visible)
+    capture_window(hwnd, outer, visible).map(|(frame, _)| frame)
 }
 
-fn capture_window(hwnd: sys::HWND, outer: sys::RECT, visible: sys::RECT) -> Result<Frame, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum WindowSource {
+    GraphicsCapture,
+    PrintWindow,
+    Desktop,
+}
+
+fn capture_window(
+    hwnd: sys::HWND,
+    outer: sys::RECT,
+    visible: sys::RECT,
+) -> Result<(Frame, WindowSource), String> {
     let to_rect = |r: sys::RECT| Rect {
         left: r.left,
         top: r.top,
@@ -482,7 +493,7 @@ fn capture_window(hwnd: sys::HWND, outer: sys::RECT, visible: sys::RECT) -> Resu
                         };
                         frame.x = r.left;
                         frame.y = r.top;
-                        Some(frame)
+                        Some((frame, WindowSource::GraphicsCapture))
                     }
                     Err(_) => {
                         let full = to_rect(outer);
@@ -495,6 +506,7 @@ fn capture_window(hwnd: sys::HWND, outer: sys::RECT, visible: sys::RECT) -> Resu
                                     image.crop(visible_rect)
                                 }
                             })
+                            .map(|image| (image, WindowSource::PrintWindow))
                     }
                 };
                 let _ = send.send(frame);
@@ -505,7 +517,7 @@ fn capture_window(hwnd: sys::HWND, outer: sys::RECT, visible: sys::RECT) -> Resu
             return Ok(frame);
         }
     }
-    crate::capture::snapshot_region(visible_rect)
+    crate::capture::snapshot_region(visible_rect).map(|frame| (frame, WindowSource::Desktop))
 }
 
 #[cfg(test)]
@@ -591,83 +603,10 @@ mod tests {
 
     #[test]
     fn a_covered_window_keeps_its_own_pixels() {
-        use windows_sys::{
-            w,
-            Win32::{Graphics::Dwm::DwmFlush, UI::WindowsAndMessaging::*},
-        };
-        let (tx, rx) = mpsc::sync_channel(1);
-        let gui = std::thread::spawn(move || unsafe {
-            let create = |style: u32| {
-                CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-                    w!("STATIC"),
-                    w!("TapSnap capture fixture"),
-                    WS_POPUP | WS_VISIBLE | style,
-                    70,
-                    70,
-                    160,
-                    110,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                )
-            };
-            let white = create(6);
-            let black = create(4); // SS_WHITERECT, SS_BLACKRECT
-            if white.is_null() || black.is_null() {
-                let _ = tx.send(None);
-                return;
-            }
-            SetWindowPos(black, HWND_TOPMOST, 70, 70, 160, 110, SWP_SHOWWINDOW);
-            UpdateWindow(white);
-            UpdateWindow(black);
-            DwmFlush();
-            let _ = tx.send(Some((white as usize, black as usize)));
-            let mut msg = mem::zeroed();
-            while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_APP + 9 {
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            DestroyWindow(black);
-            DestroyWindow(white);
-        });
-        let (white, black) = rx
-            .recv_timeout(Duration::from_secs(10))
-            .unwrap()
-            .expect("desktop windows");
-        let result = (|| -> Result<(), String> {
-            let (outer, visible) = window_bounds(white as _)?;
-            let center = sys::POINT {
-                x: (visible.left + visible.right) / 2,
-                y: (visible.top + visible.bottom) / 2,
-            };
-            if unsafe { WindowFromPoint(center) } != black as _ {
-                return Err("Target fixture is not occluded".into());
-            }
-            let image = capture_window(white as _, outer, visible)?;
-            if image.width != 160 || image.height != 110 {
-                return Err(format!(
-                    "Wrong window size {}x{}",
-                    image.width, image.height
-                ));
-            }
-            let offset = ((image.height / 2 * image.width + image.width / 2) * 4) as usize;
-            if image.bgra[offset..offset + 4] != [255, 255, 255, 255] {
-                return Err(format!(
-                    "Expected white under black cover, got {:?}",
-                    &image.bgra[offset..offset + 4]
-                ));
-            }
-            Ok(())
-        })();
-        unsafe {
-            PostMessageW(black as _, WM_APP + 9, 0, 0);
-        }
-        gui.join().unwrap();
-        result.unwrap();
+        super::fixture::verify().unwrap();
     }
 }
+
+#[cfg(test)]
+#[path = "graphics_capture_fixture.rs"]
+mod fixture;

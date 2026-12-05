@@ -13,6 +13,7 @@ try {
     Add-Type -TypeDefinition @'
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -54,6 +55,26 @@ public static class OcrProbe {
     static bool Recognized(string text){
         var value=text.Replace(" ","").Replace("\r","").Replace("\n","");
         return value.Contains("截图工具") && value.Contains("TapSnap2026");
+    }
+    [DllImport("user32.dll")] static extern bool EmptyClipboard();
+    [DllImport("user32.dll")] static extern IntPtr SetClipboardData(uint format,IntPtr data);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalAlloc(uint flags,UIntPtr size);
+    [DllImport("kernel32.dll")] static extern IntPtr GlobalFree(IntPtr data);
+    static void PinInput(IntPtr owner,string file){
+        var bmp=File.ReadAllBytes(file);
+        if(bmp.Length<54||bmp[0]!=66||bmp[1]!=77)throw new Exception("Invalid bitmap fixture.");
+        for(int i=0;!OpenClipboard(owner);i++){if(i>50)throw new Exception("Cannot open fixture clipboard.");Thread.Sleep(20);}
+        IntPtr data=IntPtr.Zero;
+        try {
+            if(!EmptyClipboard())throw new Exception("Cannot clear test clipboard.");
+            int len=bmp.Length-14;
+            data=GlobalAlloc(2,new UIntPtr((uint)len));
+            var bits=GlobalLock(data);
+            if(bits==IntPtr.Zero)throw new Exception("Cannot allocate clipboard fixture.");
+            try {Marshal.Copy(bmp,14,bits,len);}finally{GlobalUnlock(data);}
+            if(SetClipboardData(8,data)==IntPtr.Zero)throw new Exception("Cannot place fixture DIB on clipboard.");
+            data=IntPtr.Zero;
+        } finally {if(data!=IntPtr.Zero) GlobalFree(data);CloseClipboard();}
     }
     static IntPtr Wait(Process p,string name) {
         var t=Stopwatch.StartNew();
@@ -105,22 +126,33 @@ public static class OcrProbe {
                 if((pixel&255)<100 && ((pixel>>8)&255)<100 && ((pixel>>16)&255)<100)dark++;
             }}finally{ReleaseDC(IntPtr.Zero,dc);}
             Console.WriteLine("Visible dark pixel samples in fixture: "+dark);
-            if(dark<15)throw new Exception("The desktop compositor has not displayed the synthetic OCR bitmap.");
+            bool desktop=dark>=15;
+            if(!desktop && !String.Equals(Environment.GetEnvironmentVariable("RUNNER_ARCH"),"ARM64",StringComparison.OrdinalIgnoreCase))
+                throw new Exception("The desktop compositor has not displayed the synthetic OCR bitmap.");
+            string source=desktop ? "desktop selection" : "clipboard pin (ARM runner did not display the input bitmap)";
+            Console.WriteLine("Packaged OCR input: "+source);
             var start=new ProcessStartInfo(exe){UseShellExecute=false};
             start.EnvironmentVariables["LOCALAPPDATA"]=profile;
             using(var app=Process.Start(start)){
                 try{
                     var tray=Wait(app,"TapSnap.Native.Tray");
-                    PostMessage(tray,0x312,new IntPtr(5),IntPtr.Zero);
-                    var selection=Wait(app,"TapSnap.Native.Selection");
-                    Drag(selection,0x201,1,x,y);Drag(selection,0x200,1,x+560,y+150);Drag(selection,0x202,0,x+560,y+150);
-                    PostMessage(selection,0x100,new IntPtr(13),IntPtr.Zero);
+                    if(desktop){
+                        PostMessage(tray,0x312,new IntPtr(5),IntPtr.Zero);
+                        var selection=Wait(app,"TapSnap.Native.Selection");
+                        Drag(selection,0x201,1,x,y);Drag(selection,0x200,1,x+560,y+150);Drag(selection,0x202,0,x+560,y+150);
+                        PostMessage(selection,0x100,new IntPtr(13),IntPtr.Zero);
+                    }else{
+                        PinInput(fixture,bmp);
+                        PostMessage(tray,0x312,new IntPtr(9),IntPtr.Zero);
+                        var pin=Wait(app,"TapSnap.Rust.Pin");
+                        PostMessage(pin,0x111,new IntPtr(11),IntPtr.Zero); // Pin menu: recognize image text.
+                    }
                     var reader=Wait(app,"TapSnap.Native.OcrReader");
                     var t=Stopwatch.StartNew();
                     while(t.ElapsedMilliseconds<120000 && !app.HasExited){
                         string text=Text(fixture);
                         if(Recognized(text)){
-                            Console.WriteLine("Packaged app recognized the bilingual desktop screenshot using its installed component.");
+                            Console.WriteLine("Packaged app recognized the bilingual " + source + " using its installed component.");
                             return;
                         }
                         // The application intentionally avoids replacing a clipboard changed by another process during OCR.

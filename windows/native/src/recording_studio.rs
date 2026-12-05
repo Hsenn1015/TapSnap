@@ -180,6 +180,7 @@ pub fn transcode(
     style: &Style,
     fps: u32,
     timeline_origin: f64,
+    marks: &[super::trim::Mark],
 ) -> Result<(), String> {
     let _foundation = video::Foundation::start().map_err(|e| e.to_string())?;
     let url = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
@@ -246,8 +247,12 @@ pub fn transcode(
                 if let Some(sample) = sample {
                     if index == video_index {
                         let bytes = sample_nv12(&reader, index, &sample, w, h)?;
+                        let duration = sample
+                            .GetSampleDuration()
+                            .unwrap_or(10_000_000 / i64::from(fps));
                         let length = w as usize * h as usize * 3 / 2;
-                        let encoded = if style.backdrop == Backdrop::None
+                        let encoded = if marks.is_empty()
+                            && style.backdrop == Backdrop::None
                             && style.shots.is_empty()
                             && bytes.len() == length
                         {
@@ -256,6 +261,18 @@ pub fn transcode(
                             let mut rgba =
                                 rgba_frame(&bytes, w as usize, h as usize, w as u16, h as u16)
                                     .map_err(|s| Error::new(E_FAIL, s))?;
+                            let at = timeline_origin + stamp as f64 / 10_000_000.;
+                            let end = at + duration as f64 / 10_000_000.;
+                            for mark in marks {
+                                let active = if mark.kind == super::trim::Kind::Redact {
+                                    mark.start < end && at < mark.end
+                                } else {
+                                    mark.start <= at && at < mark.end
+                                };
+                                if active {
+                                    mark.paint(mark.rect, &mut rgba, w, h, false);
+                                }
+                            }
                             super::zoom::render(
                                 &mut rgba,
                                 w,
@@ -279,9 +296,6 @@ pub fn transcode(
                             video::bgra_to_nv12(&frame, &mut encoded);
                             encoded
                         };
-                        let duration = sample
-                            .GetSampleDuration()
-                            .unwrap_or(10_000_000 / i64::from(fps));
                         let remap = |t: i64| (t as f64 / style.speed).round() as i64;
                         write_sample(
                             &writer,
@@ -368,6 +382,7 @@ mod tests {
             },
             10,
             0.,
+            &[],
         )
         .unwrap();
         let info = trim::info(&dst, false).unwrap();

@@ -431,7 +431,11 @@ pub fn thumbnail(path: &Path, gif: bool, sec: f64, info: Info) -> Result<Frame, 
 
 pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Result<(), String> {
     edit.validate(info.seconds)?;
-    if !gif && edit.style.edited() {
+    // MediaClip::CreateFromImageFileAsync can flatten transparent PNG overlays
+    // onto black. Blend every mark onto decoded source pixels when the edit
+    // contains ink so transparent holes preserve the video and layer ordering.
+    let ink = edit.marks.iter().any(|m| m.ink.is_some());
+    if !gif && (edit.style.edited() || ink) {
         let raw = tempfile::Builder::new()
             .suffix(".mp4")
             .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
@@ -439,8 +443,12 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
             .into_temp_path();
         let mut unstyled = edit.clone();
         unstyled.style = Default::default();
+        if ink {
+            unstyled.marks.clear();
+        }
         export(src, &raw, false, info, &unstyled)?;
-        return super::studio::transcode(&raw, dest, &edit.style, info.fps, edit.start);
+        let burn = if ink { edit.marks.as_slice() } else { &[] };
+        return super::studio::transcode(&raw, dest, &edit.style, info.fps, edit.start, burn);
     }
     if !edit.style.edited()
         && edit.marks.is_empty()
@@ -458,7 +466,6 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
         clip.SetTrimTimeFromEnd(ticks((info.seconds - edit.end).max(0.0)))?;
         let composition = MediaComposition::new()?;
         composition.Clips()?.Append(&clip)?;
-        let mut ink_files = Vec::new();
         for mark in &edit.marks {
             let first = mark.start.max(edit.start);
             let last = mark.end.min(edit.end);
@@ -466,41 +473,16 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
                 continue;
             }
             let [r, g, b, a] = mark.kind.rgba();
-            let strips = if mark.ink.is_some() {
-                vec![mark.rect]
-            } else {
-                mark.kind.strips(mark.rect)
-            };
-            for strip in strips {
-                let solid = if let Some(ink) = &mark.ink {
-                    let file = tempfile::Builder::new()
-                        .suffix(".png")
-                        .tempfile()
-                        .map_err(|e| Error::new(E_FAIL, e.to_string()))?
-                        .into_temp_path();
-                    std::fs::write(
-                        &file,
-                        crate::capture::encode_png(ink).map_err(|e| Error::new(E_FAIL, e))?,
-                    )
-                    .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
-                    let clip = MediaClip::CreateFromImageFileAsync(
-                        &system_file(&file)?,
-                        ticks(last - first),
-                    )?
-                    .get()?;
-                    ink_files.push(file);
-                    clip
-                } else {
-                    MediaClip::CreateFromColor(
-                        windows::UI::Color {
-                            A: 255,
-                            R: r,
-                            G: g,
-                            B: b,
-                        },
-                        ticks(last - first),
-                    )?
-                };
+            for strip in mark.kind.strips(mark.rect) {
+                let solid = MediaClip::CreateFromColor(
+                    windows::UI::Color {
+                        A: 255,
+                        R: r,
+                        G: g,
+                        B: b,
+                    },
+                    ticks(last - first),
+                )?;
                 let overlay = MediaOverlay::CreateWithPositionAndOpacity(
                     &solid,
                     windows::Foundation::Rect {

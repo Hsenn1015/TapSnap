@@ -1,6 +1,6 @@
 # TapSnap Windows Rust 预览版
 
-独立的 Windows 桌面程序，使用 Win32、Windows Imaging Component 和 Media Foundation。基础包静态链接 Visual C++ 运行库。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
+独立的 Windows 桌面程序，使用 Win32、Windows Graphics Capture、Windows Imaging Component 和 Media Foundation。基础包静态链接 Visual C++ 运行库。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
 
 ## 安装和试用
 
@@ -12,7 +12,7 @@
 
 ## 可选识别组件
 
-基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR 的模型和 ONNX Runtime 单独下载。
+基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR 的模型和 ONNX Runtime 单独下载。这个组件需要同架构的 Visual C++ v14 运行库，组件说明里有微软的下载入口。
 
 从同一次构建下载 `TapSnap-Rust-OCR-windows-*`，选择与应用相同的架构。解开外层和内层 ZIP，将内层的 `Components` 文件夹放在 `TapSnap.exe` 同级，或放入 `%LOCALAPPDATA%\TapSnap\`。在托盘「识别与隐私设置」中选「高精度 OCR」。自动模式也会优先使用已安装的高精度组件。模型在本机进程中识别，详见 [组件说明](rapid-ocr/README.md)。
 
@@ -31,4 +31,4 @@ $exe = (Resolve-Path "target/$target/release/TapSnap.exe").Path
 ./package.ps1 -Executable $exe -Architecture x64 -Output ./dist
 ```
 
-桌面回归会显示测试窗口并使用系统剪贴板，适合在独立的测试用户会话中运行。CI 在两个原生架构上分别测试截图导出、录屏裁剪、可选模型和安装卸载。混合 DPI 双显示器、真实麦克风与系统声音仍需要在相应硬件上验收。
+桌面回归会显示测试窗口并使用系统剪贴板，适合在独立的测试用户会话中运行。CI 在两个原生架构上分别测试截图导出、录屏裁剪、可选模型和安装卸载。组合包测试会从已安装的组件识别一张中英文测试图；当托管 ARM64 桌面无法显示输入位图时，通过应用的剪贴板贴图入口验证识别及复制。混合 DPI 双显示器、真实麦克风与系统声音仍需要在相应硬件上验收。

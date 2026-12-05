@@ -28,6 +28,8 @@ pub fn groups(owner: HWND) -> Result<(), String> {
     group_editor::show(owner)
 }
 
+const READ_IMAGE_TEXT: usize = 11;
+
 struct Pin {
     frame: RefCell<Rc<Frame>>,
     id: String,
@@ -364,6 +366,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     let pin = Rc::from_raw(raw);
     let frame = Rc::clone(&pin.frame.borrow());
     match msg {
+        WM_COMMAND if w & 0xffff == READ_IMAGE_TEXT => {
+            report(hwnd, crate::desktop::read_image_text((*frame).clone()));
+        }
         WM_PAINT => paint(hwnd, &frame),
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTCAPTION as LRESULT,
@@ -628,7 +633,9 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
             }
             5 => report(hwnd, crate::desktop::edit_image((*frame).clone())),
             6..=10 | 12 => report(hwnd, change_view(hwnd, pin, command)),
-            11 => report(hwnd, crate::desktop::read_image_text((*frame).clone())),
+            11 => {
+                SendMessageW(hwnd, WM_COMMAND, READ_IMAGE_TEXT, 0);
+            }
             i if i >= 100 => {
                 if let Some(group) = groups.get((i - 100) as usize) {
                     report(hwnd, group_editor::move_pin(&pin.id, group));
