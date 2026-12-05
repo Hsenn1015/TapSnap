@@ -434,6 +434,10 @@ pub(crate) fn choose_output(
     Ok(choose_output_type(owner, basename, filter, extension, 1)?.map(|(path, _)| path))
 }
 
+#[path = "print.rs"]
+mod print;
+pub(crate) use print::print_image;
+
 pub(crate) fn choose_output_type(
     owner: HWND,
     basename: &str,
@@ -489,7 +493,11 @@ pub fn save_image_to_path(frame: &Frame, path: &Path) -> Result<(), String> {
         .and_then(|ext| ext.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let bytes = match extension.as_str() {
+    write_atomic(path, &encode_image(frame, &extension)?)
+}
+
+pub(crate) fn encode_image(frame: &Frame, extension: &str) -> Result<Vec<u8>, String> {
+    let bytes = match extension {
         "png" => encode_png(frame)?,
         "webp" => {
             validate(frame)?;
@@ -530,11 +538,11 @@ pub fn save_image_to_path(frame: &Frame, path: &Path) -> Result<(), String> {
         }
         "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "gif" | "heic" | "heif" => {
             validate(frame)?;
-            imaging_worker(|| encode_system_image(frame, &extension))?
+            imaging_worker(|| encode_system_image(frame, extension))?
         }
         _ => return Err("请选择支持的图片扩展名。".into()),
     };
-    write_atomic(path, &bytes)
+    Ok(bytes)
 }
 
 pub(crate) fn imaging_worker<T: Send>(
@@ -671,7 +679,7 @@ fn decode_image(path: &Path, max: Option<u32>) -> Result<Frame, String> {
     })
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     // Write beside the target so replacing an existing screenshot is one filesystem operation.
     let directory = path.parent().unwrap_or(Path::new("."));
     let mut temporary = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;

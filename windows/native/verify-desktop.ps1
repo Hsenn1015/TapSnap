@@ -161,7 +161,7 @@ public static class DesktopProbe {
         Send(hwnd, 0x200, 1, endX, endY);
         Send(hwnd, 0x202, 0, endX, endY);
     }
-    static void VerifyClipboard(IntPtr owner) {
+    static void VerifyClipboard(IntPtr owner, bool expectArrow=true) {
         for (int i = 0; !OpenClipboard(owner); ++i) {
             if (i == 50) throw new Exception("Clipboard is busy");
             Thread.Sleep(20);
@@ -184,9 +184,27 @@ public static class DesktopProbe {
                         int index = header + ((79 - y) * width + x) * 4;
                         if (Marshal.ReadByte(bytes, index + 2) > Marshal.ReadByte(bytes, index) + 60) marked = true;
                     }
-                if (!marked) throw new Exception("Arrow annotation missing from clipboard export");
+                if (marked!=expectArrow) throw new Exception(expectArrow ? "Arrow annotation missing from clipboard export" : "Reopened screenshot still contains its erased arrow");
+                if (!expectArrow) {
+                    int centre = header + ((79 - 40) * width + 60) * 4;
+                    for (int channel=0; channel<3; channel++)
+                        if (Marshal.ReadByte(bytes, centre + channel)<240)
+                            throw new Exception("Erasing the restored arrow did not expose the original white pixel");
+                }
             } finally { GlobalUnlock(data); }
         } finally { CloseClipboard(); }
+    }
+    static void CheckRecentDraft(Process app,IntPtr tray,IntPtr fixture) {
+        Send(tray,0x312,29,0,0); // The tray's Edit recent screenshot command.
+        var editor=Wait(app,"TapSnap.Native.Selection",true);
+        if (!GetClientRect(editor,out Rect r)) throw new Exception("Cannot read editor size");
+        // A small source is shown 1:1 in the centre of the editor's image area.
+        int x=r.right/2, y=r.bottom/2+18;
+        Send(editor,0x100,0x45,0,0); // E selects the object eraser.
+        Drag(editor,x,y,x,y);
+        Send(editor,0x100,13,0,0);
+        Wait(app,"TapSnap.Native.Selection",false);
+        VerifyClipboard(fixture,false);
     }
     static void VerifyStoredImage(string folder) {
         var timer = Stopwatch.StartNew();
@@ -213,6 +231,9 @@ public static class DesktopProbe {
         if (fixture == IntPtr.Zero) throw new Exception("Cannot display synthetic desktop fixture");
         var profile = Directory.CreateTempSubdirectory("TapSnap-desktop-regression-");
         try {
+            var config = Directory.CreateDirectory(Path.Combine(profile.FullName, "TapSnap"));
+            File.WriteAllText(Path.Combine(config.FullName, "settings.json"),
+                @"{""SelectionToolbarActions"":[""tool:Arrow"",""action:Save""],""OperationHotkeys"":{""copy"":{""Modifiers"":0,""KeyCode"":86},""Eraser"":{""Modifiers"":0,""KeyCode"":69}}}");
             UpdateWindow(fixture);
             var start = new ProcessStartInfo(executable) { UseShellExecute = false };
             start.EnvironmentVariables["LOCALAPPDATA"] = profile.FullName;
@@ -230,9 +251,9 @@ public static class DesktopProbe {
                     Send(tray, 0x312, 1, 0, 0); // WM_HOTKEY capture, same path as Ctrl+1
                     IntPtr selection = Wait(app, "TapSnap.Native.Selection", true);
                     Drag(selection, x, y, x + 120, y + 80);
-                    Send(selection, 0x100, 65, 0, 0); // A selects the arrow tool.
+                    Drag(selection, x + 12, y + 100, x + 12, y + 100); // First pinned toolbar button selects Arrow.
                     Drag(selection, x + 10, y + 10, x + 110, y + 70);
-                    Send(selection, 0x100, 13, 0, 0);
+                    Send(selection, 0x100, 86, 0, 0); // The legacy profile binds Copy to V.
                     Wait(app, "TapSnap.Native.Selection", false);
                     VerifyClipboard(fixture);
                     VerifyStoredImage(Path.Combine(profile.FullName, "TapSnap", "Clipboard"));
@@ -244,6 +265,7 @@ public static class DesktopProbe {
                     Send(tray, 0x312, 19, 0, 0); // Restore the last closed pin.
                     Wait(app, "TapSnap.Rust.Pin", true);
                     CheckHistoryAndLongshot(app,tray,fixture,x,y);
+                    CheckRecentDraft(app,tray,fixture);
                     Send(tray, 0x312, 1, 0, 0);
                     Send(Wait(app, "TapSnap.Native.Selection", true), 0x100, 27, 0, 0);
                     Wait(app, "TapSnap.Native.Selection", false);

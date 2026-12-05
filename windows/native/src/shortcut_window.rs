@@ -1,3 +1,4 @@
+use super::overlay::selection_commands::{operations, Operation};
 use super::{report, shortcut_label, wide, COMMANDS};
 use std::{cell::Cell, mem, ptr};
 use windows_sys::Win32::{
@@ -93,6 +94,10 @@ pub(super) unsafe fn show(tray: HWND) {
     for command in COMMANDS {
         SendMessageW(pick, CB_ADDSTRING, 0, wide(command.label).as_ptr() as isize);
     }
+    for operation in operations() {
+        let label = format!("框选 / 编辑 · {}", operation.title);
+        SendMessageW(pick, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
+    }
     SendMessageW(pick, CB_SETCURSEL, 0, 0);
     control("STATIC", "", 0, CURRENT, 16, 57, 372, 22);
     control("BUTTON", "录制快捷键", WS_TABSTOP, RECORD, 16, 101, 112, 29);
@@ -106,14 +111,24 @@ pub(super) unsafe fn show(tray: HWND) {
 
 unsafe fn selected(window: HWND) -> Option<usize> {
     let index = SendDlgItemMessageW(window, PICK, CB_GETCURSEL, 0, 0);
-    (index >= 0 && (index as usize) < COMMANDS.len()).then_some(index as usize)
+    (index >= 0 && (index as usize) < COMMANDS.len() + operations().count())
+        .then_some(index as usize)
+}
+
+fn local(index: usize) -> Option<Operation> {
+    operations().nth(index.checked_sub(COMMANDS.len())?)
 }
 
 unsafe fn refresh(window: HWND) {
     LISTENING.with(|cell| cell.set(false));
     if let Some(i) = selected(window) {
-        let c = &COMMANDS[i];
-        let (mods, key) = crate::settings::shortcut(c.key, c.default);
+        let (mods, key) = if let Some(op) = local(i) {
+            op.binding(&super::floating::config().unwrap_or_default())
+                .unwrap_or((0, 0))
+        } else {
+            let c = &COMMANDS[i];
+            crate::settings::shortcut(c.key, c.default)
+        };
         SetDlgItemTextW(
             window,
             CURRENT,
@@ -126,20 +141,39 @@ unsafe fn bind(window: HWND, mods: u32, key: u32) {
     let Some(index) = selected(window) else {
         return;
     };
+    let config = match super::floating::config() {
+        Ok(data) => data,
+        Err(e) => {
+            report(window, &e.to_string());
+            refresh(window);
+            return;
+        }
+    };
+    if key != 0
+        && (COMMANDS
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != index && crate::settings::shortcut(c.key, c.default) == (mods, key))
+            || operations().enumerate().any(|(i, o)| {
+                COMMANDS.len() + i != index && o.binding(&config) == Some((mods, key))
+            }))
+    {
+        refresh(window);
+        report(window, "此快捷键已由 TapSnap 的其他功能使用。");
+        return;
+    }
+    if let Some(op) = local(index) {
+        if let Err(error) = op.save((mods, key)) {
+            report(window, &error);
+        }
+        refresh(window);
+        return;
+    }
     let command = &COMMANDS[index];
     let original = crate::settings::shortcut(command.key, command.default);
     let id = (index + 1) as i32;
     if original == (mods, key) {
         refresh(window);
-        return;
-    }
-    if key != 0
-        && COMMANDS.iter().enumerate().any(|(i, other)| {
-            i != index && crate::settings::shortcut(other.key, other.default) == (mods, key)
-        })
-    {
-        refresh(window);
-        report(window, "此快捷键已由 TapSnap 的其他功能使用。");
         return;
     }
     let tray = GetWindow(window, GW_OWNER);
@@ -159,6 +193,24 @@ unsafe fn bind(window: HWND, mods: u32, key: u32) {
     refresh(window);
 }
 
+pub(super) unsafe fn modifiers() -> u32 {
+    let pressed = |vk| GetKeyState(i32::from(vk)) < 0;
+    let mut mods = 0;
+    if pressed(VK_CONTROL) {
+        mods |= MOD_CONTROL;
+    }
+    if pressed(VK_SHIFT) {
+        mods |= MOD_SHIFT;
+    }
+    if pressed(VK_MENU) {
+        mods |= MOD_ALT;
+    }
+    if pressed(VK_LWIN) || pressed(VK_RWIN) {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
 pub(super) unsafe fn intercept(msg: &MSG) -> bool {
     let window = WINDOW.with(Cell::get);
     if window.is_null() || (msg.hwnd != window && IsChild(window, msg.hwnd) == 0) {
@@ -173,21 +225,21 @@ pub(super) unsafe fn intercept(msg: &MSG) -> bool {
         if [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].contains(&key) {
             return true;
         }
-        let pressed = |vk| GetKeyState(i32::from(vk)) < 0;
-        let mut mods = 0;
-        if pressed(VK_CONTROL) {
-            mods |= MOD_CONTROL;
+        let mods = modifiers();
+        let is_local = selected(window).and_then(local).is_some();
+        if is_local && mods == 0 && [VK_BACK, VK_DELETE].contains(&key) {
+            bind(window, 0, 0);
+            return true;
         }
-        if pressed(VK_SHIFT) {
-            mods |= MOD_SHIFT;
+        if is_local && mods == 0 && [VK_RETURN, VK_TAB].contains(&key) {
+            SetDlgItemTextW(
+                window,
+                CURRENT,
+                wide("回车和 Tab 用于确认和切换焦点，请换一个键位。").as_ptr(),
+            );
+            return true;
         }
-        if pressed(VK_MENU) {
-            mods |= MOD_ALT;
-        }
-        if pressed(VK_LWIN) || pressed(VK_RWIN) {
-            mods |= MOD_WIN;
-        }
-        if mods == 0 && !(VK_F1..=VK_F24).contains(&key) {
+        if !is_local && mods == 0 && !(VK_F1..=VK_F24).contains(&key) {
             SetDlgItemTextW(
                 window,
                 CURRENT,
@@ -219,7 +271,9 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 CLEAR => bind(window, 0, 0),
                 RESTORE => {
                     if let Some(i) = selected(window) {
-                        let (mods, key) = COMMANDS[i].default;
+                        let (mods, key) = local(i)
+                            .map(|op| op.default)
+                            .unwrap_or_else(|| COMMANDS[i].default);
                         bind(window, mods, key);
                     }
                 }

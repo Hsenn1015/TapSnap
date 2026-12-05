@@ -22,6 +22,12 @@ use super::{annotation_style::Style, report, wide};
 use crate::capture::{copy_image, save_image, snapshot};
 use crate::pixels::{Frame, Rect};
 
+#[path = "draft.rs"]
+mod draft;
+#[path = "image_output.rs"]
+mod image_output;
+#[path = "selection_commands.rs"]
+pub(super) mod selection_commands;
 #[path = "selection_hover.rs"]
 mod selection_hover;
 const CLASS: &str = "TapSnap.Native.Selection";
@@ -80,11 +86,15 @@ enum Action {
     SavePreset,
     WindowEditor,
     Fit,
+    Zoom(bool),
+    Print,
     Confirm,
     Undo,
     Redo,
     Copy,
     Save,
+    ResizeExport,
+    Combine,
     Pin,
     Ocr,
     QuickOcr,
@@ -160,6 +170,7 @@ enum Edit {
     Insert(usize, Mark),
 }
 
+#[derive(Clone)]
 struct Mark {
     tool: Tool,
     points: Vec<POINT>,
@@ -168,8 +179,10 @@ struct Mark {
 }
 
 struct Session {
+    commands: selection_commands::Preferences,
     assist: selection_hover::Assist,
-    screen: Frame,
+    screen: Rc<Frame>,
+    draft: draft::Ticket,
     // All geometry below is in physical pixels relative to the virtual screen.
     region: Option<RECT>,
     anchor: Option<POINT>,
@@ -238,14 +251,47 @@ pub(super) unsafe fn open_image(image: Frame) -> Result<(), String> {
     {
         return Err("图片尺寸无效。".into());
     }
-    open_with(Mode::Capture, GetForegroundWindow(), None, Some(image))
+    open_with(
+        Mode::Capture,
+        GetForegroundWindow(),
+        None,
+        Some((draft::Document::image(image), None)),
+    )
+}
+
+pub(super) fn has_recent() -> bool {
+    draft::available()
+}
+
+pub(super) unsafe fn open_recent() -> Result<(), String> {
+    if let Some(window) = draft::active() {
+        if IsIconic(window) != 0 {
+            ShowWindow(window, SW_RESTORE);
+        }
+        SetForegroundWindow(window);
+        return Ok(());
+    }
+    let (id, document) = draft::recent().ok_or("还没有可编辑的最近截图。")?;
+    let automatic = crate::ocr::preferences()?["ScanAutomatically"] == true;
+    open_with(
+        Mode::Capture,
+        GetForegroundWindow(),
+        None,
+        Some((document, Some(id))),
+    )?;
+    if automatic {
+        if let Some(window) = draft::active() {
+            with_session(window, |s| s.draft.protect());
+        }
+    }
+    Ok(())
 }
 
 unsafe fn open_with(
     mode: Mode,
     foreground: HWND,
     preset: Option<super::presets::Preset>,
-    image: Option<Frame>,
+    image: Option<(draft::Document, Option<u64>)>,
 ) -> Result<(), String> {
     let name = wide(CLASS);
     let current = SESSIONS
@@ -274,33 +320,45 @@ unsafe fn open_with(
             bottom: captured.y + captured.height as i32,
         };
         let options = super::floating::config().map_err(|e| e.to_string())?;
-        let Some(frame) = crate::ocr::review_before_output(captured, tray)? else {
+        let settings = crate::ocr::preferences()?;
+        let id = draft::begin();
+        let reviewed = if settings["ScanAutomatically"] == true {
+            crate::review::review(captured, settings, tray, false)?
+        } else {
+            Some(captured)
+        };
+        let Some(frame) = reviewed else {
             return Ok(());
         };
+        let mut document = draft::Document::image(frame);
+        document.source_name = Some(super::presets::app_name(foreground));
+        let frame = &*document.screen;
+        draft::save(id, document.clone());
         match options["AppSnapshotOutput"]
             .as_str()
             .unwrap_or("Copy")
             .to_ascii_lowercase()
             .as_str()
         {
-            "pin" => crate::pin::show(&frame)?,
-            "edit" => open_image(frame)?,
+            "pin" => crate::pin::show(frame)?,
+            "edit" => open_with(Mode::Capture, foreground, None, Some((document, Some(id))))?,
             "save" => super::presets::save_configured(
-                &frame,
+                frame,
                 None,
                 &super::presets::app_name(foreground),
                 &options,
             )?,
-            _ => copy_image(&frame, tray)?,
+            _ => copy_image(frame, tray)?,
         }
         LAST_SELECTION.with(|last| last.set(Some(area)));
         return Ok(());
     }
     let editing = image.is_some();
-    let screen = match image {
-        Some(frame) => frame,
-        None => snapshot()?,
+    let (document, restored) = match image {
+        Some(input) => input,
+        None => (draft::Document::image(snapshot()?), None),
     };
+    let screen = document.screen;
     let (x, y, width, height) = (
         screen.x,
         screen.y,
@@ -382,11 +440,13 @@ unsafe fn open_with(
     } else {
         bounds
     };
-    let region = bounds.map(|b| RECT {
-        left: (b.left - x).clamp(0, width),
-        top: (b.top - y).clamp(0, height),
-        right: (b.right - x).clamp(0, width),
-        bottom: (b.bottom - y).clamp(0, height),
+    let region = document.crop.or_else(|| {
+        bounds.map(|b| RECT {
+            left: (b.left - x).clamp(0, width),
+            top: (b.top - y).clamp(0, height),
+            right: (b.right - x).clamp(0, width),
+            bottom: (b.bottom - y).clamp(0, height),
+        })
     });
     if region.is_some_and(|r| r.right <= r.left || r.bottom <= r.top) {
         return Err("选区位于当前显示器范围之外。".into());
@@ -396,19 +456,23 @@ unsafe fn open_with(
         .map(|p| format!("TapSnap 截图 · {}", p.name))
         .unwrap_or_else(|| "TapSnap 截图".into());
     let s = Session {
+        commands: selection_commands::Preferences::read(
+            &super::floating::config().unwrap_or_default(),
+        ),
         assist: if editing {
             selection_hover::Assist::default()
         } else {
             selection_hover::Assist::capture(&screen, cursor)
         },
         screen,
+        draft: draft::Ticket::new(document.captured_at),
         region,
         anchor: None,
         adjusting: None,
         work_area,
         dpi: 96,
-        marks: Vec::new(),
-        undo: Vec::new(),
+        undo: (0..document.marks.len()).map(Edit::Pop).collect(),
+        marks: document.marks,
         style: Style::default(),
         undone: Vec::new(),
         drawing: None,
@@ -419,7 +483,9 @@ unsafe fn open_with(
         edit: None,
         mode,
         preset,
-        source_name: super::presets::app_name(foreground),
+        source_name: document
+            .source_name
+            .unwrap_or_else(|| super::presets::app_name(foreground)),
         from_desktop: !editing,
         view: editing.then(super::editor_view::View::new),
     };
@@ -455,7 +521,12 @@ unsafe fn open_with(
         let error = std::io::Error::last_os_error().to_string();
         return Err(error);
     }
-    with_session(window, |s| s.dpi = GetDpiForWindow(window).max(96));
+    with_session(window, |s| {
+        s.dpi = GetDpiForWindow(window).max(96);
+        if let Some(id) = restored {
+            s.draft.id = draft::activate(id, window);
+        }
+    });
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(window);
@@ -505,6 +576,32 @@ fn clamp_point(p: POINT, r: RECT) -> POINT {
     }
 }
 
+fn reload_commands() {
+    if let Ok(data) = super::floating::config() {
+        SESSIONS.with(|sessions| {
+            for (&hwnd, session) in sessions.borrow().iter() {
+                if let Ok(mut state) = session.try_borrow_mut() {
+                    state.commands = selection_commands::Preferences::read(&data);
+                    unsafe {
+                        InvalidateRect(hwnd as HWND, ptr::null(), 0);
+                    }
+                }
+            }
+        });
+    }
+}
+
+fn custom_buttons(s: &Session) -> Option<&[(Action, &'static str)]> {
+    if s.view.is_none()
+        && s.preset.is_none()
+        && matches!(s.mode, Mode::Capture | Mode::Repeat | Mode::Monitor)
+    {
+        s.commands.pinned.as_deref()
+    } else {
+        None
+    }
+}
+
 fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     let scale = |v: i32| v * s.dpi as i32 / 96;
     let area = s.view.map(|v| v.client).unwrap_or(s.work_area);
@@ -513,16 +610,43 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     let mut next_x = 0;
     let mut row = 0;
     let mut widest = 0;
-    let mut buttons = Vec::with_capacity(BUTTONS.len());
-    for &(action, label) in BUTTONS {
-        if s.view.is_some() && matches!(action, Action::Record | Action::LongShot(_)) {
-            continue;
-        }
+    let button_width = |label: &str| {
         let units: i32 = label
             .chars()
             .map(|ch| if ch.is_ascii() { 1 } else { 2 })
             .sum();
-        let width = scale((units * 7 + 12).max(46)).clamp(1, available);
+        scale((units * 7 + 12).max(46)).clamp(1, available)
+    };
+    let mut customized = Vec::new();
+    let items = if let Some(chosen) = custom_buttons(s) {
+        let fixed = [
+            (Action::More, "更多"),
+            (Action::Cancel, "取消"),
+            (Action::Confirm, "确认"),
+        ];
+        let mut room = available
+            - fixed
+                .iter()
+                .map(|(_, label)| button_width(label))
+                .sum::<i32>();
+        for &(a, label) in chosen {
+            room -= button_width(label);
+            if room < 0 {
+                break;
+            }
+            customized.push((a, label));
+        }
+        customized.extend(fixed);
+        customized.as_slice()
+    } else {
+        BUTTONS
+    };
+    let mut buttons = Vec::with_capacity(items.len());
+    for &(action, label) in items {
+        if s.view.is_some() && matches!(action, Action::Record | Action::LongShot(_)) {
+            continue;
+        }
+        let width = button_width(label);
         if next_x > 0 && next_x + width > available {
             row += 1;
             next_x = 0;
@@ -776,6 +900,7 @@ impl Session {
         }
     }
     fn add(&mut self, mark: Mark) {
+        self.draft.added(&mark);
         self.undo.push(Edit::Pop(self.marks.len()));
         self.undone.clear();
         self.marks.push(mark);
@@ -839,22 +964,27 @@ fn hit(mark: &Mark, p: POINT) -> bool {
 
 unsafe fn options(window: HWND) {
     let choices = [
-        (Action::Tool(Tool::Ellipse), "椭圆 (O)"),
-        (Action::Tool(Tool::Mosaic), "马赛克 (M)"),
-        (Action::Tool(Tool::Highlight), "荧光笔 (H)"),
-        (Action::Tool(Tool::Number), "序号 (N)"),
-        (Action::Tool(Tool::Eraser), "删除标注 (E)"),
-        (Action::Tool(Tool::Polygon), "多边形 (P)，双击完成"),
-        (Action::Tool(Tool::Spotlight), "聚光灯 (S)"),
-        (Action::Tool(Tool::Magnifier), "放大镜 (G)"),
-        (Action::Tool(Tool::Watermark), "文字水印 (W)"),
-        (Action::Tool(Tool::PathTag), "路径标签 (U)"),
+        (Action::Tool(Tool::Ellipse), "椭圆"),
+        (Action::Tool(Tool::Mosaic), "马赛克"),
+        (Action::Tool(Tool::Highlight), "荧光笔"),
+        (Action::Tool(Tool::Number), "序号"),
+        (Action::Tool(Tool::Eraser), "删除标注"),
+        (Action::Tool(Tool::Polygon), "多边形，双击完成"),
+        (Action::Tool(Tool::Spotlight), "聚光灯"),
+        (Action::Tool(Tool::Magnifier), "放大镜"),
+        (Action::Tool(Tool::Watermark), "文字水印"),
+        (Action::Tool(Tool::PathTag), "路径标签"),
         (Action::Color, "标注颜色…"),
         (Action::Size, "粗细 / 大小…"),
-        (Action::Redo, "重做 (Ctrl+Y)"),
+        (Action::Redo, "重做"),
         (Action::SavePreset, "将选区保存为预设…"),
         (Action::WindowEditor, "在窗口编辑选区"),
         (Action::Fit, "使图片适应窗口"),
+        (Action::Zoom(true), "放大画布"),
+        (Action::Zoom(false), "缩小画布"),
+        (Action::Print, "打印…"),
+        (Action::ResizeExport, "按尺寸导出图片…"),
+        (Action::Combine, "拼接两张图片…"),
         (Action::Barcodes, "二维码 / 条码"),
         (Action::Table, "表格识别（CSV）"),
         (Action::Formula, "公式识别（LaTeX）"),
@@ -862,16 +992,45 @@ unsafe fn options(window: HWND) {
         (Action::AiPrivacy(true), "AI 隐私补查（图片）…"),
         (Action::Translation, "截图翻译"),
     ];
-    let editing = with_session(window, |s| s.view.is_some()).unwrap_or(false);
-    let choices: Vec<_> = choices
-        .into_iter()
-        .filter(|(a, _)| match a {
+    let Some((choices, labels)) = with_session(window, |s| {
+        let editing = s.view.is_some();
+        let visible = s
+            .region
+            .map(|r| {
+                toolbar(s, r)
+                    .into_iter()
+                    .map(|(_, a, _)| a)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut rest = if custom_buttons(s).is_some() {
+            s.commands.more(&visible)
+        } else {
+            Vec::new()
+        };
+        for entry in choices.into_iter().filter(|(a, _)| match a {
             Action::WindowEditor | Action::SavePreset => !editing,
-            Action::Fit => editing,
+            Action::Zoom(_) | Action::Fit | Action::ResizeExport | Action::Combine => editing,
             _ => true,
-        })
-        .collect();
-    let labels: Vec<_> = choices.iter().map(|c| c.1.to_owned()).collect();
+        }) {
+            if !visible.contains(&entry.0) && !rest.iter().any(|item| item.0 == entry.0) {
+                rest.push(entry);
+            }
+        }
+        let labels: Vec<_> = rest
+            .iter()
+            .map(|&(a, title)| {
+                if let Some((mods, key)) = s.commands.hint(a) {
+                    format!("{title}\t{}", super::shortcut_label(mods, key))
+                } else {
+                    title.to_owned()
+                }
+            })
+            .collect();
+        (rest, labels)
+    }) else {
+        return;
+    };
     if let Some(i) = popup(window, &labels) {
         action(window, choices[i].0);
     }
@@ -1324,22 +1483,39 @@ unsafe fn export(s: &Session, annotated: bool) -> Result<Frame, String> {
     let info = dib_info(frame.width, frame.height);
     let mut bits = ptr::null_mut();
     let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
-    if bitmap.is_null() {
+    if bitmap.is_null() || bits.is_null() {
         let error = std::io::Error::last_os_error().to_string();
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
         DeleteDC(dc);
         return Err(error);
     }
     let previous = SelectObject(dc, bitmap);
-    ptr::copy_nonoverlapping(frame.bgra.as_ptr(), bits.cast::<u8>(), frame.bgra.len());
+    if previous.is_null() {
+        let error = std::io::Error::last_os_error().to_string();
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        return Err(error);
+    }
+    // GDI leaves the high byte untouched on unpainted pixels, and clears it
+    // for solid primitives. A sentinel distinguishes black ink on transparent black.
+    for (dst, src) in std::slice::from_raw_parts_mut(bits.cast::<u8>(), frame.bgra.len())
+        .chunks_exact_mut(4)
+        .zip(frame.bgra.chunks_exact(4))
+    {
+        dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
+    }
     SetViewportOrgEx(dc, -r.left, -r.top, ptr::null_mut());
     for mark in &s.marks {
         draw_mark(dc, mark);
     }
     GdiFlush();
-    ptr::copy_nonoverlapping(bits.cast::<u8>(), frame.bgra.as_mut_ptr(), frame.bgra.len());
-    // GDI primitives may zero the unused byte in a 32-bit BI_RGB bitmap.
-    for pixel in frame.bgra.chunks_exact_mut(4) {
-        pixel[3] = 255;
+    let rendered = std::slice::from_raw_parts(bits.cast::<u8>(), frame.bgra.len());
+    for (pixel, drawn) in frame.bgra.chunks_exact_mut(4).zip(rendered.chunks_exact(4)) {
+        if drawn[3] != 255 || pixel[..3] != drawn[..3] {
+            pixel.copy_from_slice(&[drawn[0], drawn[1], drawn[2], 255]);
+        }
     }
     SelectObject(dc, previous);
     DeleteObject(bitmap);
@@ -1355,23 +1531,36 @@ enum Output {
 unsafe fn action(window: HWND, selected: Action) {
     with_session(window, |s| s.finish_polygon());
     match selected {
-        Action::Fit => {
+        Action::Fit | Action::Zoom(_) => {
             with_session(window, |s| {
                 if let Some(v) = s.view.as_mut() {
-                    v.reset(s.screen.width, s.screen.height);
+                    if let Action::Zoom(zoom_in) = selected {
+                        let center = POINT {
+                            x: v.client.right / 2,
+                            y: v.client.bottom / 2,
+                        };
+                        v.zoom(center, if zoom_in { 1.2 } else { 1. / 1.2 });
+                    } else {
+                        v.reset(s.screen.width, s.screen.height);
+                    }
                 }
             });
         }
         Action::WindowEditor => {
+            if with_session(window, |s| s.view.is_some()) != Some(false) {
+                return;
+            }
+            let automatic = match crate::ocr::preferences() {
+                Ok(settings) => settings["ScanAutomatically"] == true,
+                Err(error) => {
+                    report(window, &error);
+                    return;
+                }
+            };
             let result = with_session(window, |s| -> Result<(), String> {
                 let r = s.region.ok_or("请先框选要编辑的区域。")?;
-                s.screen = s.screen.crop(absolute_region(s)?).ok_or("无法裁切选区。")?;
-                let shift = |mark: &mut Mark| {
-                    for p in &mut mark.points {
-                        p.x -= r.left;
-                        p.y -= r.top;
-                    }
-                };
+                s.screen = Rc::new(s.screen.crop(absolute_region(s)?).ok_or("无法裁切选区。")?);
+                let shift = |mark: &mut Mark| mark.translate(-r.left, -r.top);
                 s.marks.iter_mut().for_each(shift);
                 for edit in s.undo.iter_mut().chain(s.undone.iter_mut()) {
                     if let Edit::Insert(_, m) = edit {
@@ -1385,7 +1574,7 @@ unsafe fn action(window: HWND, selected: Action) {
                     bottom: s.screen.height as i32,
                 });
                 s.view = Some(super::editor_view::View::new());
-                Ok(())
+                draft::prepare(s, window, automatic)
             });
             if let Some(Err(error)) = result {
                 report(window, &error);
@@ -1435,6 +1624,7 @@ unsafe fn action(window: HWND, selected: Action) {
         }
         Action::TextAt(x, y) => begin_text(window, POINT { x, y }),
         Action::Cancel => {
+            finish_text(window, true);
             DestroyWindow(window);
         }
         Action::More => options(window),
@@ -1500,6 +1690,8 @@ unsafe fn action(window: HWND, selected: Action) {
                         if matches!(
                             selected,
                             Action::Confirm
+                                | Action::ResizeExport
+                                | Action::Print
                                 | Action::Copy
                                 | Action::Pin
                                 | Action::Save
@@ -1511,16 +1703,42 @@ unsafe fn action(window: HWND, selected: Action) {
                                 | Action::Translation
                         ) =>
                     {
-                        let Some(approved) = crate::ocr::review_before_output(frame, window)?
-                        else {
+                        let settings = crate::ocr::preferences()?;
+                        let automatic = settings["ScanAutomatically"] == true;
+                        with_session(window, |s| draft::prepare(s, window, automatic))
+                            .transpose()?;
+                        let approved = if automatic {
+                            crate::review::review(frame, settings, window, false)?
+                        } else {
+                            Some(frame)
+                        };
+                        let Some(approved) = approved else {
                             return Ok(false);
                         };
+                        with_session(window, |s| draft::approved(s, &approved, automatic));
                         Output::Image(approved)
+                    }
+                    Output::Image(frame)
+                        if matches!(selected, Action::Privacy | Action::AiPrivacy(_)) =>
+                    {
+                        with_session(window, |s| draft::prepare(s, window, true)).transpose()?;
+                        Output::Image(frame)
                     }
                     other => other,
                 };
                 match (selected, output) {
                     (Action::Record, Output::Region(area)) => crate::recording::start(area, window),
+                    (Action::ResizeExport | Action::Combine, Output::Image(frame)) => {
+                        let format = with_session(window, |s| {
+                            s.preset.as_ref().and_then(|p| p.format.clone())
+                        })
+                        .flatten();
+                        image_output::show(window, frame, selected == Action::Combine, format)
+                            .map(|()| false)
+                    }
+                    (Action::Print, Output::Image(frame)) => {
+                        crate::capture::print_image(window, &frame)
+                    }
                     (Action::Save, Output::Image(frame)) => save_image(&frame, window),
                     (Action::Confirm, Output::Image(frame)) => {
                         let (preset, source) =
@@ -1533,13 +1751,19 @@ unsafe fn action(window: HWND, selected: Action) {
                     }
                     (Action::AiPrivacy(image), Output::Image(frame)) => {
                         match crate::privacy::ai::review(frame, window, image)? {
-                            Some(masked) => crate::pin::show(&masked).map(|()| true),
+                            Some(masked) => {
+                                with_session(window, |s| draft::approved(s, &masked, true));
+                                crate::pin::show(&masked).map(|()| true)
+                            }
                             None => Ok(false),
                         }
                     }
                     (Action::Privacy, Output::Image(frame)) => {
                         match crate::ocr::redact(frame, window)? {
-                            Some(masked) => crate::pin::show(&masked).map(|()| true),
+                            Some(masked) => {
+                                with_session(window, |s| draft::approved(s, &masked, true));
+                                crate::pin::show(&masked).map(|()| true)
+                            }
                             None => Ok(false),
                         }
                     }
@@ -1890,7 +2114,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             });
             InvalidateRect(window, ptr::null(), 0);
         }
-        WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
             if with_session(window, |s| s.busy).unwrap_or(true) {
                 return 0;
             }
@@ -1914,8 +2138,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             if msg == WM_KEYDOWN
                 && l & (1 << 30) == 0
                 && w == 9
-                && GetKeyState(VK_CONTROL as i32) >= 0
-                && GetKeyState(VK_SHIFT as i32) >= 0
+                && super::shortcut_window::modifiers() == 0
             {
                 let changed = with_session(window, |s| {
                     if s.anchor.is_some() || s.view.is_some() || matches!(s.mode, Mode::Translation)
@@ -1941,8 +2164,8 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
             if msg == WM_KEYDOWN
                 && l & (1 << 30) == 0
-                && GetKeyState(VK_CONTROL as i32) >= 0
-                && (w == VK_SHIFT as usize || w == 0x43)
+                && ((w == VK_SHIFT as usize && super::shortcut_window::modifiers() == 4)
+                    || (w == 0x43 && super::shortcut_window::modifiers() == 0))
             {
                 let picker = with_session(window, |s| {
                     if s.region.is_some() || s.anchor.is_some() || s.view.is_some() {
@@ -1970,45 +2193,36 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     return 0;
                 }
             }
-            let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
-            let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let a = match msg {
                 WM_LBUTTONDBLCLK => with_session(window, |s| s.mode.confirm()),
                 WM_RBUTTONUP => Some(Action::Cancel),
-                _ => match w as u16 {
-                    VK_ESCAPE => Some(Action::Cancel),
-                    VK_RETURN => with_session(window, |s| s.mode.confirm()),
-                    0x43 if ctrl => Some(Action::Copy),
-                    0x53 if ctrl => Some(Action::Save),
-                    0x5a if ctrl && shift => Some(Action::Redo),
-                    0x59 if ctrl => Some(Action::Redo),
-                    0x5a if ctrl => Some(Action::Undo),
-                    0x50 if shift => Some(Action::Pin),
-                    0x41 if !ctrl && !shift => Some(Action::Tool(Tool::Arrow)),
-                    0x42 if !ctrl && !shift => Some(Action::Tool(Tool::Pen)),
-                    0x4f if !ctrl && !shift => Some(Action::Tool(Tool::Ellipse)),
-                    0x48 if !ctrl && !shift => Some(Action::Tool(Tool::Highlight)),
-                    0x4e if !ctrl && !shift => Some(Action::Tool(Tool::Number)),
-                    0x4d if !ctrl && !shift => Some(Action::Tool(Tool::Mosaic)),
-                    0x45 if !ctrl && !shift => Some(Action::Tool(Tool::Eraser)),
-                    0x44 if !ctrl && !shift => Some(Action::Tool(Tool::Blackout)),
-                    0x52 if !ctrl && !shift => Some(Action::Tool(Tool::Box)),
-                    0x54 if !ctrl && !shift => Some(Action::Tool(Tool::Text)),
-                    0x4c if !ctrl && !shift => Some(Action::Tool(Tool::Line)),
-                    0x50 if !ctrl && !shift => Some(Action::Tool(Tool::Polygon)),
-                    0x53 if !ctrl && !shift => Some(Action::Tool(Tool::Spotlight)),
-                    0x47 if !ctrl && !shift => Some(Action::Tool(Tool::Magnifier)),
-                    0x57 if !ctrl && !shift => Some(Action::Tool(Tool::Watermark)),
-                    0x55 if !ctrl && !shift => Some(Action::Tool(Tool::PathTag)),
-                    0x56 | 0x43 if !ctrl && !shift => Some(Action::Tool(Tool::Select)),
-                    _ => None,
-                },
+                _ => {
+                    let mods = super::shortcut_window::modifiers();
+                    match (mods, w as u16) {
+                        (0, VK_ESCAPE) => Some(Action::Cancel),
+                        (0, VK_RETURN) => with_session(window, |s| s.mode.confirm()),
+                        _ => with_session(window, |s| {
+                            s.commands.action((mods, w as u32)).filter(|a| {
+                                s.view.is_some() || !matches!(a, Action::Zoom(_) | Action::Fit)
+                            })
+                        })
+                        .flatten(),
+                    }
+                }
             };
+            if msg == WM_SYSKEYDOWN && a.is_none() {
+                return DefWindowProcW(window, msg, w, l);
+            }
             if let Some(a) = a {
                 action(window, a);
             }
         }
+        WM_CLOSE => {
+            finish_text(window, true);
+            DestroyWindow(window);
+        }
         WM_NCDESTROY => {
+            with_session(window, |s| draft::close(s, window));
             SESSIONS.with(|all| all.borrow_mut().remove(&(window as usize)));
             return DefWindowProcW(window, msg, w, l);
         }
@@ -2021,16 +2235,18 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
 mod tests {
     use super::*;
 
-    fn selection() -> Session {
+    pub(super) fn selection() -> Session {
         Session {
+            commands: selection_commands::Preferences::read(&serde_json::Value::Null),
             assist: selection_hover::Assist::default(),
-            screen: Frame {
+            screen: Rc::new(Frame {
                 x: -100,
                 y: -8,
                 width: 8,
                 height: 5,
                 bgra: vec![255; 8 * 5 * 4],
-            },
+            }),
+            draft: draft::Ticket::new(std::time::SystemTime::now()),
             region: Some(RECT {
                 left: 2,
                 top: 1,
@@ -2111,6 +2327,24 @@ mod tests {
         for (b, _, _) in toolbar(&s, r) {
             assert!(b.left >= 200 && b.top >= 100 && b.right <= 590 && b.bottom <= 400);
         }
+    }
+
+    #[test]
+    fn annotated_transparent_images_keep_alpha_outside_the_mask() {
+        let mut s = selection();
+        for pixel in Rc::make_mut(&mut s.screen).bgra.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[0, 0, 0, 0]);
+        }
+        s.marks.push(Mark {
+            tool: Tool::Blackout,
+            points: vec![POINT { x: 3, y: 1 }, POINT { x: 5, y: 3 }],
+            text: String::new(),
+            style: Style::default(),
+        });
+        let output = unsafe { export(&s, true) }.unwrap();
+        assert_eq!(&output.bgra[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&output.bgra[..4], &[0, 0, 0, 0]);
+        assert_eq!(&output.bgra[output.bgra.len() - 4..], &[0, 0, 0, 0]);
     }
 
     #[test]

@@ -66,10 +66,12 @@ const PRESETS: usize = 25;
 const TRANSLATION_SETTINGS: usize = 26;
 const OPEN_IMAGE: usize = 27;
 const EDIT_CLIPBOARD: usize = 28;
+const EDIT_RECENT: usize = 29;
 const BALL: usize = 13;
 const GALLERY: usize = 15;
 const QUIT: usize = 16;
 const SETTINGS: usize = 17;
+const SELECTION_TOOLBAR: usize = 30;
 const SHIFT_CONTROL: u32 = MOD_SHIFT | MOD_CONTROL;
 
 struct Command {
@@ -264,6 +266,16 @@ unsafe fn choose_tray_action(window: HWND) {
         EDIT_CLIPBOARD,
         wide("编辑剪贴板图片").as_ptr(),
     );
+    AppendMenuW(
+        menu,
+        if overlay::has_recent() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        },
+        EDIT_RECENT,
+        wide("编辑最近截图").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, PRESETS, wide("截图预设…").as_ptr());
     AppendMenuW(menu, MF_STRING, MONITOR, wide("全屏截图").as_ptr());
     AppendMenuW(menu, MF_STRING, DELAY, wide("延时截图（3 秒）").as_ptr());
@@ -296,6 +308,12 @@ unsafe fn choose_tray_action(window: HWND) {
     );
     general_menu::append(menu);
     recognition_menu::append(menu);
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        SELECTION_TOOLBAR,
+        wide("框选工具栏设置…").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
     AppendMenuW(menu, MF_STRING, QUIT, wide("退出 TapSnap").as_ptr());
     let mut at: POINT = mem::zeroed();
@@ -329,6 +347,11 @@ pub(crate) fn edit_image(frame: crate::pixels::Frame) -> Result<(), String> {
 
 unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
     match id {
+        EDIT_RECENT => {
+            if let Err(e) = overlay::open_recent() {
+                report(window, &e);
+            }
+        }
         OPEN_IMAGE => {
             if let Err(e) = editor_view::open_file(window)
                 .and_then(|frame| frame.map(edit_image).transpose().map(|_| ()))
@@ -395,6 +418,11 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         SETTINGS => shortcut_window::show(window),
+        SELECTION_TOOLBAR => {
+            if let Err(error) = overlay::selection_commands::configure_toolbar(window) {
+                report(window, &error);
+            }
+        }
         TRANSLATION_SETTINGS => {
             if let Err(e) = translation_options::show(window) {
                 report(window, &e);
