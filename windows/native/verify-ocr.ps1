@@ -34,6 +34,27 @@ public static class OcrProbe {
     [DllImport("user32.dll")] static extern IntPtr GetClipboardData(uint format);
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
+    [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern bool PostThreadMessage(uint thread,uint message,IntPtr w,IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct Msg { public IntPtr hwnd; public uint message; public UIntPtr w; public IntPtr l; public uint time; public int x,y; public uint privateData; }
+    [DllImport("user32.dll")] static extern int GetMessage(out Msg message,IntPtr hwnd,uint min,uint max);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref Msg message);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref Msg message);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window,IntPtr dc);
+    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+    [DllImport("dwmapi.dll")] static extern int DwmFlush();
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr parent,int id);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeout(IntPtr hwnd,uint msg,IntPtr size,StringBuilder text,uint flags,uint timeout,out IntPtr received);
+    static string Result(IntPtr reader){
+        var txt=new StringBuilder(2048);
+        SendMessageTimeout(GetDlgItem(reader,1),13,new IntPtr(txt.Capacity),txt,2,250,out var ignored);
+        return txt.ToString();
+    }
+    static bool Recognized(string text){
+        var value=text.Replace(" ","").Replace("\r","").Replace("\n","");
+        return value.Contains("截图工具") && value.Contains("TapSnap2026");
+    }
     static IntPtr Wait(Process p,string name) {
         var t=Stopwatch.StartNew();
         while(t.ElapsedMilliseconds<20000 && !p.HasExited){
@@ -60,10 +81,31 @@ public static class OcrProbe {
         var data=LoadImage(IntPtr.Zero,bmp,0,0,0,0x2010);
         if(data==IntPtr.Zero)throw new Exception("Cannot load test bitmap.");
         int x=42,y=58;
-        var fixture=CreateWindowEx(8,"STATIC","",0x9000000e,GetSystemMetrics(76)+x,GetSystemMetrics(77)+y,560,150,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
-        if(fixture==IntPtr.Zero)throw new Exception("Cannot create OCR fixture.");
+        int sx=GetSystemMetrics(76)+x,sy=GetSystemMetrics(77)+y;
+        IntPtr fixture=IntPtr.Zero; uint fixtureThread=0;
+        using var ready=new ManualResetEventSlim(false);
+        var ui=new Thread(()=>{
+            SetThreadDpiAwarenessContext(new IntPtr(-4));
+            fixtureThread=GetCurrentThreadId();
+            fixture=CreateWindowEx(8,"STATIC","",0x9000000e,sx,sy,560,150,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero);
+            if(fixture!=IntPtr.Zero){SendMessage(fixture,0x172,IntPtr.Zero,data); UpdateWindow(fixture);}
+            ready.Set();
+            if(fixture==IntPtr.Zero)return;
+            while(GetMessage(out var m,IntPtr.Zero,0,0)>0){TranslateMessage(ref m);DispatchMessage(ref m);}
+            DestroyWindow(fixture);
+        }){IsBackground=true};
+        ui.Start();
         try{
-            SendMessage(fixture,0x172,IntPtr.Zero,data); UpdateWindow(fixture);
+            if(!ready.Wait(10000)||fixture==IntPtr.Zero)throw new Exception("Cannot display OCR fixture.");
+            DwmFlush();
+            var dc=GetDC(IntPtr.Zero);
+            int dark=0;
+            try {for(int yy=23;yy<135;yy+=4)for(int xx=20;xx<255;xx+=4){
+                uint pixel=GetPixel(dc,sx+xx,sy+yy);
+                if((pixel&255)<100 && ((pixel>>8)&255)<100 && ((pixel>>16)&255)<100)dark++;
+            }}finally{ReleaseDC(IntPtr.Zero,dc);}
+            Console.WriteLine("Visible dark pixel samples in fixture: "+dark);
+            if(dark<15)throw new Exception("The desktop compositor has not displayed the synthetic OCR bitmap.");
             var start=new ProcessStartInfo(exe){UseShellExecute=false};
             start.EnvironmentVariables["LOCALAPPDATA"]=profile;
             using(var app=Process.Start(start)){
@@ -76,17 +118,21 @@ public static class OcrProbe {
                     var reader=Wait(app,"TapSnap.Native.OcrReader");
                     var t=Stopwatch.StartNew();
                     while(t.ElapsedMilliseconds<120000 && !app.HasExited){
-                        string text=Text(fixture).Replace(" ","");
-                        if(text.Contains("截图工具") && text.Contains("TapSnap2026")){
+                        string text=Text(fixture);
+                        if(Recognized(text)){
                             Console.WriteLine("Packaged app recognized the bilingual desktop screenshot using its installed component.");
                             return;
                         }
+                        // The application intentionally avoids replacing a clipboard changed by another process during OCR.
+                        if(Recognized(Result(reader))) PostMessage(reader,0x111,new IntPtr(2),IntPtr.Zero);
                         Thread.Sleep(150);
                     }
-                    throw new Exception("Packaged app did not return expected Chinese and English OCR text.");
+                    string state=Result(reader);
+                    string status=state.Contains("OCR") || state.Contains("组件") || state.Contains("选区") ? state.Substring(0,Math.Min(180,state.Length)) : "result length "+state.Length;
+                    throw new Exception("Packaged app did not return expected Chinese and English OCR text ("+status+").");
                 }finally{if(!app.HasExited){app.Kill(true);app.WaitForExit(5000);}}
             }
-        }finally{DestroyWindow(fixture);DeleteObject(data);}
+        }finally{if(fixtureThread!=0)PostThreadMessage(fixtureThread,0x12,IntPtr.Zero,IntPtr.Zero);ui.Join(3000);DeleteObject(data);}
     }
 }
 '@

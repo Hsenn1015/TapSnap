@@ -24,6 +24,7 @@ const OPTIONS: &[(&str, &str, bool)] = &[
     ("RecordCamera", "录制摄像头画中画", false),
     ("RecordShowClicks", "显示鼠标点击", false),
     ("RecordShowScrolls", "显示滚轮方向", false),
+    ("RecordShowKeys", "显示快捷键", false),
     ("ShowMagnifier", "框选时显示放大镜", true),
     ("ShowSelectionSize", "显示选区尺寸", true),
     ("AutoSnapSelection", "自动吸附窗口", true),
@@ -89,7 +90,7 @@ pub(super) unsafe fn append(parent: HMENU) {
         return;
     }
     for (i, (key, title, default)) in OPTIONS.iter().enumerate() {
-        if i == 4 || i == 10 {
+        if i == 4 || i == 11 {
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         }
         menu_item(

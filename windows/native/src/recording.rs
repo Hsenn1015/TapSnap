@@ -27,6 +27,8 @@ mod studio;
 mod trim;
 #[path = "video.rs"]
 mod video;
+#[path = "recording_zoom.rs"]
+mod zoom;
 
 const IDLE: u8 = 0;
 const RECORDING: u8 = 1;
@@ -233,7 +235,12 @@ fn record(
     let mut paused_at = None::<Instant>;
     let mut paused_total = Duration::ZERO;
     let outcome = loop {
-        controls.dispatch(&mut mouse);
+        let at = paused_at
+            .unwrap_or_else(Instant::now)
+            .duration_since(start)
+            .saturating_sub(paused_total)
+            .as_secs_f64();
+        controls.dispatch(&mut mouse, rect, at);
         let state = STATE.load(Ordering::Acquire);
         if state == CANCEL {
             return Ok(());
@@ -294,6 +301,7 @@ fn record(
         last = current;
         next = start + stamp + paused_total + interval;
     };
+    let clicks = std::mem::take(&mut mouse.clicks);
     drop(mouse);
     drop(camera);
     encoder.push(
@@ -322,7 +330,7 @@ fn record(
         unsafe {
             ShowWindow(controls.0, SW_HIDE);
         }
-        return match review::show(&staging, path, gif) {
+        return match review::show(&staging, path, gif, &clicks) {
             Ok(()) => Ok(()),
             Err(error) => {
                 let original = staging
@@ -428,11 +436,11 @@ impl Controls {
         }
     }
 
-    fn dispatch(&self, mouse: &mut mouse::Mouse) {
+    fn dispatch(&self, mouse: &mut mouse::Mouse, rect: Rect, at: f64) {
         unsafe {
             let mut event = std::mem::zeroed();
             while PeekMessageW(&mut event, null_mut(), 0, 0, PM_REMOVE) != 0 {
-                mouse.receive(&event, !PAUSED.load(Ordering::Acquire));
+                mouse.receive(&event, !PAUSED.load(Ordering::Acquire), rect, at);
                 TranslateMessage(&event);
                 DispatchMessageW(&event);
             }

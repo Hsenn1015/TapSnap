@@ -255,6 +255,14 @@ pub fn convert(
                 .flat_map(|m| m.gif_span())
                 .filter(|&t| left < t && t < right),
         );
+        for shot in &edit.style.shots {
+            let a = left.max((shot.start * 100.).round() as u64);
+            let b = right.min((shot.end * 100.).round() as u64);
+            if a < b {
+                boundaries.extend((a..b).step_by(5));
+                boundaries.push(b);
+            }
+        }
         boundaries.sort_unstable();
         boundaries.dedup();
         for span in boundaries.windows(2) {
@@ -265,6 +273,14 @@ pub fn convert(
                     mark.paint(mark.rect, &mut pixels, u32::from(w), u32::from(h), false);
                 }
             }
+            super::zoom::render(
+                &mut pixels,
+                u32::from(w),
+                u32::from(h),
+                &edit.style.shots,
+                span[0] as f64 / 100.0,
+                edit.style.easing,
+            );
             super::studio::backdrop(
                 &mut pixels,
                 u32::from(w),

@@ -72,8 +72,11 @@ pub fn backdrop(pixels: &mut Vec<u8>, width: u32, height: u32, theme: Backdrop, 
     *pixels = out;
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct Style {
+    pub shots: Vec<super::zoom::Shot>,
+    pub easing: super::zoom::Easing,
+    pub audio: AudioEdits,
     pub speed: f64,
     pub backdrop: Backdrop,
 }
@@ -81,17 +84,69 @@ impl Default for Style {
     fn default() -> Self {
         Self {
             speed: 1.0,
+            shots: Vec::new(),
+            easing: Default::default(),
+            audio: Default::default(),
             backdrop: Backdrop::None,
         }
     }
 }
 impl Style {
-    pub fn edited(self) -> bool {
-        self.backdrop != Backdrop::None || (self.speed - 1.0).abs() > 0.00001
+    pub fn edited(&self) -> bool {
+        !self.shots.is_empty()
+            || self.audio != AudioEdits::default()
+            || self.backdrop != Backdrop::None
+            || (self.speed - 1.0).abs() > 0.00001
     }
-    pub fn gif_delay(self, start: u64, end: u64, origin: u64) -> u64 {
+    pub fn gif_delay(&self, start: u64, end: u64, origin: u64) -> u64 {
         let tick = |value: u64| ((value.saturating_sub(origin) as f64) / self.speed).round() as u64;
         tick(end).saturating_sub(tick(start))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AudioEdits {
+    pub volume: u16,
+    pub mono: bool,
+    pub mute: bool,
+}
+impl Default for AudioEdits {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            mono: false,
+            mute: false,
+        }
+    }
+}
+impl AudioEdits {
+    fn apply(self, pcm: &mut [u8]) {
+        if self == Self::default() {
+            return;
+        }
+        let gain = if self.mute {
+            0.0
+        } else {
+            f64::from(self.volume.min(200)) / 100.
+        };
+        let sample = |s: f64| {
+            ((s * gain)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16)
+                .to_le_bytes()
+        };
+        for stereo in pcm.chunks_exact_mut(4) {
+            let l = f64::from(i16::from_le_bytes([stereo[0], stereo[1]]));
+            let r = f64::from(i16::from_le_bytes([stereo[2], stereo[3]]));
+            let (l, r) = if self.mono {
+                let m = (l + r) * 0.5;
+                (m, m)
+            } else {
+                (l, r)
+            };
+            stereo[..2].copy_from_slice(&sample(l));
+            stereo[2..].copy_from_slice(&sample(r));
+        }
     }
 }
 
@@ -119,7 +174,13 @@ unsafe fn write_sample(
     writer.WriteSample(stream, &sample)
 }
 
-pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), String> {
+pub fn transcode(
+    src: &Path,
+    dst: &Path,
+    style: &Style,
+    fps: u32,
+    timeline_origin: f64,
+) -> Result<(), String> {
     let _foundation = video::Foundation::start().map_err(|e| e.to_string())?;
     let url = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
     let src = url(src);
@@ -151,7 +212,7 @@ pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), S
                     reader.SetCurrentMediaType(index, None, &decoded)?;
                     reader.SetStreamSelection(index, true)?;
                     image = Some((index, id, w, h));
-                } else if major == MFMediaType_Audio && sound.is_none() {
+                } else if major == MFMediaType_Audio && sound.is_none() && !style.audio.mute {
                     let id = writer.AddStream(&audio::audio_type(true)?)?;
                     let pcm = audio::audio_type(false)?;
                     writer.SetInputMediaType(id, &pcm, None)?;
@@ -186,12 +247,23 @@ pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), S
                     if index == video_index {
                         let bytes = sample_nv12(&reader, index, &sample, w, h)?;
                         let length = w as usize * h as usize * 3 / 2;
-                        let encoded = if style.backdrop == Backdrop::None && bytes.len() == length {
+                        let encoded = if style.backdrop == Backdrop::None
+                            && style.shots.is_empty()
+                            && bytes.len() == length
+                        {
                             bytes
                         } else {
                             let mut rgba =
                                 rgba_frame(&bytes, w as usize, h as usize, w as u16, h as u16)
                                     .map_err(|s| Error::new(E_FAIL, s))?;
+                            super::zoom::render(
+                                &mut rgba,
+                                w,
+                                h,
+                                &style.shots,
+                                timeline_origin + stamp as f64 / 10_000_000.,
+                                style.easing,
+                            );
                             backdrop(&mut rgba, w, h, style.backdrop, false);
                             for p in rgba.chunks_exact_mut(4) {
                                 p.swap(0, 2);
@@ -234,6 +306,7 @@ pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), S
                                 * 4;
                             pcm.extend_from_slice(&bytes[p..p + 4]);
                         }
+                        style.audio.apply(&mut pcm);
                         let time = first * 10_000_000 / 48_000;
                         write_sample(&writer, id, &pcm, time, end * 10_000_000 / 48_000 - time)?;
                         pcm_written = end.max(pcm_written);
@@ -288,11 +361,13 @@ mod tests {
         transcode(
             &src,
             &dst,
-            Style {
+            &Style {
                 speed: 2.0,
                 backdrop: Backdrop::Slate,
+                ..Default::default()
             },
             10,
+            0.,
         )
         .unwrap();
         let info = trim::info(&dst, false).unwrap();
@@ -333,5 +408,172 @@ mod tests {
             &rgba[(30 * 80 + 40) * 4..(30 * 80 + 40) * 4 + 4],
             &[230, 40, 10, 255]
         );
+    }
+}
+
+#[cfg(test)]
+mod zoom_audio_tests {
+    use super::*;
+    use crate::recording::{gif_export, trim, zoom};
+
+    // A stereo 500 Hz tone with a 3:1 left/right amplitude ratio, plus a red
+    // desktop whose far-right quarter is blue. Both signals can be measured
+    // again after the actual AAC and H.264 codecs have run.
+    unsafe fn source(path: &Path) -> windows::core::Result<()> {
+        let u: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let writer = MFCreateSinkWriterFromURL(PCWSTR(u.as_ptr()), None, None)?;
+        let video = video::video_type(&MFVideoFormat_H264, 160, 120, 10)?;
+        video.SetUINT32(&MF_MT_AVG_BITRATE, 500_000)?;
+        let vs = writer.AddStream(&video)?;
+        let nv12 = video::video_type(&MFVideoFormat_NV12, 160, 120, 10)?;
+        nv12.SetUINT32(&MF_MT_DEFAULT_STRIDE, 160)?;
+        writer.SetInputMediaType(vs, &nv12, None)?;
+        let audio = audio::audio_type(true)?;
+        let aid = writer.AddStream(&audio)?;
+        writer.SetInputMediaType(aid, &audio::audio_type(false)?, None)?;
+        writer.BeginWriting()?;
+        let mut screen = Frame {
+            x: 0,
+            y: 0,
+            width: 160,
+            height: 120,
+            bgra: [10, 20, 225, 255].repeat(160 * 120),
+        };
+        for y in 0..120 {
+            for x in 106..160 {
+                screen.bgra[(y * 160 + x) * 4..(y * 160 + x) * 4 + 4]
+                    .copy_from_slice(&[225, 20, 10, 255]);
+            }
+        }
+        let mut video_bytes = vec![0; 160 * 120 * 3 / 2];
+        video::bgra_to_nv12(&screen, &mut video_bytes);
+        for i in 0..12 {
+            write_sample(&writer, vs, &video_bytes, i * 1_000_000, 1_000_000)?;
+            let mut pcm = Vec::with_capacity(4800 * 4);
+            for j in 0..4800 {
+                let phase = (i * 4800 + j) as f64 * std::f64::consts::TAU * 500. / 48000.;
+                pcm.extend_from_slice(&((phase.sin() * 12000.) as i16).to_le_bytes());
+                pcm.extend_from_slice(&((phase.sin() * 4000.) as i16).to_le_bytes());
+            }
+            write_sample(&writer, aid, &pcm, i * 1_000_000, 1_000_000)?;
+        }
+        writer.Finalize()
+    }
+
+    unsafe fn channel_levels(path: &Path) -> windows::core::Result<(f64, f64)> {
+        let url: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let reader = MFCreateSourceReaderFromURL(PCWSTR(url.as_ptr()), None)?;
+        let id = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+        reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+        reader.SetStreamSelection(id, true)?;
+        reader.SetCurrentMediaType(id, None, &audio::audio_type(false)?)?;
+        let (mut left, mut right, mut count) = (0., 0., 0usize);
+        loop {
+            let (mut flags, mut sample, mut stamp) = (0, None, 0);
+            reader.ReadSample(
+                id,
+                0,
+                None,
+                Some(&mut flags),
+                Some(&mut stamp),
+                Some(&mut sample),
+            )?;
+            if let Some(s) = sample.filter(|_| (2_000_000..8_000_000).contains(&stamp)) {
+                for p in sample_bytes(&s)?.chunks_exact(4) {
+                    left += f64::from(i16::from_le_bytes([p[0], p[1]])).powi(2);
+                    right += f64::from(i16::from_le_bytes([p[2], p[3]])).powi(2);
+                    count += 1;
+                }
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+        }
+        assert!(count > 10000);
+        Ok(((left / count as f64).sqrt(), (right / count as f64).sqrt()))
+    }
+
+    #[test]
+    fn exported_mp4_and_gif_zoom_into_the_chosen_focus_and_aac_reflects_the_mono_gain() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("input.mp4");
+        let mp4 = dir.path().join("out.mp4");
+        let gif = dir.path().join("out.gif");
+        let _mf = video::Foundation::start().unwrap();
+        unsafe {
+            source(&original).unwrap();
+        }
+        let split = unsafe { channel_levels(&original) }.unwrap();
+        assert!(split.0 / split.1 > 2.5);
+        let shot = zoom::manual(0.6, 1.2, &[], 2.0, 0.80, 0.5).unwrap();
+        let edit = trim::Edit {
+            start: 0.,
+            end: 1.2,
+            marks: vec![],
+            style: Style {
+                shots: vec![shot],
+                audio: AudioEdits {
+                    volume: 50,
+                    mono: true,
+                    mute: false,
+                },
+                ..Default::default()
+            },
+        };
+        std::fs::File::create(&mp4).unwrap();
+        trim::export(
+            &original,
+            &mp4,
+            false,
+            trim::info(&original, false).unwrap(),
+            &edit,
+        )
+        .unwrap();
+        gif_export::convert(&original, &gif, 10, 160, &edit).unwrap();
+        for (path, is_gif) in [(&mp4, false), (&gif, true)] {
+            let info = trim::info(path, is_gif).unwrap();
+            let center = |sec| {
+                let frame = trim::thumbnail(path, is_gif, sec, info).unwrap();
+                let p = (60 * 160 + 80) * 4;
+                [frame.bgra[p], frame.bgra[p + 2]]
+            };
+            let before = center(0.0);
+            assert!(before[1] > 160 && before[0] < 90, "{before:?}");
+            let zoomed = center(0.6);
+            assert!(zoomed[0] > 160 && zoomed[1] < 90, "{zoomed:?}");
+        }
+        let out = unsafe { channel_levels(&mp4) }.unwrap();
+        let expected = (split.0 + split.1) * 0.25;
+        assert!(
+            (out.0 - expected).abs() < expected * 0.18,
+            "{out:?} expected {expected}"
+        );
+        assert!((out.1 - out.0).abs() < out.0 * 0.03, "{out:?}");
+    }
+
+    #[test]
+    fn mono_gain_clips_safely_and_mute_is_silent() {
+        let mut pcm = [30000i16, 10000, -30000, -10000]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        AudioEdits {
+            volume: 200,
+            mono: true,
+            mute: false,
+        }
+        .apply(&mut pcm);
+        let samples: Vec<_> = pcm
+            .chunks_exact(2)
+            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        assert_eq!(samples, [i16::MAX, i16::MAX, i16::MIN, i16::MIN]);
+        AudioEdits {
+            volume: 100,
+            mono: false,
+            mute: true,
+        }
+        .apply(&mut pcm);
+        assert!(pcm.iter().all(|&v| v == 0));
     }
 }

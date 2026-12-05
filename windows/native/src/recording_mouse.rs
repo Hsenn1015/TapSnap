@@ -1,4 +1,6 @@
-use crate::pixels::Frame;
+use crate::pixels::{Frame, Rect};
+#[path = "recording_keys.rs"]
+mod keys;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::*;
@@ -7,6 +9,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 #[derive(Clone, Copy)]
 pub struct Options {
     pub clicks: bool,
+    pub keys: bool,
     pub scrolls: bool,
     pub scale: f64,
     pub colors: ([u8; 3], [u8; 3]),
@@ -21,6 +24,7 @@ impl Options {
             _ => ([56, 189, 248], [244, 114, 182]),
         };
         Self {
+            keys: data["RecordShowKeys"].as_bool().unwrap_or(false),
             clicks: data["RecordShowClicks"].as_bool().unwrap_or(false),
             scrolls: data["RecordShowScrolls"].as_bool().unwrap_or(false),
             scale: data["RecordEffectScale"]
@@ -48,6 +52,8 @@ pub(super) struct Mouse {
     options: Options,
     active: Vec<Pulse>,
     registered: bool,
+    pub(super) clicks: Vec<super::zoom::Click>,
+    caption: keys::Caption,
 }
 impl Mouse {
     pub(super) fn start(hwnd: HWND, options: Options) -> Result<Self, String> {
@@ -55,24 +61,23 @@ impl Mouse {
             options,
             active: Vec::new(),
             registered: false,
+            clicks: vec![],
+            caption: keys::Caption::default(),
         };
-        if options.clicks || options.scrolls {
-            let device = RAWINPUTDEVICE {
-                usUsagePage: 1,
-                usUsage: 2,
-                dwFlags: RIDEV_INPUTSINK,
-                hwndTarget: hwnd,
-            };
-            if unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) }
-                == 0
-            {
-                return Err(std::io::Error::last_os_error().to_string());
-            }
-            mouse.registered = true;
+        let device = RAWINPUTDEVICE {
+            usUsagePage: 1,
+            usUsage: 2,
+            dwFlags: RIDEV_INPUTSINK,
+            hwndTarget: hwnd,
+        };
+        mouse.registered =
+            unsafe { RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0;
+        if !mouse.registered && (options.clicks || options.scrolls) {
+            return Err(std::io::Error::last_os_error().to_string());
         }
         Ok(mouse)
     }
-    pub(super) fn receive(&mut self, event: &MSG, accept: bool) {
+    pub(super) fn receive(&mut self, event: &MSG, accept: bool, rect: Rect, at: f64) {
         if !self.registered || !accept || event.message != WM_INPUT {
             return;
         }
@@ -92,6 +97,17 @@ impl Mouse {
             }
             let buttons = raw.data.mouse.Anonymous.Anonymous;
             let flags = u32::from(buttons.usButtonFlags);
+            let (x, y) = (event.pt.x, event.pt.y);
+            if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
+                return;
+            }
+            if flags & (RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_DOWN) != 0 {
+                self.clicks.push(super::zoom::Click {
+                    at,
+                    x: f64::from(x - rect.left) / f64::from(rect.right - rect.left),
+                    y: f64::from(y - rect.top) / f64::from(rect.bottom - rect.top),
+                });
+            }
             let gesture = if self.options.clicks && flags & RI_MOUSE_LEFT_BUTTON_DOWN != 0 {
                 Gesture::Left
             } else if self.options.clicks && flags & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
@@ -117,6 +133,8 @@ impl Mouse {
         }
     }
     pub(super) fn paint(&mut self, frame: &mut Frame) {
+        self.caption
+            .paint(frame, self.options.keys, self.options.scale);
         self.active
             .retain(|p| p.at.elapsed() < Duration::from_millis(620));
         for p in &self.active {

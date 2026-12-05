@@ -440,7 +440,7 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
         let mut unstyled = edit.clone();
         unstyled.style = Default::default();
         export(src, &raw, false, info, &unstyled)?;
-        return super::studio::transcode(&raw, dest, edit.style, info.fps);
+        return super::studio::transcode(&raw, dest, &edit.style, info.fps, edit.start);
     }
     if !edit.style.edited()
         && edit.marks.is_empty()
@@ -585,6 +585,14 @@ fn export_gif(src: &Path, dest: &Path, edit: &Edit) -> Result<(), String> {
                 .flat_map(|m| m.gif_span())
                 .filter(|&tick| left < tick && tick < right),
         );
+        for shot in &edit.style.shots {
+            let a = left.max((shot.start * 100.).round() as u64);
+            let b = right.min((shot.end * 100.).round() as u64);
+            if a < b {
+                boundaries.extend((a..b).step_by(5));
+                boundaries.push(b);
+            }
+        }
         boundaries.sort_unstable();
         boundaries.dedup();
         for span in boundaries.windows(2) {
@@ -602,6 +610,14 @@ fn export_gif(src: &Path, dest: &Path, edit: &Edit) -> Result<(), String> {
                     false,
                 );
             }
+            super::zoom::render(
+                &mut pixels,
+                u32::from(frame.width),
+                u32::from(frame.height),
+                &edit.style.shots,
+                span[0] as f64 / 100.0,
+                edit.style.easing,
+            );
             super::studio::backdrop(
                 &mut pixels,
                 u32::from(frame.width),

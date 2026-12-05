@@ -35,6 +35,11 @@ const KIND: usize = 112;
 const TEXT_ID: usize = 203;
 const TEXT_CHANGED: usize = 113;
 const THEME: usize = 114;
+const AUTO_ZOOM: usize = 115;
+const ADD_ZOOM: usize = 116;
+const SET_FOCUS: usize = 117;
+const UNDO_ZOOM: usize = 118;
+const EASING: usize = 119;
 const MASK_FROM: usize = 201;
 const MASK_TO: usize = 202;
 
@@ -48,6 +53,8 @@ struct Review {
     ink: std::cell::RefCell<Option<std::sync::Arc<Frame>>>,
     text: String,
     displayed: f64,
+    picking_focus: bool,
+    focus: (f64, f64),
     kind: trim::Kind,
     marks: Vec<trim::Mark>,
     rendered: bool,
@@ -257,6 +264,15 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             let r = state.viewport();
             if r.left <= x && x < r.right && r.top <= y && y < r.bottom {
                 let point = state.image_point(x, y);
+                if state.picking_focus {
+                    state.focus = (
+                        f64::from(point.0) / f64::from(state.info.width),
+                        f64::from(point.1) / f64::from(state.info.height),
+                    );
+                    state.picking_focus = false;
+                    state.command = SET_FOCUS;
+                    return 0;
+                }
                 state.anchor = Some(point);
                 state.points.clear();
                 state.points.push(point);
@@ -412,7 +428,12 @@ impl Playback {
     }
 }
 
-pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
+pub fn show(
+    src: &Path,
+    dest: &Path,
+    gif: bool,
+    clicks: &[super::zoom::Click],
+) -> Result<(), String> {
     let info = trim::info(src, gif)?;
     let first = trim::thumbnail(src, gif, 0.0, info)?;
     let mut state = Box::new(Review {
@@ -425,6 +446,8 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         ink: Default::default(),
         text: "标注".into(),
         displayed: 0.0,
+        picking_focus: false,
+        focus: (0.5, 0.5),
         command: 0,
         kind: trim::Kind::Redact,
         marks: Vec::new(),
@@ -451,7 +474,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             738,
-            if gif { 550 } else { 590 },
+            if gif { 590 } else { 623 },
             null_mut(),
             null_mut(),
             registration.hInstance,
@@ -523,7 +546,38 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         let speed = edit("1", 93, studio_row, 0)?;
         button("无背景", 180, studio_row, 142, THEME)?;
         let mut backdrop = super::studio::Backdrop::None;
-        let bottom = studio_row + 33;
+        let checkbox = |name: &str, x, y, w, id| {
+            child(
+                window,
+                w!("BUTTON"),
+                name,
+                x,
+                y,
+                w,
+                id,
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            )
+        };
+        let audio = if gif {
+            None
+        } else {
+            label("音量 %", 330, studio_row + 3, 65)?;
+            let volume = edit("100", 398, studio_row, 0)?;
+            let mono = checkbox("单声道", 478, studio_row, 100, 0)?;
+            let mute = checkbox("静音", 588, studio_row, 86, 0)?;
+            Some((volume, mono, mute))
+        };
+        let zrow = studio_row + 31;
+        label("镜头倍率", 8, zrow + 3, 82)?;
+        let scale = edit("1.5", 93, zrow, 0)?;
+        let auto = checkbox("自动聚焦", 171, zrow, 109, AUTO_ZOOM)?;
+        button("选手动焦点", 284, zrow, 113, ADD_ZOOM)?;
+        button("撤销镜头", 401, zrow, 99, UNDO_ZOOM)?;
+        let curve = button("电影缓动", 506, zrow, 113, EASING)?;
+        let mut easing = super::zoom::Easing::Cinema;
+        let mut shots = Vec::<super::zoom::Shot>::new();
+        let mut auto_shots = Vec::<super::zoom::Shot>::new();
+        let bottom = zrow + 33;
         let status = label("", 8, bottom + 3, 350)?;
         button("保存", 371, bottom, 96, SAVE)?;
         button("保存并复制", 473, bottom, 121, COPY)?;
@@ -562,6 +616,64 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                             number(mask_to).unwrap_or(0.0),
                         );
                         InvalidateRect(window, null(), 0);
+                    }
+                    AUTO_ZOOM | ADD_ZOOM | SET_FOCUS | UNDO_ZOOM | EASING => {
+                        let amount = number(scale)?;
+                        if !(1.15..=2.6).contains(&amount) {
+                            return Err("镜头倍率范围为 1.15 至 2.6。".into());
+                        }
+                        match cmd {
+                            AUTO_ZOOM => {
+                                auto_shots = if SendMessageW(auto, BM_GETCHECK, 0, 0) == 1 {
+                                    super::zoom::automatic(clicks, info.seconds, amount)
+                                } else {
+                                    Vec::new()
+                                };
+                                if auto_shots.is_empty()
+                                    && SendMessageW(auto, BM_GETCHECK, 0, 0) == 1
+                                {
+                                    SetWindowTextW(status, w!("当前录屏没有可聚焦的点击。"));
+                                    return Ok(false);
+                                }
+                            }
+                            ADD_ZOOM => {
+                                state.picking_focus = true;
+                                SetWindowTextW(status, w!("请点选画面上的镜头焦点。"));
+                                return Ok(false);
+                            }
+                            SET_FOCUS => {
+                                let at = number(seek)?;
+                                if !at.is_finite() {
+                                    return Err("请输入有效的镜头时间。".into());
+                                }
+                                shots.push(super::zoom::manual(
+                                    at,
+                                    info.seconds,
+                                    &shots,
+                                    amount,
+                                    state.focus.0,
+                                    state.focus.1,
+                                )?);
+                            }
+                            UNDO_ZOOM => {
+                                state.picking_focus = false;
+                                shots.pop();
+                            }
+                            EASING => {
+                                easing = easing.next();
+                                SetWindowTextW(curve, wide(easing.label()).as_ptr());
+                            }
+                            _ => {}
+                        }
+                        SetWindowTextW(
+                            status,
+                            wide(&format!(
+                                "{} 个自动镜头，{} 个手动镜头",
+                                auto_shots.len(),
+                                shots.len()
+                            ))
+                            .as_ptr(),
+                        );
                     }
                     THEME => {
                         backdrop = backdrop.next();
@@ -653,6 +765,27 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         let choice = trim::Edit {
                             style: super::studio::Style {
                                 speed: number(speed)?,
+                                easing,
+                                shots: {
+                                    let mut all = shots.clone();
+                                    all.extend(auto_shots.iter().copied().filter(|a| {
+                                        !shots.iter().any(|m| m.start < a.end && a.start < m.end)
+                                    }));
+                                    all
+                                },
+                                audio: if let Some((volume, mono, mute)) = audio {
+                                    let v = number(volume)?;
+                                    if !(0.0..=200.0).contains(&v) || v.fract() != 0. {
+                                        return Err("音量应为 0 至 200 的整数百分比。".into());
+                                    }
+                                    super::studio::AudioEdits {
+                                        volume: v as u16,
+                                        mono: SendMessageW(mono, BM_GETCHECK, 0, 0) == 1,
+                                        mute: SendMessageW(mute, BM_GETCHECK, 0, 0) == 1,
+                                    }
+                                } else {
+                                    Default::default()
+                                },
                                 backdrop,
                             },
                             start: number(from)?,
