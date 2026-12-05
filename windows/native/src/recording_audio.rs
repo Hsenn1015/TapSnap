@@ -15,6 +15,8 @@ pub(super) enum Mode {
     System,
     Microphone,
     Both,
+    #[cfg(test)]
+    SilentAudioTrack,
 }
 
 struct Packet {
@@ -37,7 +39,8 @@ impl Drop for Source {
 }
 
 impl Source {
-    unsafe fn open(devices: &IMMDeviceEnumerator, loopback: bool) -> windows::core::Result<Self> {
+    unsafe fn open(loopback: bool) -> windows::core::Result<Self> {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let device =
             devices.GetDefaultAudioEndpoint(if loopback { eRender } else { eCapture }, eConsole)?;
         let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
@@ -142,13 +145,12 @@ impl Track {
         if mode == Mode::Silent {
             return Ok(None);
         }
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let mut sources = Vec::new();
         if matches!(mode, Mode::System | Mode::Both) {
-            sources.push(Source::open(&devices, true)?);
+            sources.push(Source::open(true)?);
         }
         if matches!(mode, Mode::Microphone | Mode::Both) {
-            sources.push(Source::open(&devices, false)?);
+            sources.push(Source::open(false)?);
         }
         let output = audio_type(true)?;
         let stream = writer.AddStream(&output)?;

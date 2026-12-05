@@ -26,12 +26,17 @@ const RESET: usize = 104;
 const SAVE: usize = 105;
 const COPY: usize = 106;
 const CANCEL: usize = 107;
+const REFRESH_MASK: usize = 108;
+const MASK_FROM: usize = 201;
+const MASK_TO: usize = 202;
 
 struct Review {
     info: trim::Info,
     frame: Frame,
     anchor: Option<(i32, i32)>,
     mask: Option<Rect>,
+    mask_time: (f64, f64),
+    displayed: f64,
     command: usize,
 }
 
@@ -115,7 +120,10 @@ impl Review {
             DIB_RGB_COLORS,
             SRCCOPY,
         );
-        if let Some(rect) = self.mask {
+        if let Some(rect) = self.mask.filter(|_| {
+            self.anchor.is_some()
+                || self.mask_time.0 <= self.displayed && self.displayed < self.mask_time.1
+        }) {
             let project = |value, origin, display: i32, pixels: u32| {
                 origin + (i64::from(value) * i64::from(display) / i64::from(pixels)) as i32
             };
@@ -173,6 +181,12 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_COMMAND if wp >> 16 == BN_CLICKED as usize => {
             state.command = wp & 0xffff;
+            0
+        }
+        WM_COMMAND
+            if wp >> 16 == EN_CHANGE as usize && matches!(wp & 0xffff, MASK_FROM | MASK_TO) =>
+        {
+            state.command = REFRESH_MASK;
             0
         }
         WM_CLOSE => {
@@ -300,6 +314,8 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         frame: first,
         anchor: None,
         mask: None,
+        mask_time: (0.0, info.seconds),
+        displayed: 0.0,
         command: 0,
     });
     unsafe {
@@ -333,8 +349,8 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             return Err(std::io::Error::last_os_error().to_string());
         }
         let _window = ReviewWindow(window);
-        let label = |text, x, y, width| child(window, w!("STATIC"), text, x, y, width, 0, 0);
-        let edit = |text, x, y| {
+        let label = |text: &str, x, y, width| child(window, w!("STATIC"), text, x, y, width, 0, 0);
+        let edit = |text: &str, x, y, id| {
             child(
                 window,
                 w!("EDIT"),
@@ -342,27 +358,28 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                 x,
                 y,
                 72,
-                0,
+                id,
                 WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
             )
         };
-        let button =
-            |text, x, y, width, id| child(window, w!("BUTTON"), text, x, y, width, id, WS_TABSTOP);
+        let button = |text: &str, x, y, width, id| {
+            child(window, w!("BUTTON"), text, x, y, width, id, WS_TABSTOP)
+        };
         label("预览秒数", 8, 320, 75)?;
-        let seek = edit("0", 87, 316)?;
+        let seek = edit("0", 87, 316, 0)?;
         button("查看", 163, 316, 65, SEEK)?;
         button("上一帧", 232, 316, 76, PREV)?;
         button("下一帧", 312, 316, 76, NEXT)?;
         button("播放原片", 392, 316, 98, PLAY)?;
         label(&format!("共 {:.3} 秒", info.seconds), 506, 320, 155)?;
         label("保留时间（秒）", 8, 351, 130)?;
-        let from = edit("0", 145, 347)?;
-        let to = edit(&format!("{:.3}", info.seconds), 224, 347)?;
+        let from = edit("0", 145, 347, 0)?;
+        let to = edit(&format!("{:.3}", info.seconds), 224, 347, 0)?;
         label("打码时间（秒）", 308, 351, 135)?;
-        let mask_from = edit("0", 450, 347)?;
-        let mask_to = edit(&format!("{:.3}", info.seconds), 528, 347)?;
+        let mask_from = edit("0", 450, 347, MASK_FROM)?;
+        let mask_to = edit(&format!("{:.3}", info.seconds), 528, 347, MASK_TO)?;
         button("清除打码", 607, 347, 99, RESET)?;
-        label("在画面中拖出矩形即可打码。", 8, 386, 340)?;
+        label("拖动框选打码区域，重新框选可替换。", 8, 386, 340)?;
         button("保存", 371, 397, 96, SAVE)?;
         button("保存并复制", 473, 397, 121, COPY)?;
         button("取消", 600, 397, 104, CANCEL)?;
@@ -384,6 +401,13 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             let action = (|| -> Result<bool, String> {
                 match cmd {
                     CANCEL => return Ok(true),
+                    REFRESH_MASK => {
+                        state.mask_time = (
+                            number(mask_from).unwrap_or(f64::INFINITY),
+                            number(mask_to).unwrap_or(0.0),
+                        );
+                        InvalidateRect(window, null(), 0);
+                    }
                     RESET => {
                         state.mask = None;
                         InvalidateRect(window, null(), 0);
@@ -434,6 +458,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         }
                         let sec = (entered + delta).clamp(0.0, (info.seconds - 0.001).max(0.0));
                         state.frame = trim::thumbnail(src, gif, sec, info)?;
+                        state.displayed = sec;
                         SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
                         InvalidateRect(window, null(), 0);
                     }
@@ -444,6 +469,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                             gif_play = None;
                         } else if let Some(frame) = playback.advance_to(sec)? {
                             state.frame = frame;
+                            state.displayed = sec;
                             SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
                             InvalidateRect(window, null(), 0);
                         }

@@ -1,7 +1,6 @@
 use crate::pixels::{Frame, Rect};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{Error, HSTRING};
 use windows::Foundation::TimeSpan;
@@ -61,8 +60,7 @@ fn ticks(seconds: f64) -> TimeSpan {
 }
 
 fn system_file(path: &Path) -> windows::core::Result<StorageFile> {
-    let wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
-    StorageFile::GetFileFromPathAsync(&HSTRING::from_wide(&wide))?.get()
+    StorageFile::GetFileFromPathAsync(&HSTRING::from(path))?.get()
 }
 
 fn mp4_clip(path: &Path) -> windows::core::Result<MediaClip> {
@@ -338,7 +336,12 @@ mod tests {
     }
 
     fn source(path: &Path, gif: bool) {
-        let mut encoder = Encoder::new(path, 64, 64, gif, Mode::Silent).unwrap();
+        let mode = if gif {
+            Mode::Silent
+        } else {
+            Mode::SilentAudioTrack
+        };
+        let mut encoder = Encoder::new(path, 64, 64, gif, mode).unwrap();
         for i in 0..10 {
             encoder
                 .push(
@@ -399,6 +402,12 @@ mod tests {
         };
         export(&src, &dst, false, info(&src, false).unwrap(), edit).unwrap();
         let output = info(&dst, false).unwrap();
+        assert_eq!(
+            crate::capture::imaging_worker(|| mp4_clip(&dst)?.EmbeddedAudioTracks()?.Size())
+                .unwrap(),
+            1,
+            "a trimmed recording must retain its AAC track, including silence"
+        );
         assert_eq!((output.width, output.height), (64, 64));
         assert!((output.seconds - 0.6).abs() <= 0.12);
         let frame = thumbnail(&dst, false, 0.3, output).unwrap();

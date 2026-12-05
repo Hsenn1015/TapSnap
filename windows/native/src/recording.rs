@@ -229,7 +229,18 @@ fn record(
         unsafe {
             ShowWindow(controls.0, SW_HIDE);
         }
-        return review::show(&staging, path, gif);
+        return match review::show(&staging, path, gif) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let original = staging
+                    .keep()
+                    .map_err(|e| format!("{error}；保留录屏临时文件失败：{e}"))?;
+                Err(format!(
+                    "{error}\n录制的原文件已保留在 {}。",
+                    original.display()
+                ))
+            }
+        };
     }
     staging
         .persist(path)
