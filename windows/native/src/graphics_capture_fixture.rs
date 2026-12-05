@@ -332,14 +332,15 @@ pub(super) fn verify() -> Result<(), String> {
             let handles = windows(d.visible)?;
             Ok((d, handles))
         });
-        let (desktop, (white, black)) = match configured {
+        let (_desktop, (white, black)) = match configured {
             Ok(v) => v,
             Err(e) => {
                 let _ = tx.send(Err(e));
                 return;
             }
         };
-        let _ = tx.send(Ok((white as usize, black as usize, desktop.label.clone())));
+        let actual = desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+        let _ = tx.send(Ok((white as usize, black as usize, actual)));
         let mut msg = mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
@@ -354,9 +355,10 @@ pub(super) fn verify() -> Result<(), String> {
     let (white, black) = (white as HWND, black as HWND);
     let result = (|| -> Result<(), String> {
         unsafe {
-            if input != fixture_desktop {
+            let observer = desktop_name(GetThreadDesktop(GetCurrentThreadId()));
+            if observer != fixture_desktop {
                 return Err(format!(
-                    "Observer desktop {input} differs from fixture desktop {fixture_desktop}"
+                    "Observer desktop {observer} differs from fixture desktop {fixture_desktop} ({input})"
                 ));
             }
             let (outer, visible) = window_bounds(white)?;
