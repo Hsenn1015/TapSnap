@@ -1,4 +1,4 @@
-use super::gif_export::{rgba_frame, sample_bytes};
+use super::gif_export::{rgba_frame, sample_bytes, sample_nv12};
 use super::{audio, video};
 use crate::pixels::Frame;
 use std::os::windows::ffi::OsStrExt;
@@ -183,8 +183,8 @@ pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), S
                     return Err(Error::new(E_FAIL, "读取成片失败。"));
                 }
                 if let Some(sample) = sample {
-                    let bytes = sample_bytes(&sample)?;
                     if index == video_index {
+                        let bytes = sample_nv12(&reader, index, &sample, w, h)?;
                         let length = w as usize * h as usize * 3 / 2;
                         let encoded = if style.backdrop == Backdrop::None && bytes.len() == length {
                             bytes
@@ -219,6 +219,7 @@ pub fn transcode(src: &Path, dst: &Path, style: Style, fps: u32) -> Result<(), S
                             remap(stamp + duration) - remap(stamp),
                         )?;
                     } else if let Some((_, id)) = sound.filter(|(stream, _)| *stream == index) {
+                        let bytes = sample_bytes(&sample)?;
                         let source_start =
                             ((stamp as f64) * 48_000.0 / 10_000_000.0).round() as i64;
                         let source_end = source_start + (bytes.len() / 4) as i64;

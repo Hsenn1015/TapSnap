@@ -44,6 +44,7 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo +stable build --locked --release --target ${{ matrix.target }}
       - name: Verify desktop workflow and package
+        id: package
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           $exe = (Resolve-Path "target/${{ matrix.target }}/release/TapSnap.exe").Path
@@ -61,6 +62,7 @@ jobs:
           $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
           if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent uninstall failed.' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
           name: TapSnap-Rust-windows-${{ matrix.arch }}
           path: |
@@ -94,6 +96,7 @@ jobs:
 
   packaged-ocr:
     needs: [windows, optional-ocr]
+    if: ${{ !cancelled() && needs.optional-ocr.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:

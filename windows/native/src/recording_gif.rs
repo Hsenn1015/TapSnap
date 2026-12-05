@@ -31,6 +31,109 @@ pub(super) unsafe fn sample_bytes(sample: &IMFSample) -> windows::core::Result<V
     Ok(bytes)
 }
 
+// NV12 stores all padded Y rows before the UV plane. A 160x120 H.264 picture
+// can decode to a 160x128 surface, also with its own (driver-dependent) pitch.
+fn unpack_nv12(
+    data: &[u8],
+    pitch: usize,
+    coded_height: usize,
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, String> {
+    let minimum = width.next_multiple_of(2);
+    if width == 0 || height == 0 || height > coded_height || pitch < minimum {
+        return Err(format!(
+            "NV12 尺寸无效：可见 {width}×{height}，编码高 {coded_height}，行跨度 {pitch}。"
+        ));
+    }
+    let packed_rows = coded_height
+        .checked_add(coded_height.div_ceil(2))
+        .ok_or("NV12 尺寸过大。")?;
+    let mut plane_rows = coded_height;
+    // Some decoders expose the display height even though the allocated luma
+    // plane has extra macroblock rows. The locked 2D extent describes both planes.
+    if data.len() % pitch == 0 {
+        let rows = data.len() / pitch;
+        if rows > packed_rows && rows % 3 == 0 {
+            plane_rows = rows / 3 * 2;
+        }
+    }
+    let uv = pitch.checked_mul(plane_rows).ok_or("NV12 尺寸过大。")?;
+    let needed = uv
+        .checked_add(
+            pitch
+                .checked_mul(height.div_ceil(2) - 1)
+                .ok_or("NV12 尺寸过大。")?,
+        )
+        .and_then(|n| n.checked_add(minimum))
+        .ok_or("NV12 尺寸过大。")?;
+    if needed > data.len() {
+        return Err(format!("NV12 表面不完整：{width}×{height}，编码高 {coded_height}，行跨度 {pitch}，实际 {} 字节。",data.len()));
+    }
+    let mut output = Vec::with_capacity(minimum * (height + height.div_ceil(2)));
+    for row in 0..height {
+        output.extend_from_slice(&data[row * pitch..row * pitch + minimum]);
+    }
+    for row in 0..height.div_ceil(2) {
+        let begin = uv + row * pitch;
+        output.extend_from_slice(&data[begin..begin + minimum]);
+    }
+    Ok(output)
+}
+
+pub(super) unsafe fn sample_nv12(
+    reader: &IMFSourceReader,
+    stream: u32,
+    sample: &IMFSample,
+    width: u32,
+    height: u32,
+) -> windows::core::Result<Vec<u8>> {
+    let media = reader.GetCurrentMediaType(stream)?;
+    let size = media.GetUINT64(&MF_MT_FRAME_SIZE)?;
+    let (coded_width, coded_height) = ((size >> 32) as u32 as usize, (size as u32) as usize);
+    let (w, h) = (width as usize, height as usize);
+    let unpack = |data: &[u8], pitch: usize| {
+        unpack_nv12(data, pitch, coded_height, w, h).map_err(|e| Error::new(E_INVALIDARG, e))
+    };
+    let buffer = sample.ConvertToContiguousBuffer()?;
+    if let Ok(surface) = buffer.cast::<IMF2DBuffer2>() {
+        let (mut scan, mut base, mut pitch, mut length) =
+            (std::ptr::null_mut(), std::ptr::null_mut(), 0, 0);
+        if surface
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut scan,
+                &mut pitch,
+                &mut base,
+                &mut length,
+            )
+            .is_ok()
+        {
+            let offset = (scan as usize).checked_sub(base as usize);
+            let result =
+                if !base.is_null() && pitch > 0 && offset.is_some_and(|n| n < length as usize) {
+                    let bytes = std::slice::from_raw_parts(base, length as usize);
+                    unpack(&bytes[offset.unwrap()..], pitch as usize)
+                } else {
+                    Err(Error::new(E_INVALIDARG, "解码器的视频表面无效。"))
+                };
+            surface.Unlock2D()?;
+            return result;
+        }
+    }
+    let bytes = sample_bytes(sample)?;
+    let reported = media
+        .GetUINT32(&MF_MT_DEFAULT_STRIDE)
+        .ok()
+        .and_then(|n| usize::try_from(n as i32).ok());
+    let stride = if buffer.cast::<IMF2DBuffer>().is_ok() {
+        coded_width
+    } else {
+        reported.unwrap_or(coded_width)
+    };
+    unpack(&bytes, stride)
+}
+
 pub(super) fn rgba_frame(
     nv12: &[u8],
     width: usize,
@@ -202,7 +305,8 @@ pub fn convert(
                     .as_ref()
                     .is_none_or(|(last, _)| stamp - last >= min_interval)
             {
-                let bytes = unsafe { sample_bytes(&sample) }.map_err(|e| e.to_string())?;
+                let bytes = unsafe { sample_nv12(&reader, stream, &sample, width, height) }
+                    .map_err(|e| e.to_string())?;
                 let rgb = rgba_frame(&bytes, width as usize, height as usize, w, h)?;
                 if let Some((prev, image)) = pending.replace((stamp, rgb)) {
                     advance(prev, stamp, &image)?;
@@ -230,6 +334,31 @@ mod tests {
     use crate::pixels::Frame;
     use crate::recording::{audio::Mode, video::Encoder};
     use std::time::Duration;
+
+    #[test]
+    fn padded_decoder_height_and_pitch_do_not_move_the_chroma_plane() {
+        let (w, h, pitch, coded_height) = (160, 120, 192, 128);
+        let mut input = vec![7; pitch * coded_height * 3 / 2];
+        for row in 0..h {
+            input[row * pitch..row * pitch + w].fill(82);
+        }
+        for row in 0..h / 2 {
+            for pair in input[pitch * (coded_height + row)..pitch * (coded_height + row) + w]
+                .chunks_exact_mut(2)
+            {
+                pair.copy_from_slice(&[90, 240]);
+            }
+        }
+        for reported_height in [h, coded_height] {
+            let bytes = unpack_nv12(&input, pitch, reported_height, w, h).unwrap();
+            assert_eq!(bytes.len(), w * h * 3 / 2);
+            let pixels = rgba_frame(&bytes, w, h, 160, 120).unwrap();
+            assert!(pixels
+                .chunks_exact(4)
+                .all(|p| p[0] > 250 && p[1] < 4 && p[2] < 4));
+        }
+        assert!(unpack_nv12(&input[..pitch * 64], pitch, h, w, h).is_err());
+    }
 
     #[test]
     fn decodes_mp4_to_resized_gif_with_the_selected_rate_and_color() {
