@@ -484,98 +484,108 @@ pub(super) unsafe fn confirm(
         return Err("当前确认设置已关闭保存和复制，请点工具栏的“复制”或“保存”。".into());
     }
     if save {
-        let ext = preset
-            .and_then(|p| p.format.as_deref())
-            .or_else(|| root["SaveFormat"].as_str())
-            .unwrap_or("png")
-            .to_ascii_lowercase();
-        if !FORMATS.iter().any(|&s| !s.is_empty() && s == ext) {
-            return Err("预设图片格式无效。".into());
-        }
-        let folder = root["OutputFolder"]
-            .as_str()
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|s| PathBuf::from(s).join("Pictures").join("TapSnap"))
-            })
-            .ok_or("无法定位图片目录。")?;
-        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-        let mut now = mem::zeroed();
-        GetLocalTime(&mut now);
-        let time = format!(
-            "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-            now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
-        );
-        let mode = root["FileNamingMode"].as_str().unwrap_or("");
-        let prefix = safe_prefix(root["FileNamePrefix"].as_str().unwrap_or("TapSnap"));
-        let prefix = if prefix.is_empty() {
-            "TapSnap"
-        } else {
-            &prefix
-        };
-        let source = safe_prefix(source);
-        let base = match mode {
-            "TimestampOnly" => time,
-            "SourceAppTimestamp" if !source.is_empty() => format!("{source}_{time}"),
-            "SourceAppTimestamp" => time,
-            _ => format!("TapSnap_{time}"),
-        };
-        let mut seq = 0u64;
-        if mode == "CustomPrefixSequence" {
-            let needle = format!("{prefix}-");
-            for f in fs::read_dir(&folder).map_err(|e| e.to_string())?.flatten() {
-                let path = f.path();
-                if !path
-                    .extension()
-                    .and_then(|p| p.to_str())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(&ext))
-                {
-                    continue;
-                }
-                if let Some(v) = path
-                    .file_stem()
-                    .and_then(|p| p.to_str())
-                    .and_then(|s| s.strip_prefix(&needle))
-                    .and_then(|n| n.parse::<u64>().ok())
-                {
-                    seq = seq.max(v);
-                }
-            }
-        }
-        let mut attempt = 1u64;
-        loop {
-            let stem = if mode == "CustomPrefixSequence" {
-                let n = seq.checked_add(attempt).ok_or("截图序号已用尽。")?;
-                format!("{prefix}-{n:03}")
-            } else if attempt == 1 {
-                base.clone()
-            } else {
-                format!("{base}_{attempt}")
-            };
-            let target = folder.join(format!("{stem}.{ext}"));
-            match fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&target)
-            {
-                Ok(file) => {
-                    drop(file);
-                    if let Err(e) = crate::capture::save_image_to_path(frame, &target) {
-                        let _ = fs::remove_file(&target);
-                        return Err(e);
-                    }
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    attempt = attempt.checked_add(1).ok_or("截图命名冲突。")?
-                }
-                Err(e) => return Err(e.to_string()),
-            }
-        }
+        save_configured(frame, preset, source, &root)?;
     }
     if copy {
         crate::capture::copy_image(frame, owner)?;
     }
     Ok(true)
+}
+
+pub(super) unsafe fn save_configured(
+    frame: &Frame,
+    preset: Option<&Preset>,
+    source: &str,
+    root: &Value,
+) -> Result<(), String> {
+    let ext = preset
+        .and_then(|p| p.format.as_deref())
+        .or_else(|| root["SaveFormat"].as_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    if !FORMATS.iter().any(|&s| !s.is_empty() && s == ext) {
+        return Err("预设图片格式无效。".into());
+    }
+    let folder = root["OutputFolder"]
+        .as_str()
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(|s| PathBuf::from(s).join("Pictures").join("TapSnap"))
+        })
+        .ok_or("无法定位图片目录。")?;
+    fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    let mut now = mem::zeroed();
+    GetLocalTime(&mut now);
+    let time = format!(
+        "{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond
+    );
+    let mode = root["FileNamingMode"].as_str().unwrap_or("");
+    let prefix = safe_prefix(root["FileNamePrefix"].as_str().unwrap_or("TapSnap"));
+    let prefix = if prefix.is_empty() {
+        "TapSnap"
+    } else {
+        &prefix
+    };
+    let source = safe_prefix(source);
+    let base = match mode {
+        "TimestampOnly" => time,
+        "SourceAppTimestamp" if !source.is_empty() => format!("{source}_{time}"),
+        "SourceAppTimestamp" => time,
+        _ => format!("TapSnap_{time}"),
+    };
+    let mut seq = 0u64;
+    if mode == "CustomPrefixSequence" {
+        let needle = format!("{prefix}-");
+        for f in fs::read_dir(&folder).map_err(|e| e.to_string())?.flatten() {
+            let path = f.path();
+            if !path
+                .extension()
+                .and_then(|p| p.to_str())
+                .is_some_and(|p| p.eq_ignore_ascii_case(&ext))
+            {
+                continue;
+            }
+            if let Some(v) = path
+                .file_stem()
+                .and_then(|p| p.to_str())
+                .and_then(|s| s.strip_prefix(&needle))
+                .and_then(|n| n.parse::<u64>().ok())
+            {
+                seq = seq.max(v);
+            }
+        }
+    }
+    let mut attempt = 1u64;
+    loop {
+        let stem = if mode == "CustomPrefixSequence" {
+            let n = seq.checked_add(attempt).ok_or("截图序号已用尽。")?;
+            format!("{prefix}-{n:03}")
+        } else if attempt == 1 {
+            base.clone()
+        } else {
+            format!("{base}_{attempt}")
+        };
+        let target = folder.join(format!("{stem}.{ext}"));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&target)
+        {
+            Ok(file) => {
+                drop(file);
+                if let Err(e) = crate::capture::save_image_to_path(frame, &target) {
+                    let _ = fs::remove_file(&target);
+                    return Err(e);
+                }
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                attempt = attempt.checked_add(1).ok_or("截图命名冲突。")?
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(())
 }

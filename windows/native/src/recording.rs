@@ -208,8 +208,15 @@ fn record(
     };
     let _windows = crate::capture_windows::CaptureWindows::prepare();
     let mut mouse = mouse::Mouse::start(controls.0, prefs.mouse)?;
-    let capture_frame = |mouse: &mut mouse::Mouse| -> Result<_, String> {
-        let mut frame = snapshot_recording(rect, prefs.cursor)?;
+    let mut graphics = crate::graphics_capture::Capture::monitor(rect, prefs.cursor).ok();
+    let mut capture_frame = |mouse: &mut mouse::Mouse| -> Result<_, String> {
+        let mut frame = match graphics.as_mut().map(|g| g.frame()) {
+            Some(Ok(image)) => image,
+            _ => {
+                graphics = None;
+                snapshot_recording(rect, prefs.cursor)?
+            }
+        };
         if let Some(camera) = &camera {
             camera.draw(&mut frame);
         }

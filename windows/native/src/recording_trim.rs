@@ -713,6 +713,58 @@ mod tests {
     }
 
     #[test]
+    fn mp4_preserves_both_transparent_ink_and_underlying_screen_pixels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.mp4");
+        let dst = tmp.path().join("outlined.mp4");
+        source(&src, false);
+        File::create(&dst).unwrap();
+        let rect = Rect {
+            left: 8,
+            top: 8,
+            right: 56,
+            bottom: 56,
+        };
+        let mut pixels = [255, 255, 255, 0].repeat(48 * 48);
+        for y in 12..36 {
+            for x in 12..36 {
+                pixels[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                    .copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let ink = std::sync::Arc::new(Frame {
+            x: 0,
+            y: 0,
+            width: 48,
+            height: 48,
+            bgra: pixels,
+        });
+        let edit = Edit {
+            style: Default::default(),
+            start: 0.,
+            end: 0.8,
+            marks: vec![Mark {
+                kind: Kind::Pen,
+                rect,
+                ink: Some(ink),
+                start: 0.,
+                end: 0.8,
+            }],
+        };
+        export(&src, &dst, false, info(&src, false).unwrap(), &edit).unwrap();
+        let f = thumbnail(&dst, false, 0.3, info(&dst, false).unwrap()).unwrap();
+        let (middle, clear) = ((30 * 64 + 30) * 4, (12 * 64 + 12) * 4);
+        assert!(
+            f.bgra[middle] > 170 && f.bgra[middle + 1] > 170,
+            "opaque stroke must be white"
+        );
+        assert!(
+            f.bgra[clear + 2] > 150 && f.bgra[clear + 1] < 80,
+            "transparent area must show the red desktop"
+        );
+    }
+
+    #[test]
     fn mp4_review_reexports_the_selected_time_and_resolution() {
         let tmp = tempfile::tempdir().unwrap();
         let (src, dst) = (tmp.path().join("原始.mp4"), tmp.path().join("裁剪.mp4"));

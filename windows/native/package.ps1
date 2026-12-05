@@ -5,6 +5,22 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Executable).Path
+# A basic installation must start on a standard Windows machine without a separate VC++ or .NET runtime.
+$stream = [IO.File]::OpenRead($exe)
+$pe = [Reflection.PortableExecutable.PEReader]::new($stream)
+try {
+    $imports = $pe.GetSectionData($pe.PEHeaders.PEHeader.ImportTableDirectory.RelativeVirtualAddress).GetReader()
+    while ($imports.RemainingBytes -ge 20) {
+        $imports.Offset += 12
+        $nameRva = $imports.ReadInt32()
+        $imports.Offset += 4
+        if (!$nameRva) { break }
+        $reader = $pe.GetSectionData($nameRva).GetReader()
+        $dll = ''
+        while (($byte = $reader.ReadByte()) -ne 0) { $dll += [char]$byte }
+        if ($dll -match '^(VCRUNTIME|MSVCP1|mscoree|hostfxr)') { throw "Basic package imports a separate runtime: $dll" }
+    }
+} finally { $pe.Dispose(); $stream.Dispose() }
 $outputDir = [IO.Directory]::CreateDirectory($Output).FullName
 $payload = [IO.Directory]::CreateTempSubdirectory('tapsnap-native-package-')
 try {

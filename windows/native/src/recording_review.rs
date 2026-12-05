@@ -45,6 +45,7 @@ struct Review {
     mask: Option<Rect>,
     mask_time: (f64, f64),
     points: Vec<(i32, i32)>,
+    ink: std::cell::RefCell<Option<std::sync::Arc<Frame>>>,
     text: String,
     displayed: f64,
     kind: trim::Kind,
@@ -78,12 +79,16 @@ impl Review {
                     .max(y.saturating_add(220))
                     .min(self.info.height as i32);
             }
-            Some(std::sync::Arc::new(super::ink::raster(
-                tool,
-                rect,
-                &self.points,
-                &self.text,
-            )?))
+            let mut cache = self.ink.borrow_mut();
+            if cache.is_none() {
+                *cache = Some(std::sync::Arc::new(super::ink::raster(
+                    tool,
+                    rect,
+                    &self.points,
+                    &self.text,
+                )?));
+            }
+            cache.clone()
         } else {
             None
         };
@@ -124,6 +129,7 @@ impl Review {
 
     fn drag(&mut self, x: i32, y: i32) {
         if let Some((x0, y0)) = self.anchor {
+            self.ink.get_mut().take();
             let (x, y) = self.image_point(x, y);
             let point = (
                 x.min(self.info.width as i32 - 1),
@@ -416,6 +422,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         mask: None,
         mask_time: (0.0, info.seconds),
         points: Vec::new(),
+        ink: Default::default(),
         text: "标注".into(),
         displayed: 0.0,
         command: 0,
@@ -567,6 +574,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         let len = GetWindowTextLengthW(content).max(0);
                         let mut buffer = vec![0u16; len as usize + 1];
                         let used = GetWindowTextW(content, buffer.as_mut_ptr(), len + 1);
+                        state.ink.get_mut().take();
                         state.text = String::from_utf16_lossy(&buffer[..used as usize]);
                         InvalidateRect(window, null(), 0);
                     }
@@ -608,6 +616,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                             else {
                                 return Ok(false);
                             };
+                            state.ink.get_mut().take();
                             state.kind = *kind;
                             SetWindowTextW(
                                 kind_button,

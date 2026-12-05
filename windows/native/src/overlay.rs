@@ -264,6 +264,38 @@ unsafe fn open_with(
         }
         return Ok(());
     }
+    if matches!(mode, Mode::Window) && image.is_none() {
+        let tray = FindWindowW(wide("TapSnap.Native.Tray").as_ptr(), ptr::null());
+        let captured = crate::graphics_capture::window(foreground)?;
+        let area = Rect {
+            left: captured.x,
+            top: captured.y,
+            right: captured.x + captured.width as i32,
+            bottom: captured.y + captured.height as i32,
+        };
+        let options = super::floating::config().map_err(|e| e.to_string())?;
+        let Some(frame) = crate::ocr::review_before_output(captured, tray)? else {
+            return Ok(());
+        };
+        match options["AppSnapshotOutput"]
+            .as_str()
+            .unwrap_or("Copy")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "pin" => crate::pin::show(&frame)?,
+            "edit" => open_image(frame)?,
+            "save" => super::presets::save_configured(
+                &frame,
+                None,
+                &super::presets::app_name(foreground),
+                &options,
+            )?,
+            _ => copy_image(&frame, tray)?,
+        }
+        LAST_SELECTION.with(|last| last.set(Some(area)));
+        return Ok(());
+    }
     let editing = image.is_some();
     let screen = match image {
         Some(frame) => frame,
@@ -279,21 +311,6 @@ unsafe fn open_with(
     GetCursorPos(&mut cursor);
     let work_area = monitor_area(cursor, x, y, width, height);
     let bounds = match mode {
-        Mode::Window => {
-            let mut b: RECT = mem::zeroed();
-            if foreground.is_null()
-                || GetWindowRect(foreground, &mut b) == 0
-                || IsIconic(foreground) != 0
-            {
-                return Err("未找到可截取的活动窗口。".into());
-            }
-            Some(Rect {
-                left: b.left,
-                top: b.top,
-                right: b.right,
-                bottom: b.bottom,
-            })
-        }
         Mode::Monitor | Mode::MonitorOcr => {
             let mut info: MONITORINFO = mem::zeroed();
             info.cbSize = mem::size_of::<MONITORINFO>() as u32;
@@ -2048,15 +2065,34 @@ mod tests {
     }
 
     #[test]
-    fn click_uses_snap_while_a_drag_preserves_the_users_rectangle(){
-        let r=RECT{left:0,top:0,right:8,bottom:5};
-        let p=POINT{x:2,y:1};
-        let mut s=selection();s.region=None;s.assist.pressed=Some(r);s.anchor=Some(p);
-        unsafe{up(&mut s,p);}
-        let clicked=s.region.unwrap();assert_eq!((clicked.right,clicked.bottom),(8,5));
-        s.region=None;s.assist.pressed=Some(r);s.anchor=Some(p);
-        unsafe{up(&mut s,POINT{x:6,y:3});}
-        let dragged=s.region.unwrap();assert_eq!((dragged.left,dragged.top,dragged.right,dragged.bottom),(2,1,6,3));
+    fn click_uses_snap_while_a_drag_preserves_the_users_rectangle() {
+        let r = RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 5,
+        };
+        let p = POINT { x: 2, y: 1 };
+        let mut s = selection();
+        s.region = None;
+        s.assist.pressed = Some(r);
+        s.anchor = Some(p);
+        unsafe {
+            up(&mut s, p);
+        }
+        let clicked = s.region.unwrap();
+        assert_eq!((clicked.right, clicked.bottom), (8, 5));
+        s.region = None;
+        s.assist.pressed = Some(r);
+        s.anchor = Some(p);
+        unsafe {
+            up(&mut s, POINT { x: 6, y: 3 });
+        }
+        let dragged = s.region.unwrap();
+        assert_eq!(
+            (dragged.left, dragged.top, dragged.right, dragged.bottom),
+            (2, 1, 6, 3)
+        );
     }
 
     #[test]

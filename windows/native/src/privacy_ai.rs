@@ -169,9 +169,19 @@ fn prepare(
     cfg: Value,
     cancel: &AtomicBool,
 ) -> Result<Prepared, String> {
+    let sources = crate::ocr::privacy_document(frame)?;
+    prepare_document(frame, image, cfg, cancel, sources)
+}
+
+fn prepare_document(
+    frame: &Frame,
+    image: bool,
+    cfg: Value,
+    cancel: &AtomicBool,
+    sources: Vec<Source>,
+) -> Result<Prepared, String> {
     let model = cfg["AiModel"].as_str().unwrap_or("").trim().to_owned();
     let url = endpoint(cfg["AiEndpoint"].as_str().unwrap_or(""), &model)?;
-    let sources = crate::ocr::privacy_document(frame)?;
     let (lines, mut protection) = document::protect(&sources, &cfg)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("已取消补查。".into());
@@ -182,9 +192,30 @@ fn prepare(
     local.extend(visual);
     let mut protected = Vec::new();
     let clean = if image {
+        // Line-only OCR engines do not locate individual glyphs. Cover the full
+        // affected line in outbound pixels when the detector supplies no word boxes.
+        for src in sources.iter().filter(|s| s.word_bounds.is_empty()) {
+            if protection.iter().any(|p| nearby(p.bounds, src.bounds)) {
+                protection.push(Candidate {
+                    label: "文字".into(),
+                    bounds: src.bounds,
+                    selected: true,
+                });
+            }
+        }
         let mut copy = frame.clone();
         copy.x = 0;
         copy.y = 0;
+        // The uploaded PNG must contain exactly the composited, visible preview pixels.
+        for pixel in copy.bgra.chunks_exact_mut(4) {
+            let a = u32::from(pixel[3]);
+            if a != 255 {
+                for c in &mut pixel[..3] {
+                    *c = ((u32::from(*c) * a + 255 * (255 - a) + 127) / 255) as u8
+                }
+                pixel[3] = 255;
+            }
+        }
         for c in &mut protection {
             c.selected = true
         }
@@ -306,7 +337,7 @@ fn vision_candidate(d: &Prepared, tile: Rect, row: &Value) -> Option<Candidate> 
         selected: exact.is_some() && k.mode(&d.cfg) == Mode::Automatic,
     })
 }
-fn run(d: &Prepared, cancel: &AtomicBool) -> Result<Vec<Candidate>, String> {
+fn run(d: &Prepared, cancel: &AtomicBool, result: &mut Vec<Candidate>) -> Result<(), String> {
     let image = d.clean.is_some();
     let codes = RULES
         .iter()
@@ -314,9 +345,8 @@ fn run(d: &Prepared, cancel: &AtomicBool) -> Result<Vec<Candidate>, String> {
         .map(|(k, _, _)| document::rule_code(*k))
         .collect::<Vec<_>>()
         .join(", ");
-    let mut result = d.local.clone();
     if codes.is_empty() {
-        return Ok(result);
+        return Ok(());
     }
     let key = read_key(&d.url)?;
     let start = Instant::now();
@@ -378,7 +408,7 @@ fn run(d: &Prepared, cancel: &AtomicBool) -> Result<Vec<Candidate>, String> {
             }
         }
     }
-    Ok(result)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -397,8 +427,7 @@ mod tests {
             "http://127.0.0.1:8800/v1/chat/completions"
         );
     }
-    #[test]
-    fn fake_loopback_model_receives_only_preflight_text() {
+    fn model_server() -> (Url, std::thread::JoinHandle<String>) {
         use std::{
             io::{BufRead, BufReader, Read, Write},
             net::TcpListener,
@@ -452,6 +481,11 @@ mod tests {
             write!(client,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",answer.len()).unwrap();
             String::from_utf8(b).unwrap()
         });
+        (dest, listener)
+    }
+    #[test]
+    fn fake_loopback_model_receives_only_preflight_text() {
+        let (dest, listener) = model_server();
         let src = document::Source {
             text: "Synthetic greeting to demo@example.com".into(),
             bounds: Rect {
@@ -477,5 +511,45 @@ mod tests {
             request["messages"][1]["content"].as_str(),
             Some(preview.as_str())
         );
+    }
+    #[test]
+    fn image_payload_contains_preview_pixels_and_cancel_sends_nothing() {
+        let (dest, listener) = model_server();
+        let original = Frame {
+            x: -450,
+            y: 64,
+            width: 96,
+            height: 60,
+            bgra: vec![255; 96 * 60 * 4],
+        };
+        let src = Source {
+            text: "a@example.test".into(),
+            bounds: Rect {
+                left: 20,
+                top: 22,
+                right: 85,
+                bottom: 35,
+            },
+            words: vec![],
+            word_bounds: vec![],
+        };
+        let cfg = json!({"AiEndpoint":dest.as_str(),"AiModel":"fixture","Modes":{"Email":2}});
+        let p = prepare_document(&original, true, cfg, &AtomicBool::new(false), vec![src]).unwrap();
+        let preview = p.clean.as_ref().unwrap();
+        let at = (25 * 96 + 36) * 4;
+        assert_eq!(&original.bgra[at..at + 4], &[255; 4]);
+        assert_eq!(&preview.bgra[at..at + 4], &[0, 0, 0, 255]);
+        assert_eq!(&preview.bgra[..4], &[255; 4]);
+        assert!(run(&p, &AtomicBool::new(true), &mut vec![]).is_err());
+        run(&p, &AtomicBool::new(false), &mut vec![]).unwrap();
+        let req: Value = serde_json::from_str(&listener.join().unwrap()).unwrap();
+        let url = req["messages"][1]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap();
+        let png = STANDARD
+            .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(png, crate::capture::encode_png(preview).unwrap());
+        assert_ne!(png, crate::capture::encode_png(&original).unwrap());
     }
 }

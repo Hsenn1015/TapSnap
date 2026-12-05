@@ -4,288 +4,664 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyState, SetFocus,VK_CONTROL,VK_DELETE,VK_ESCAPE,VK_RETURN};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
+};
 
-const QUERY:usize=41;
-const FILTER:usize=42;
-const LIST:usize=43;
-const TEXT:usize=44;
-const COPY:usize=45;
-const PIN:usize=46;
-const TOGGLE:usize=47;
-const EDIT:usize=48;
-const REMOVE:usize=49;
-const CLEAR:usize=50;
-const GALLERY:usize=51;
-const UPDATED:u32=WM_APP+62;
+const QUERY: usize = 41;
+const FILTER: usize = 42;
+const LIST: usize = 43;
+const TEXT: usize = 44;
+const COPY: usize = 45;
+const PIN: usize = 46;
+const TOGGLE: usize = 47;
+const EDIT: usize = 48;
+const REMOVE: usize = 49;
+const CLEAR: usize = 50;
+const GALLERY: usize = 51;
+const UPDATED: u32 = WM_APP + 62;
 
-struct Row {id:String,label:String,image:Option<String>}
+struct Row {
+    id: String,
+    label: String,
+    image: Option<String>,
+}
 struct View {
-    folder:PathBuf, gallery:bool, limit:usize,
-    rows:RefCell<Vec<Row>>, preview:RefCell<Option<Rc<Frame>>>,
-    miniatures:RefCell<HashMap<String,Rc<Frame>>>,
+    folder: PathBuf,
+    gallery: bool,
+    limit: usize,
+    rows: RefCell<Vec<Row>>,
+    preview: RefCell<Option<Rc<Frame>>>,
+    miniatures: RefCell<HashMap<String, Rc<Frame>>>,
 }
 
-fn class(gallery:bool)->Vec<u16>{wide(if gallery{"TapSnap.Rust.Gallery"}else{"TapSnap.Rust.History"})}
+fn class(gallery: bool) -> Vec<u16> {
+    wide(if gallery {
+        "TapSnap.Rust.Gallery"
+    } else {
+        "TapSnap.Rust.History"
+    })
+}
 
-pub(super) unsafe fn notify(){
-    for gallery in [false,true] {
-        let hwnd=FindWindowW(class(gallery).as_ptr(),null());
-        if !hwnd.is_null(){PostMessageW(hwnd,UPDATED,0,0);}
+pub(super) unsafe fn notify() {
+    for gallery in [false, true] {
+        let hwnd = FindWindowW(class(gallery).as_ptr(), null());
+        if !hwnd.is_null() {
+            PostMessageW(hwnd, UPDATED, 0, 0);
+        }
     }
 }
 
-pub(super) unsafe fn open(owner:HWND,gallery:bool)->Result<(),String>{
-    let class=class(gallery);
-    let existing=FindWindowW(class.as_ptr(),null());
-    if !existing.is_null(){
-        if gallery {DestroyWindow(existing);}else{ShowWindow(existing,SW_RESTORE);SetForegroundWindow(existing);}
+pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
+    let class = class(gallery);
+    let existing = FindWindowW(class.as_ptr(), null());
+    if !existing.is_null() {
+        if gallery {
+            DestroyWindow(existing);
+        } else {
+            ShowWindow(existing, SW_RESTORE);
+            SetForegroundWindow(existing);
+        }
         return Ok(());
     }
-    let folder=folder().map_err(|e|e.to_string())?;
-    load(&folder).map_err(|e|e.to_string())?;
-    let instance=GetModuleHandleW(null());
-    let wc=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:instance,hCursor:LoadCursorW(null_mut(),IDC_ARROW),
-        hbrBackground:(COLOR_BTNFACE+1) as HBRUSH,lpszClassName:class.as_ptr(),..zeroed()};
-    if RegisterClassW(&wc)==0 && GetLastError()!=ERROR_CLASS_ALREADY_EXISTS{return Err(std::io::Error::last_os_error().to_string());}
-    let prefs=directory().and_then(|d|read_json(&d.join("settings.json"))).unwrap_or(Value::Null);
-    let n=prefs["GalleryMaxItems"].as_u64().unwrap_or(6);
-    let view=Rc::new(View{folder,gallery,limit:if n==0{6}else{n.clamp(3,12) as usize},
-        rows:RefCell::new(Vec::new()),preview:RefCell::new(None),miniatures:RefCell::new(HashMap::new())});
-    let (mut x,mut y,mut width,mut height)=(CW_USEDEFAULT,CW_USEDEFAULT,790,515);
+    let folder = folder().map_err(|e| e.to_string())?;
+    load(&folder).map_err(|e| e.to_string())?;
+    let instance = GetModuleHandleW(null());
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(proc),
+        hInstance: instance,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hbrBackground: (COLOR_BTNFACE + 1) as HBRUSH,
+        lpszClassName: class.as_ptr(),
+        ..zeroed()
+    };
+    if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let prefs = directory()
+        .and_then(|d| read_json(&d.join("settings.json")))
+        .unwrap_or(Value::Null);
+    let n = prefs["GalleryMaxItems"].as_u64().unwrap_or(6);
+    let view = Rc::new(View {
+        folder,
+        gallery,
+        limit: if n == 0 { 6 } else { n.clamp(3, 12) as usize },
+        rows: RefCell::new(Vec::new()),
+        preview: RefCell::new(None),
+        miniatures: RefCell::new(HashMap::new()),
+    });
+    let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 790, 515);
     if gallery {
-        let mut cursor:POINT=zeroed();GetCursorPos(&mut cursor);
-        let mut mi:MONITORINFO=zeroed();mi.cbSize=size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(MonitorFromPoint(cursor,MONITOR_DEFAULTTONEAREST),&mut mi)!=0 {
-            let a=mi.rcWork;width=300.min(a.right-a.left);height=(a.bottom-a.top).min(850);
-            x=if prefs["GalleryEdge"].as_str().is_some_and(|s|s.eq_ignore_ascii_case("left")){a.left}else{a.right-width};y=a.top;
+        let mut cursor: POINT = zeroed();
+        GetCursorPos(&mut cursor);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut mi) != 0 {
+            let a = mi.rcWork;
+            width = 300.min(a.right - a.left);
+            height = (a.bottom - a.top).min(850);
+            x = if prefs["GalleryEdge"]
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("left"))
+            {
+                a.left
+            } else {
+                a.right - width
+            };
+            y = a.top;
         }
     }
-    let hwnd=CreateWindowExW(WS_EX_TOOLWINDOW|if gallery{WS_EX_TOPMOST}else{0},class.as_ptr(),
-        wide(if gallery{"TapSnap · 侧边画廊"}else{"TapSnap · 剪贴板历史"}).as_ptr(),
-        WS_OVERLAPPEDWINDOW|WS_CLIPCHILDREN,x,y,width,height,owner,null_mut(),instance,null());
-    if hwnd.is_null(){return Err(std::io::Error::last_os_error().to_string());}
-    let raw=Rc::into_raw(Rc::clone(&view));SetLastError(0);SetWindowLongPtrW(hwnd,GWLP_USERDATA,raw as isize);
-    if GetLastError()!=0 {drop(Rc::from_raw(raw));DestroyWindow(hwnd);return Err("无法初始化剪贴板历史".into());}
-    let controls=[
-        (QUERY,"EDIT","",WS_BORDER|ES_AUTOHSCROLL as u32),(FILTER,"COMBOBOX","",CBS_DROPDOWNLIST as u32),
-        (LIST,"LISTBOX","",WS_BORDER|WS_VSCROLL|(LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_HASSTRINGS) as u32|if gallery{LBS_OWNERDRAWFIXED as u32}else{0}),
-        (TEXT,"EDIT","",WS_BORDER|WS_VSCROLL|(ES_AUTOHSCROLL|ES_READONLY|ES_MULTILINE|ES_AUTOVSCROLL) as u32),
-        (COPY,"BUTTON","复制",0),(PIN,"BUTTON","贴到桌面",0),(TOGGLE,"BUTTON","固定 / 取消",0),
-        (EDIT,"BUTTON","标注",0),(REMOVE,"BUTTON","删除",0),(CLEAR,"BUTTON","清空未固定",0),(GALLERY,"BUTTON","侧边画廊",0)
+    let hwnd = CreateWindowExW(
+        WS_EX_TOOLWINDOW | if gallery { WS_EX_TOPMOST } else { 0 },
+        class.as_ptr(),
+        wide(if gallery {
+            "TapSnap · 侧边画廊"
+        } else {
+            "TapSnap · 剪贴板历史"
+        })
+        .as_ptr(),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        x,
+        y,
+        width,
+        height,
+        owner,
+        null_mut(),
+        instance,
+        null(),
+    );
+    if hwnd.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let raw = Rc::into_raw(Rc::clone(&view));
+    SetLastError(0);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+    if GetLastError() != 0 {
+        drop(Rc::from_raw(raw));
+        DestroyWindow(hwnd);
+        return Err("无法初始化剪贴板历史".into());
+    }
+    let controls = [
+        (QUERY, "EDIT", "", WS_BORDER | ES_AUTOHSCROLL as u32),
+        (FILTER, "COMBOBOX", "", CBS_DROPDOWNLIST as u32),
+        (
+            LIST,
+            "LISTBOX",
+            "",
+            WS_BORDER
+                | WS_VSCROLL
+                | (LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | LBS_HASSTRINGS) as u32
+                | if gallery {
+                    LBS_OWNERDRAWFIXED as u32
+                } else {
+                    0
+                },
+        ),
+        (
+            TEXT,
+            "EDIT",
+            "",
+            WS_BORDER
+                | WS_VSCROLL
+                | (ES_AUTOHSCROLL | ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL) as u32,
+        ),
+        (COPY, "BUTTON", "复制", 0),
+        (PIN, "BUTTON", "贴到桌面", 0),
+        (TOGGLE, "BUTTON", "固定 / 取消", 0),
+        (EDIT, "BUTTON", "标注", 0),
+        (REMOVE, "BUTTON", "删除", 0),
+        (CLEAR, "BUTTON", "清空未固定", 0),
+        (GALLERY, "BUTTON", "侧边画廊", 0),
     ];
-    for (id,kind,label,style) in controls {
-        if gallery && !matches!(id,LIST|COPY|PIN|EDIT) {continue;}
-        let control=CreateWindowExW(0,wide(kind).as_ptr(),wide(label).as_ptr(),WS_CHILD|WS_TABSTOP|WS_VISIBLE|style,
-            0,0,1,1,hwnd,id as HMENU,instance,null());
-        if control.is_null(){let e=std::io::Error::last_os_error();DestroyWindow(hwnd);return Err(e.to_string());}
-        SendMessageW(control,WM_SETFONT,GetStockObject(DEFAULT_GUI_FONT) as usize,1);
+    for (id, kind, label, style) in controls {
+        if gallery && !matches!(id, LIST | COPY | PIN | EDIT) {
+            continue;
+        }
+        let control = CreateWindowExW(
+            0,
+            wide(kind).as_ptr(),
+            wide(label).as_ptr(),
+            WS_CHILD | WS_TABSTOP | WS_VISIBLE | style,
+            0,
+            0,
+            1,
+            1,
+            hwnd,
+            id as HMENU,
+            instance,
+            null(),
+        );
+        if control.is_null() {
+            let e = std::io::Error::last_os_error();
+            DestroyWindow(hwnd);
+            return Err(e.to_string());
+        }
+        SendMessageW(
+            control,
+            WM_SETFONT,
+            GetStockObject(DEFAULT_GUI_FONT) as usize,
+            1,
+        );
     }
     if !gallery {
-        let combo=GetDlgItem(hwnd,FILTER as i32);
-        for name in ["全部","图片","文字","已固定"] {SendMessageW(combo,CB_ADDSTRING,0,wide(name).as_ptr() as isize);}
-        SendMessageW(combo,CB_SETCURSEL,0,0);
-        SendMessageW(GetDlgItem(hwnd,QUERY as i32),0x1501,0,wide("搜索文字、日期或图片尺寸").as_ptr() as isize);
+        let combo = GetDlgItem(hwnd, FILTER as i32);
+        for name in ["全部", "图片", "文字", "已固定"] {
+            SendMessageW(combo, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+        }
+        SendMessageW(combo, CB_SETCURSEL, 0, 0);
+        SendMessageW(
+            GetDlgItem(hwnd, QUERY as i32),
+            0x1501,
+            0,
+            wide("搜索文字、日期或图片尺寸").as_ptr() as isize,
+        );
     }
-    layout(hwnd,&view);
-    if let Err(e)=refresh(hwnd,&view) {DestroyWindow(hwnd);return Err(e);}
-    ShowWindow(hwnd,SW_SHOW);
+    layout(hwnd, &view);
+    if let Err(e) = refresh(hwnd, &view) {
+        DestroyWindow(hwnd);
+        return Err(e);
+    }
+    ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    SetFocus(GetDlgItem(hwnd,if gallery{LIST}else{QUERY} as i32));
+    SetFocus(GetDlgItem(hwnd, if gallery { LIST } else { QUERY } as i32));
     Ok(())
 }
 
-unsafe fn layout(hwnd:HWND,view:&View){
-    let mut r:RECT=zeroed();GetClientRect(hwnd,&mut r);
-    let (w,h)=(r.right,r.bottom);
-    let move_control=|id:usize,x:i32,y:i32,width:i32,height:i32|{MoveWindow(GetDlgItem(hwnd,id as i32),x,y,width.max(1),height.max(1),1);};
-    if view.gallery{
-        move_control(LIST,8,8,w-16,h-55);
-        for (i,id) in [COPY,PIN,EDIT].iter().enumerate(){let slot=(w-16)/3;move_control(*id,8+i as i32*slot,h-38,slot-4,29);}
-    }else{
-        let left=(w/2).clamp(100,390);
-        move_control(QUERY,8,8,(w-136).max(48),27);move_control(FILTER,w-122,8,114,150);
-        move_control(LIST,8,43,left-13,h-91);move_control(TEXT,left+3,43,w-left-11,h-91);
-        let slot=((w-12)/7).min(104);
-        for (i,id) in [COPY,PIN,TOGGLE,EDIT,REMOVE,CLEAR,GALLERY].iter().enumerate(){move_control(*id,8+i as i32*slot,h-39,slot-4,29);}
+unsafe fn layout(hwnd: HWND, view: &View) {
+    let mut r: RECT = zeroed();
+    GetClientRect(hwnd, &mut r);
+    let (w, h) = (r.right, r.bottom);
+    let move_control = |id: usize, x: i32, y: i32, width: i32, height: i32| {
+        MoveWindow(
+            GetDlgItem(hwnd, id as i32),
+            x,
+            y,
+            width.max(1),
+            height.max(1),
+            1,
+        );
+    };
+    if view.gallery {
+        move_control(LIST, 8, 8, w - 16, h - 55);
+        for (i, id) in [COPY, PIN, EDIT].iter().enumerate() {
+            let slot = (w - 16) / 3;
+            move_control(*id, 8 + i as i32 * slot, h - 38, slot - 4, 29);
+        }
+    } else {
+        let left = (w / 2).clamp(100, 390);
+        move_control(QUERY, 8, 8, (w - 136).max(48), 27);
+        move_control(FILTER, w - 122, 8, 114, 150);
+        move_control(LIST, 8, 43, left - 13, h - 91);
+        move_control(TEXT, left + 3, 43, w - left - 11, h - 91);
+        let slot = ((w - 12) / 7).min(104);
+        for (i, id) in [COPY, PIN, TOGGLE, EDIT, REMOVE, CLEAR, GALLERY]
+            .iter()
+            .enumerate()
+        {
+            move_control(*id, 8 + i as i32 * slot, h - 39, slot - 4, 29);
+        }
     }
 }
 
-unsafe fn selected(hwnd:HWND,view:&View)->Option<String>{
-    let i=SendDlgItemMessageW(hwnd,LIST as i32,LB_GETCURSEL,0,0);
-    if i<0{return None;}view.rows.borrow().get(i as usize).map(|r|r.id.clone())
+unsafe fn selected(hwnd: HWND, view: &View) -> Option<String> {
+    let i = SendDlgItemMessageW(hwnd, LIST as i32, LB_GETCURSEL, 0, 0);
+    if i < 0 {
+        return None;
+    }
+    view.rows.borrow().get(i as usize).map(|r| r.id.clone())
 }
 
-fn dimensions(path:&Path)->Option<(u32,u32)>{
+fn dimensions(path: &Path) -> Option<(u32, u32)> {
     use std::io::Read;
-    let mut buf=[0u8;24];fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
-    if &buf[..8]!=b"\x89PNG\r\n\x1a\n" || &buf[12..16]!=b"IHDR"{return None;}
-    Some((u32::from_be_bytes(buf[16..20].try_into().ok()?),u32::from_be_bytes(buf[20..24].try_into().ok()?)))
+    let mut buf = [0u8; 24];
+    fs::File::open(path).ok()?.read_exact(&mut buf).ok()?;
+    if &buf[..8] != b"\x89PNG\r\n\x1a\n" || &buf[12..16] != b"IHDR" {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(buf[16..20].try_into().ok()?),
+        u32::from_be_bytes(buf[20..24].try_into().ok()?),
+    ))
 }
 
-unsafe fn refresh(hwnd:HWND,view:&View)->Result<(),String>{
-    let old=selected(hwnd,view);
-    let input=GetDlgItem(hwnd,QUERY as i32);
-    let mut buf=vec![0u16;(GetWindowTextLengthW(input).max(0)+1) as usize];
-    let got=GetWindowTextW(input,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
-    let query=String::from_utf16_lossy(&buf[..got]).to_lowercase();
-    let filter=if view.gallery{1}else{SendDlgItemMessageW(hwnd,FILTER as i32,CB_GETCURSEL,0,0)};
-    let mut entries=load(&view.folder).map_err(|e|e.to_string())?;
-    entries.sort_by_key(|r|r["Pinned"]!=true);
-    let mut rows=Vec::new();
-    for row in entries{
-        let image=image_name(&row).map(str::to_owned);
-        if (filter==1 && image.is_none())||(filter==2 && image.is_some())||(filter==3 && row["Pinned"]!=true){continue;}
-        let date=row["Date"].as_str().unwrap_or("");
-        let text=row["Text"].as_str().unwrap_or("");
-        let label=if let Some(name)=image.as_deref() {
-            let dim=dimensions(&view.folder.join(name)).map(|(w,h)|format!("{w}×{h}")).unwrap_or_default();
-            format!("图片 {dim}  {}",date.split('.').next().unwrap_or(date).replace('T'," "))
-        }else{text.chars().take(90).map(|c|if c.is_control(){' '}else{c}).collect()};
-        if !query.is_empty() && !label.to_lowercase().contains(&query) && !text.to_lowercase().contains(&query) && !date.contains(&query) {continue;}
-        rows.push(Row{id:row["Id"].as_str().unwrap().to_owned(),label:format!("{}{}",if row["Pinned"]==true{"★ "}else{""},label),image});
-        if view.gallery && rows.len()>=view.limit{break;}
+unsafe fn refresh(hwnd: HWND, view: &View) -> Result<(), String> {
+    let old = selected(hwnd, view);
+    let input = GetDlgItem(hwnd, QUERY as i32);
+    let mut buf = vec![0u16; (GetWindowTextLengthW(input).max(0) + 1) as usize];
+    let got = GetWindowTextW(input, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+    let query = String::from_utf16_lossy(&buf[..got]).to_lowercase();
+    let filter = if view.gallery {
+        1
+    } else {
+        SendDlgItemMessageW(hwnd, FILTER as i32, CB_GETCURSEL, 0, 0)
+    };
+    let mut entries = load(&view.folder).map_err(|e| e.to_string())?;
+    entries.sort_by_key(|r| r["Pinned"] != true);
+    let mut rows = Vec::new();
+    for row in entries {
+        let image = image_name(&row).map(str::to_owned);
+        if (filter == 1 && image.is_none())
+            || (filter == 2 && image.is_some())
+            || (filter == 3 && row["Pinned"] != true)
+        {
+            continue;
+        }
+        let date = row["Date"].as_str().unwrap_or("");
+        let text = row["Text"].as_str().unwrap_or("");
+        let label = if let Some(name) = image.as_deref() {
+            let dim = dimensions(&view.folder.join(name))
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_default();
+            format!(
+                "图片 {dim}  {}",
+                date.split('.').next().unwrap_or(date).replace('T', " ")
+            )
+        } else {
+            text.chars()
+                .take(90)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        if !query.is_empty()
+            && !label.to_lowercase().contains(&query)
+            && !text.to_lowercase().contains(&query)
+            && !date.contains(&query)
+        {
+            continue;
+        }
+        rows.push(Row {
+            id: row["Id"].as_str().unwrap().to_owned(),
+            label: format!("{}{}", if row["Pinned"] == true { "★ " } else { "" }, label),
+            image,
+        });
+        if view.gallery && rows.len() >= view.limit {
+            break;
+        }
     }
-    let labels=rows.iter().map(|r|wide(&r.label)).collect::<Vec<_>>();
-    let index=rows.iter().position(|r|old.as_ref()==Some(&r.id)).unwrap_or(0);
-    view.miniatures.borrow_mut().retain(|key,_|rows.iter().any(|r|r.image.as_ref()==Some(key)));
-    *view.rows.borrow_mut()=rows;
-    let list=GetDlgItem(hwnd,LIST as i32);
-    SendMessageW(list,WM_SETREDRAW,0,0);SendMessageW(list,LB_RESETCONTENT,0,0);
-    for label in labels {SendMessageW(list,LB_ADDSTRING,0,label.as_ptr() as isize);}
-    SendMessageW(list,LB_SETCURSEL,index,0);SendMessageW(list,WM_SETREDRAW,1,0);InvalidateRect(list,null(),1);
-    preview(hwnd,view)?;
+    let labels = rows.iter().map(|r| wide(&r.label)).collect::<Vec<_>>();
+    let index = rows
+        .iter()
+        .position(|r| old.as_ref() == Some(&r.id))
+        .unwrap_or(0);
+    view.miniatures
+        .borrow_mut()
+        .retain(|key, _| rows.iter().any(|r| r.image.as_ref() == Some(key)));
+    *view.rows.borrow_mut() = rows;
+    let list = GetDlgItem(hwnd, LIST as i32);
+    SendMessageW(list, WM_SETREDRAW, 0, 0);
+    SendMessageW(list, LB_RESETCONTENT, 0, 0);
+    for label in labels {
+        SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+    }
+    SendMessageW(list, LB_SETCURSEL, index, 0);
+    SendMessageW(list, WM_SETREDRAW, 1, 0);
+    InvalidateRect(list, null(), 1);
+    preview(hwnd, view)?;
     Ok(())
 }
 
-unsafe fn preview(hwnd:HWND,view:&View)->Result<(),String>{
-    let id=selected(hwnd,view);
-    let entry=load(&view.folder).map_err(|e|e.to_string())?.into_iter().find(|r|r["Id"].as_str()==id.as_deref());
-    let image=entry.as_ref().and_then(image_name);
-    for cmd in [COPY,PIN,TOGGLE,REMOVE] {EnableWindow(GetDlgItem(hwnd,cmd as i32),entry.is_some() as i32);}
-    EnableWindow(GetDlgItem(hwnd,EDIT as i32),image.is_some() as i32);
-    if view.gallery{return Ok(());}
-    let text=GetDlgItem(hwnd,TEXT as i32);
-    *view.preview.borrow_mut()=None;
-    let mut label=entry.as_ref().and_then(|r|r["Text"].as_str()).unwrap_or("暂无匹配的记录").to_owned();
-    if let Some(name)=image {
-        match crate::capture::thumbnail(&view.folder.join(name),800) {
-            Ok(frame)=>*view.preview.borrow_mut()=Some(Rc::new(frame)),
-            Err(e)=>label=e,
+unsafe fn preview(hwnd: HWND, view: &View) -> Result<(), String> {
+    let id = selected(hwnd, view);
+    let entry = load(&view.folder)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .find(|r| r["Id"].as_str() == id.as_deref());
+    let image = entry.as_ref().and_then(image_name);
+    for cmd in [COPY, PIN, TOGGLE, REMOVE] {
+        EnableWindow(GetDlgItem(hwnd, cmd as i32), entry.is_some() as i32);
+    }
+    EnableWindow(GetDlgItem(hwnd, EDIT as i32), image.is_some() as i32);
+    if view.gallery {
+        return Ok(());
+    }
+    let text = GetDlgItem(hwnd, TEXT as i32);
+    *view.preview.borrow_mut() = None;
+    let mut label = entry
+        .as_ref()
+        .and_then(|r| r["Text"].as_str())
+        .unwrap_or("暂无匹配的记录")
+        .to_owned();
+    if let Some(name) = image {
+        match crate::capture::thumbnail(&view.folder.join(name), 800) {
+            Ok(frame) => *view.preview.borrow_mut() = Some(Rc::new(frame)),
+            Err(e) => label = e,
         }
     }
-    SetWindowTextW(text,wide(&label).as_ptr());
-    ShowWindow(text,if view.preview.borrow().is_some(){SW_HIDE}else{SW_SHOW});
-    InvalidateRect(hwnd,null(),1);
+    SetWindowTextW(text, wide(&label).as_ptr());
+    ShowWindow(
+        text,
+        if view.preview.borrow().is_some() {
+            SW_HIDE
+        } else {
+            SW_SHOW
+        },
+    );
+    InvalidateRect(hwnd, null(), 1);
     Ok(())
 }
 
-unsafe fn action(hwnd:HWND,view:&View,cmd:usize)->Result<(),String>{
-    if cmd==GALLERY{return open(GetWindow(hwnd,GW_OWNER),true);}
-    let mut rows=load(&view.folder).map_err(|e|e.to_string())?;
-    if cmd==CLEAR {
-        if MessageBoxW(hwnd,wide("清空所有未固定的记录？").as_ptr(),wide("TapSnap").as_ptr(),MB_YESNO|MB_DEFBUTTON2)!=IDYES{return Ok(());}
-        let (kept,removed):(Vec<_>,Vec<_>)=rows.into_iter().partition(|r|r["Pinned"]==true);
-        persist(&view.folder,kept,&removed).map_err(|e|e.to_string())?;
-        notify();return Ok(());
+unsafe fn action(hwnd: HWND, view: &View, cmd: usize) -> Result<(), String> {
+    if cmd == GALLERY {
+        return open(GetWindow(hwnd, GW_OWNER), true);
     }
-    let Some(id)=selected(hwnd,view)else{return Ok(());};
-    let Some(i)=rows.iter().position(|r|r["Id"]==id)else{refresh(hwnd,view)?;return Ok(());};
-    let row=&rows[i];
-    match cmd{
-        COPY|PIN=>{
-            let content=if let Some(name)=image_name(row){Content::Image(read_image(&view.folder.join(name))?)}
-                else{Content::Text(row["Text"].as_str().ok_or("缺少历史文字")?.to_owned())};
-            if cmd==PIN{crate::pin::show_content(content)?;}
-            else {
-                match content{Content::Image(f)=>copy_image(&f,hwnd)?,Content::Text(t)=>copy_unicode(&t,hwnd)?}
-                LAST_SEQUENCE.set(Some(GetClipboardSequenceNumber()));
-                if !view.gallery{DestroyWindow(hwnd);}
-            }
+    let mut rows = load(&view.folder).map_err(|e| e.to_string())?;
+    if cmd == CLEAR {
+        if MessageBoxW(
+            hwnd,
+            wide("清空所有未固定的记录？").as_ptr(),
+            wide("TapSnap").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2,
+        ) != IDYES
+        {
+            return Ok(());
         }
-        EDIT=>if let Some(name)=image_name(row){crate::desktop::edit_image(read_image(&view.folder.join(name))?)?;},
-        TOGGLE=>{rows[i]["Pinned"]=json!(row["Pinned"]!=true);persist(&view.folder,rows,&[]).map_err(|e|e.to_string())?;notify();}
-        REMOVE=>{let removed=rows.remove(i);persist(&view.folder,rows,&[removed]).map_err(|e|e.to_string())?;notify();}
-        _=>{}
+        let (kept, removed): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r["Pinned"] == true);
+        persist(&view.folder, kept, &removed).map_err(|e| e.to_string())?;
+        notify();
+        return Ok(());
     }
-    Ok(())
-}
-
-unsafe fn draw(dc:HDC,f:&Frame,r:RECT){
-    let scale=(f64::from((r.right-r.left).max(1))/f64::from(f.width)).min(f64::from((r.bottom-r.top).max(1))/f64::from(f.height)).min(1.0);
-    let (w,h)=((f64::from(f.width)*scale).round().max(1.0) as i32,(f64::from(f.height)*scale).round().max(1.0) as i32);
-    let mut info:BITMAPINFO=zeroed();info.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth=f.width as i32;info.bmiHeader.biHeight=-(f.height as i32);
-    info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;
-    SetStretchBltMode(dc,HALFTONE);
-    StretchDIBits(dc,r.left+(r.right-r.left-w)/2,r.top+(r.bottom-r.top-h)/2,w,h,0,0,f.width as i32,f.height as i32,
-        f.bgra.as_ptr().cast(),&info,DIB_RGB_COLORS,SRCCOPY);
-}
-
-unsafe extern "system" fn proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
-    let raw=GetWindowLongPtrW(hwnd,GWLP_USERDATA) as *const View;
-    if raw.is_null(){return DefWindowProcW(hwnd,msg,w,l);}
-    if msg==WM_NCDESTROY{SetWindowLongPtrW(hwnd,GWLP_USERDATA,0);drop(Rc::from_raw(raw));return DefWindowProcW(hwnd,msg,w,l);}
-    Rc::increment_strong_count(raw);let view=Rc::from_raw(raw);
-    let result=match msg{
-        WM_SIZE=>{layout(hwnd,&view);Ok(())}
-        UPDATED=>refresh(hwnd,&view),
-        WM_COMMAND=>{
-            let cmd=w&0xffff;let notification=w>>16;
-            if (cmd==QUERY && notification==EN_CHANGE as usize)||(cmd==FILTER && notification==CBN_SELCHANGE as usize){
-                // Read standard controls once their synchronous change notifications have returned.
-                PostMessageW(hwnd,UPDATED,0,0);Ok(())
-            }
-            else if cmd==LIST && notification==LBN_SELCHANGE as usize {preview(hwnd,&view)}
-            else if cmd==LIST && notification==LBN_DBLCLK as usize {action(hwnd,&view,COPY)}
-            else if notification==BN_CLICKED as usize {action(hwnd,&view,cmd)}
-            else {Ok(())}
-        }
-        WM_PAINT=>{
-            let mut ps:PAINTSTRUCT=zeroed();let dc=BeginPaint(hwnd,&mut ps);
-            if let Some(frame)=view.preview.borrow().as_deref(){
-                let mut r:RECT=zeroed();GetClientRect(hwnd,&mut r);
-                r.left=(r.right/2).clamp(100,390)+3;r.top=43;r.right-=11;r.bottom-=48;draw(dc,frame,r);
-            }
-            EndPaint(hwnd,&ps);Ok(())
-        }
-        WM_MEASUREITEM if w==LIST => {(*(l as *mut MEASUREITEMSTRUCT)).itemHeight=112;return 1;}
-        WM_DRAWITEM if w==LIST && view.gallery=>{
-            let item=&*(l as *const DRAWITEMSTRUCT);
-            let r=item.rcItem;
-            let selected=item.itemState&ODS_SELECTED!=0;
-            FillRect(item.hDC,&r,GetSysColorBrush(if selected{COLOR_HIGHLIGHT}else{COLOR_WINDOW}));
-            if let Some((filename,label))=view.rows.borrow().get(item.itemID as usize).and_then(|row|Some((row.image.clone()?,row.label.clone()))){
-                if !view.miniatures.borrow().contains_key(&filename) {
-                    if let Ok(f)=crate::capture::thumbnail(&view.folder.join(&filename),168){view.miniatures.borrow_mut().insert(filename.clone(),Rc::new(f));}
+    let Some(id) = selected(hwnd, view) else {
+        return Ok(());
+    };
+    let Some(i) = rows.iter().position(|r| r["Id"] == id) else {
+        refresh(hwnd, view)?;
+        return Ok(());
+    };
+    let row = &rows[i];
+    match cmd {
+        COPY | PIN => {
+            let content = if let Some(name) = image_name(row) {
+                Content::Image(read_image(&view.folder.join(name))?)
+            } else {
+                Content::Text(row["Text"].as_str().ok_or("缺少历史文字")?.to_owned())
+            };
+            if cmd == PIN {
+                crate::pin::show_content(content)?;
+            } else {
+                match content {
+                    Content::Image(f) => copy_image(&f, hwnd)?,
+                    Content::Text(t) => copy_unicode(&t, hwnd)?,
                 }
-                if let Some(f)=view.miniatures.borrow().get(&filename){draw(item.hDC,f,RECT{left:r.left+4,top:r.top+4,right:r.right-4,bottom:r.bottom-23});}
-                let mut label=wide(&label);let mut text=RECT{left:r.left+5,top:r.bottom-23,right:r.right-5,bottom:r.bottom-2};
-                SetBkMode(item.hDC,TRANSPARENT as i32);SetTextColor(item.hDC,GetSysColor(if selected{COLOR_HIGHLIGHTTEXT}else{COLOR_WINDOWTEXT}));
-                DrawTextW(item.hDC,label.as_mut_ptr(),(label.len()-1) as i32,&mut text,DT_SINGLELINE|DT_CENTER|DT_END_ELLIPSIS|DT_NOPREFIX);
+                LAST_SEQUENCE.set(Some(GetClipboardSequenceNumber()));
+                if !view.gallery {
+                    DestroyWindow(hwnd);
+                }
+            }
+        }
+        EDIT => {
+            if let Some(name) = image_name(row) {
+                crate::desktop::edit_image(read_image(&view.folder.join(name))?)?;
+            }
+        }
+        TOGGLE => {
+            rows[i]["Pinned"] = json!(row["Pinned"] != true);
+            persist(&view.folder, rows, &[]).map_err(|e| e.to_string())?;
+            notify();
+        }
+        REMOVE => {
+            let removed = rows.remove(i);
+            persist(&view.folder, rows, &[removed]).map_err(|e| e.to_string())?;
+            notify();
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+unsafe fn draw(dc: HDC, f: &Frame, r: RECT) {
+    let scale = (f64::from((r.right - r.left).max(1)) / f64::from(f.width))
+        .min(f64::from((r.bottom - r.top).max(1)) / f64::from(f.height))
+        .min(1.0);
+    let (w, h) = (
+        (f64::from(f.width) * scale).round().max(1.0) as i32,
+        (f64::from(f.height) * scale).round().max(1.0) as i32,
+    );
+    let mut info: BITMAPINFO = zeroed();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = f.width as i32;
+    info.bmiHeader.biHeight = -(f.height as i32);
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    SetStretchBltMode(dc, HALFTONE);
+    StretchDIBits(
+        dc,
+        r.left + (r.right - r.left - w) / 2,
+        r.top + (r.bottom - r.top - h) / 2,
+        w,
+        h,
+        0,
+        0,
+        f.width as i32,
+        f.height as i32,
+        f.bgra.as_ptr().cast(),
+        &info,
+        DIB_RGB_COLORS,
+        SRCCOPY,
+    );
+}
+
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const View;
+    if raw.is_null() {
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    if msg == WM_NCDESTROY {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Rc::from_raw(raw));
+        return DefWindowProcW(hwnd, msg, w, l);
+    }
+    Rc::increment_strong_count(raw);
+    let view = Rc::from_raw(raw);
+    let result = match msg {
+        WM_SIZE => {
+            layout(hwnd, &view);
+            Ok(())
+        }
+        UPDATED => refresh(hwnd, &view),
+        WM_COMMAND => {
+            let cmd = w & 0xffff;
+            let notification = w >> 16;
+            if (cmd == QUERY && notification == EN_CHANGE as usize)
+                || (cmd == FILTER && notification == CBN_SELCHANGE as usize)
+            {
+                // Read standard controls once their synchronous change notifications have returned.
+                PostMessageW(hwnd, UPDATED, 0, 0);
+                Ok(())
+            } else if cmd == LIST && notification == LBN_SELCHANGE as usize {
+                preview(hwnd, &view)
+            } else if cmd == LIST && notification == LBN_DBLCLK as usize {
+                action(hwnd, &view, COPY)
+            } else if notification == BN_CLICKED as usize {
+                action(hwnd, &view, cmd)
+            } else {
+                Ok(())
+            }
+        }
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            if let Some(frame) = view.preview.borrow().as_deref() {
+                let mut r: RECT = zeroed();
+                GetClientRect(hwnd, &mut r);
+                r.left = (r.right / 2).clamp(100, 390) + 3;
+                r.top = 43;
+                r.right -= 11;
+                r.bottom -= 48;
+                draw(dc, frame, r);
+            }
+            EndPaint(hwnd, &ps);
+            Ok(())
+        }
+        WM_MEASUREITEM if w == LIST => {
+            (*(l as *mut MEASUREITEMSTRUCT)).itemHeight = 112;
+            return 1;
+        }
+        WM_DRAWITEM if w == LIST && view.gallery => {
+            let item = &*(l as *const DRAWITEMSTRUCT);
+            let r = item.rcItem;
+            let selected = item.itemState & ODS_SELECTED != 0;
+            FillRect(
+                item.hDC,
+                &r,
+                GetSysColorBrush(if selected {
+                    COLOR_HIGHLIGHT
+                } else {
+                    COLOR_WINDOW
+                }),
+            );
+            if let Some((filename, label)) = view
+                .rows
+                .borrow()
+                .get(item.itemID as usize)
+                .and_then(|row| Some((row.image.clone()?, row.label.clone())))
+            {
+                if !view.miniatures.borrow().contains_key(&filename) {
+                    if let Ok(f) = crate::capture::thumbnail(&view.folder.join(&filename), 168) {
+                        view.miniatures
+                            .borrow_mut()
+                            .insert(filename.clone(), Rc::new(f));
+                    }
+                }
+                if let Some(f) = view.miniatures.borrow().get(&filename) {
+                    draw(
+                        item.hDC,
+                        f,
+                        RECT {
+                            left: r.left + 4,
+                            top: r.top + 4,
+                            right: r.right - 4,
+                            bottom: r.bottom - 23,
+                        },
+                    );
+                }
+                let mut label = wide(&label);
+                let mut text = RECT {
+                    left: r.left + 5,
+                    top: r.bottom - 23,
+                    right: r.right - 5,
+                    bottom: r.bottom - 2,
+                };
+                SetBkMode(item.hDC, TRANSPARENT as i32);
+                SetTextColor(
+                    item.hDC,
+                    GetSysColor(if selected {
+                        COLOR_HIGHLIGHTTEXT
+                    } else {
+                        COLOR_WINDOWTEXT
+                    }),
+                );
+                DrawTextW(
+                    item.hDC,
+                    label.as_mut_ptr(),
+                    (label.len() - 1) as i32,
+                    &mut text,
+                    DT_SINGLELINE | DT_CENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
             }
             return 1;
         }
-        _=>return DefWindowProcW(hwnd,msg,w,l),
+        _ => return DefWindowProcW(hwnd, msg, w, l),
     };
-    if let Err(e)=result{report(hwnd,&e);}
+    if let Err(e) = result {
+        report(hwnd, &e);
+    }
     0
 }
 
-pub(crate) unsafe fn intercept(msg:&MSG)->bool{
-    if msg.message!=WM_KEYDOWN{return false;}
-    let hwnd=GetAncestor(msg.hwnd,GA_ROOT);
-    let mut name=[0u16;64];let n=GetClassNameW(hwnd,name.as_mut_ptr(),name.len() as i32).max(0) as usize;
-    if !matches!(String::from_utf16_lossy(&name[..n]).as_str(),"TapSnap.Rust.History"|"TapSnap.Rust.Gallery"){return false;}
-    let vk=msg.wParam;
-    if vk==VK_ESCAPE as usize{DestroyWindow(hwnd);return true;}
-    let ctrl=GetKeyState(VK_CONTROL as i32)<0;
-    let list=GetDlgItem(hwnd,LIST as i32);
-    if ctrl && (0x31..=0x39).contains(&vk){
-        if SendMessageW(list,LB_SETCURSEL,vk-0x31,0)<0{return true;}
-        SendMessageW(hwnd,WM_COMMAND,COPY,0);return true;
+pub(crate) unsafe fn intercept(msg: &MSG) -> bool {
+    if msg.message != WM_KEYDOWN {
+        return false;
     }
-    if vk==VK_RETURN as usize{SendMessageW(hwnd,WM_COMMAND,COPY,0);return true;}
-    if vk==VK_DELETE as usize && msg.hwnd==list{SendMessageW(hwnd,WM_COMMAND,REMOVE,0);return true;}
+    let hwnd = GetAncestor(msg.hwnd, GA_ROOT);
+    let mut name = [0u16; 64];
+    let n = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32).max(0) as usize;
+    if !matches!(
+        String::from_utf16_lossy(&name[..n]).as_str(),
+        "TapSnap.Rust.History" | "TapSnap.Rust.Gallery"
+    ) {
+        return false;
+    }
+    let vk = msg.wParam;
+    if vk == VK_ESCAPE as usize {
+        DestroyWindow(hwnd);
+        return true;
+    }
+    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+    let list = GetDlgItem(hwnd, LIST as i32);
+    if ctrl && (0x31..=0x39).contains(&vk) {
+        if SendMessageW(list, LB_SETCURSEL, vk - 0x31, 0) < 0 {
+            return true;
+        }
+        SendMessageW(hwnd, WM_COMMAND, COPY, 0);
+        return true;
+    }
+    if vk == VK_RETURN as usize {
+        SendMessageW(hwnd, WM_COMMAND, COPY, 0);
+        return true;
+    }
+    if vk == VK_DELETE as usize && msg.hwnd == list {
+        SendMessageW(hwnd, WM_COMMAND, REMOVE, 0);
+        return true;
+    }
     false
 }

@@ -24,7 +24,7 @@ const TEXT: i32 = 562;
 const TIMER: usize = 563;
 enum Event {
     Prepared(Result<Prepared, String>),
-    Complete(Result<Vec<Candidate>, String>),
+    Complete(Vec<Candidate>, Option<String>),
 }
 struct Stage {
     image: bool,
@@ -141,11 +141,12 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                     EnableWindow(GetDlgItem(h, IDOK), 1);
                     InvalidateRect(h, ptr::null(), 0);
                 }
-                Ok(Event::Complete(Ok(c))) => {
+                Ok(Event::Complete(c, error)) => {
                     s.out = Some(c);
+                    s.error = error;
                     DestroyWindow(h);
                 }
-                Ok(Event::Complete(Err(e))) | Ok(Event::Prepared(Err(e))) => {
+                Ok(Event::Prepared(Err(e))) => {
                     s.error = Some(e);
                     DestroyWindow(h);
                 }
@@ -171,8 +172,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                 if let Err(e) = std::thread::Builder::new()
                     .name("TapSnap AI review".into())
                     .spawn(move || {
-                        let result = run(&data, &cancel);
-                        let _ = tx.send(Event::Complete(result));
+                        let mut found = data.local.clone();
+                        let failure = run(&data, &cancel, &mut found).err();
+                        let _ = tx.send(Event::Complete(found, failure));
                     })
                 {
                     s.error = Some(e.to_string());
@@ -324,7 +326,17 @@ pub(crate) fn review(frame: Frame, owner: HWND, image: bool) -> Result<Option<Fr
         }
     }
     if let Some(e) = stage.error {
-        return Err(e);
+        if stage.out.is_none() {
+            return Err(e);
+        }
+        unsafe {
+            MessageBoxW(
+                owner,
+                wide(&format!("{e}\n本机和已返回的候选项已保留，可以继续复核。")).as_ptr(),
+                wide("AI 补查未完成").as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
     }
     if let Some(c) = stage.out {
         let f = Arc::try_unwrap(image_source).map_err(|_| "本机图像处理尚未结束。")?;

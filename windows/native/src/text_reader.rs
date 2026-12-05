@@ -1,4 +1,45 @@
 use super::{report, wide};
+use crate::ocr_views as views;
+#[path = "ocr_workbench.rs"]
+mod workbench;
+const VIEW: i32 = 7;
+const SRC_LANG: i32 = 8;
+const DST_LANG: i32 = 9;
+const SWAP: i32 = 10;
+const COPY_SOURCE: i32 = 11;
+const STYLE: i32 = 12;
+const STYLES: &[(&str, &str, u32, u32)] = &[
+    ("CleanCard", "极简分块卡片", 0xffffff, 0x282018),
+    ("LiquidGlass", "液态玻璃语义胶囊", 0xfff8f4, 0x431f16),
+    ("Editorial", "聚光取词取景器", 0xfefdfd, 0x292018),
+    ("InlineBilingual", "原地双语嵌注", 0xf5fcff, 0x162b38),
+    ("DynamicBubble", "动态悬浮气泡", 0xfbfff5, 0x233e19),
+];
+const LANGS: &[(&str, &str)] = &[
+    ("auto", "自动"),
+    ("zh-Hans", "简体中文"),
+    ("zh-Hant", "繁體中文"),
+    ("en", "英语"),
+    ("ja", "日语"),
+    ("ko", "韩语"),
+    ("fr", "法语"),
+    ("de", "德语"),
+    ("es", "西班牙语"),
+];
+thread_local! {static VIEWS:std::cell::RefCell<std::collections::HashMap<usize,views::Views>>=Default::default();}
+struct Answer {
+    text: String,
+    formats: Option<views::Views>,
+}
+impl From<String> for Answer {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            formats: None,
+        }
+    }
+}
+
 use crate::pixels::Frame;
 use std::{
     mem, ptr,
@@ -10,7 +51,7 @@ use windows_sys::Win32::{
     Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT},
     System::{DataExchange::GetClipboardSequenceNumber, LibraryLoader::GetModuleHandleW},
     UI::{
-        Controls::EM_GETSEL,
+        Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETREADONLY},
         Input::KeyboardAndMouse::{EnableWindow, SetFocus},
         WindowsAndMessaging::*,
     },
@@ -59,7 +100,7 @@ enum Job {
     Translate,
 }
 struct Pending {
-    receiver: Receiver<Result<String, String>>,
+    receiver: Receiver<Result<Answer, String>>,
     job: Job,
     clipboard_sequence: u32,
 }
@@ -86,7 +127,7 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        650,
+        if task == Task::Text { 940 } else { 650 },
         if task == Task::Translation { 545 } else { 420 },
         ptr::null_mut(),
         ptr::null_mut(),
@@ -148,7 +189,58 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
         );
         EnableWindow(translate, 0);
     }
+    if task == Task::Text {
+        let pick = control(
+            "COMBOBOX",
+            VIEW,
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            0,
+        );
+        workbench::add(window, &control);
+        for label in ["段落", "原图分行", "Markdown 源码", "Markdown 预览"] {
+            SendMessageW(pick, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+        }
+        SendMessageW(pick, CB_SETCURSEL, 0, 0);
+        EnableWindow(pick, 0);
+    }
     if task == Task::Translation {
+        for (id, default) in [
+            (SRC_LANG, "auto".to_string()),
+            (
+                DST_LANG,
+                crate::translation::read_options()
+                    .map(|o| o.target)
+                    .unwrap_or_else(|_| "zh-Hans".into()),
+            ),
+        ] {
+            let pick = control("COMBOBOX", id, "", CBS_DROPDOWNLIST as u32 | WS_TABSTOP, 0);
+            for (_, name) in LANGS {
+                SendMessageW(pick, CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+            }
+            set_language(window, id, &default);
+        }
+        control("BUTTON", SWAP, "互换语言", WS_TABSTOP, 0);
+        control("BUTTON", COPY_SOURCE, "复制原文", WS_TABSTOP, 0);
+        let style = control(
+            "COMBOBOX",
+            STYLE,
+            "",
+            CBS_DROPDOWNLIST as u32 | WS_TABSTOP,
+            0,
+        );
+        let prefs = crate::ocr::preferences().unwrap_or_default();
+        let saved = &prefs["Translation"]["QuickTranslateStyle"];
+        let idx = saved
+            .as_u64()
+            .map(|n| n as usize)
+            .or_else(|| STYLES.iter().position(|p| Some(p.0) == saved.as_str()))
+            .unwrap_or(0)
+            .min(STYLES.len() - 1);
+        for (_, label, _, _) in STYLES {
+            SendMessageW(style, CB_ADDSTRING, 0, wide(label).as_ptr() as isize);
+        }
+        SendMessageW(style, CB_SETCURSEL, idx, 0);
         let target = crate::translation::prepare()
             .map(|p| p.destination())
             .unwrap_or_else(|e| e);
@@ -166,7 +258,21 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
 
 pub(super) unsafe fn start(task: Task, frame: Frame) -> Result<(), String> {
     let window = create(task)?;
-    if let Err(e) = work(window, Job::Recognize(task), move || task.recognize(&frame)) {
+    if let Err(e) = work(window, Job::Recognize(task), move || {
+        if task == Task::Text {
+            let lines = crate::ocr::privacy_document(&frame)?;
+            if lines.is_empty() {
+                return Err("选区内没有识别到文字。".into());
+            }
+            let formats = views::format(frame, &lines);
+            Ok(Answer {
+                text: formats.text[0].clone(),
+                formats: Some(formats),
+            })
+        } else {
+            task.recognize(&frame).map(Answer::from)
+        }
+    }) {
         DestroyWindow(window);
         return Err(e);
     }
@@ -176,7 +282,7 @@ pub(super) unsafe fn start(task: Task, frame: Frame) -> Result<(), String> {
 unsafe fn work(
     window: HWND,
     job: Job,
-    run: impl FnOnce() -> Result<String, String> + Send + 'static,
+    run: impl FnOnce() -> Result<Answer, String> + Send + 'static,
 ) -> Result<(), String> {
     let (send, receiver) = mpsc::channel();
     let state = Box::new(Pending {
@@ -211,18 +317,68 @@ unsafe fn layout(window: HWND) {
     let width = (r.right - 20).max(1);
     let area = (r.bottom - 62).max(1);
     let source = GetDlgItem(window, SOURCE);
-    if source.is_null() {
-        MoveWindow(GetDlgItem(window, TEXT), 10, 10, width, area, 1);
-    } else {
-        MoveWindow(GetDlgItem(window, DESTINATION), 10, 9, width, 24, 1);
-        let h = ((area - 32) / 2).max(1);
-        MoveWindow(source, 10, 38, width, h, 1);
+    if !GetDlgItem(window, VIEW).is_null() {
+        workbench::layout(window, r.right, r.bottom);
+    } else if source.is_null() {
+        let pick = GetDlgItem(window, VIEW);
+        let top = if pick.is_null() {
+            10
+        } else {
+            MoveWindow(pick, 10, 8, 154, 120, 1);
+            42
+        };
         MoveWindow(
             GetDlgItem(window, TEXT),
             10,
-            43 + h,
+            top,
             width,
-            (area - h - 32).max(1),
+            (area - (top - 10)).max(1),
+            1,
+        );
+    } else {
+        MoveWindow(
+            GetDlgItem(window, DESTINATION),
+            10,
+            9,
+            (width - 167).max(1),
+            24,
+            1,
+        );
+        MoveWindow(
+            GetDlgItem(window, STYLE),
+            (r.right - 162).max(1),
+            5,
+            151,
+            170,
+            1,
+        );
+        for (id, x, w) in [
+            (SRC_LANG, 10, 105),
+            (SWAP, 121, 84),
+            (DST_LANG, 210, 105),
+            (COPY_SOURCE, 320, 94),
+        ] {
+            MoveWindow(
+                GetDlgItem(window, id),
+                x,
+                36,
+                w,
+                if id == SRC_LANG || id == DST_LANG {
+                    250
+                } else {
+                    27
+                },
+                1,
+            );
+        }
+        let h = ((area - 65) / 2).max(1);
+        MoveWindow(source, 10, 70, width, h, 1);
+        MoveWindow(
+            GetDlgItem(window, TEXT),
+            10,
+            75 + h,
+            width,
+            (area - h - 64).max(1),
             1,
         );
     }
@@ -264,6 +420,19 @@ unsafe fn content(field: HWND, selected_only: bool) -> String {
     String::from_utf16_lossy(buf.get(range).unwrap_or_default())
 }
 
+unsafe fn language(window: HWND, id: i32) -> &'static str {
+    let ix = SendMessageW(GetDlgItem(window, id), CB_GETCURSEL, 0, 0) as usize;
+    LANGS.get(ix).map(|pair| pair.0).unwrap_or("auto")
+}
+unsafe fn set_language(window: HWND, id: i32, code: &str) {
+    SendMessageW(
+        GetDlgItem(window, id),
+        CB_SETCURSEL,
+        LANGS.iter().position(|(c, _)| *c == code).unwrap_or(0),
+        0,
+    );
+}
+
 unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     let source = GetDlgItem(window, SOURCE);
     let marked = content(source, true);
@@ -275,7 +444,10 @@ unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("请输入要翻译的原文。".into());
     }
-    let profile = crate::translation::prepare()?;
+    let profile = crate::translation::prepare_languages(
+        language(window, SRC_LANG),
+        language(window, DST_LANG),
+    )?;
     let target = profile.destination();
     SetDlgItemTextW(
         window,
@@ -286,7 +458,9 @@ unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     EnableWindow(GetDlgItem(window, COPY), 0);
     EnableWindow(GetDlgItem(window, TRANSLATE), 0);
     // Credential and transport failures are presented in the result field by the UI thread.
-    let result = work(window, Job::Translate, move || profile.translate(&text));
+    let result = work(window, Job::Translate, move || {
+        profile.translate(&text).map(Answer::from)
+    });
     if result.is_err() {
         EnableWindow(GetDlgItem(window, TRANSLATE), 1);
     }
@@ -297,7 +471,7 @@ unsafe fn translate_click(window: HWND) -> Result<(), String> {
     if !GetDlgItem(window, SOURCE).is_null() {
         return begin_translation(window);
     }
-    let selected = content(GetDlgItem(window, TEXT), true);
+    let selected = workbench::selected(window);
     if selected.trim().is_empty() {
         return Err("请先在结果中选中要翻译的文字。".into());
     }
@@ -324,7 +498,15 @@ unsafe fn poll(window: HWND) {
     KillTimer(window, POLL);
     clear(window);
     let quick = matches!(job, Job::Recognize(Task::QuickText));
-    if let Ok(text) = &result {
+    if let Ok(answer) = result {
+        let text = &answer.text;
+        if let Some(formats) = answer.formats {
+            VIEWS.with(|v| v.borrow_mut().insert(window as usize, formats));
+            workbench::repaint(window);
+            EnableWindow(GetDlgItem(window, VIEW), 1);
+        }
+        SendMessageW(GetDlgItem(window, TEXT), EM_SETLIMITTEXT, 0, 0);
+        SendMessageW(GetDlgItem(window, TEXT), EM_SETREADONLY, 0, 0);
         if matches!(job, Job::Recognize(Task::Text)) && seq == GetClipboardSequenceNumber() {
             if let Ok(cfg) = crate::ocr::preferences() {
                 if cfg["OcrAutoCopy"].as_bool().unwrap_or(true) {
@@ -379,6 +561,10 @@ unsafe fn poll(window: HWND) {
     }
 }
 
+pub(super) unsafe fn intercept(msg: &MSG) -> bool {
+    workbench::intercept(msg)
+}
+
 unsafe fn clear(window: HWND) {
     let raw = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut Pending;
     if !raw.is_null() {
@@ -389,6 +575,80 @@ unsafe fn clear(window: HWND) {
 unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => layout(window),
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
+            if !GetDlgItem(window, STYLE).is_null()
+                && [TEXT, SOURCE, DESTINATION].contains(&GetDlgCtrlID(l as HWND)) =>
+        {
+            use windows_sys::Win32::Graphics::Gdi::{
+                SetBkColor, SetDCBrushColor, SetTextColor, DC_BRUSH,
+            };
+            let idx = SendDlgItemMessageW(window, STYLE, CB_GETCURSEL, 0, 0).max(0) as usize;
+            let (_, _, bg, fg) = STYLES[idx.min(STYLES.len() - 1)];
+            let dc = w as _;
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            SetTextColor(dc, fg);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
+        WM_COMMAND if w as u16 as i32 == STYLE && (w >> 16) as u32 == CBN_SELCHANGE => {
+            let idx = SendDlgItemMessageW(window, STYLE, CB_GETCURSEL, 0, 0).max(0) as usize;
+            let save = (|| {
+                let mut cfg = crate::ocr::preferences()?;
+                if cfg.is_null() {
+                    cfg = serde_json::json!({})
+                }
+                cfg["Translation"]["QuickTranslateStyle"] = idx.into();
+                let path = crate::settings::directory()
+                    .map_err(|e| e.to_string())?
+                    .join("recognition.json");
+                crate::settings::write_json(&path, &cfg).map_err(|e| e.to_string())
+            })();
+            if let Err(e) = save {
+                report(window, &e)
+            }
+            for id in [SOURCE, TEXT, DESTINATION] {
+                windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                    GetDlgItem(window, id),
+                    ptr::null(),
+                    1,
+                );
+            }
+        }
+        WM_DRAWITEM if w as i32 == workbench::IMAGE => {
+            workbench::paint(window, l);
+            return 1;
+        }
+        WM_COMMAND if workbench::command(window, w) => {}
+        message if message == workbench::LOCATE => workbench::locate_caret(window),
+        WM_COMMAND if w as u16 as i32 == COPY_SOURCE => {
+            if let Err(e) =
+                crate::capture::copy_unicode(&content(GetDlgItem(window, SOURCE), false), window)
+            {
+                report(window, &e);
+            }
+        }
+        WM_COMMAND if w as u16 as i32 == SWAP && GetWindowLongPtrW(window, GWLP_USERDATA) == 0 => {
+            let text = content(GetDlgItem(window, SOURCE), false);
+            if !text.trim().is_empty() {
+                let mut src = language(window, SRC_LANG);
+                if src == "auto" {
+                    src = crate::translation::detect_language(&text)
+                }
+                let mut dst = language(window, DST_LANG);
+                if dst == "auto" {
+                    dst = if src.starts_with("zh") {
+                        "en"
+                    } else {
+                        "zh-Hans"
+                    }
+                }
+                set_language(window, SRC_LANG, dst);
+                set_language(window, DST_LANG, src);
+                if let Err(e) = begin_translation(window) {
+                    report(window, &e)
+                }
+            }
+        }
         WM_TIMER if w == POLL => poll(window),
         WM_COMMAND if (w as i32 & 0xffff) == TRANSLATE => {
             if let Err(e) = translate_click(window) {
@@ -406,6 +666,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             DestroyWindow(window);
         }
         WM_NCDESTROY => {
+            VIEWS.with(|all| all.borrow_mut().remove(&(window as usize)));
             clear(window);
             return DefWindowProcW(window, msg, w, l);
         }

@@ -6,9 +6,7 @@ use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::{
-    pixels::{Frame, Rect},
-};
+use crate::pixels::{Frame, Rect};
 
 struct Apartment;
 
@@ -268,33 +266,75 @@ pub(crate) fn preferences() -> Result<serde_json::Value, String> {
     let settings = crate::settings::directory()
         .and_then(|dir| crate::settings::read_json(&dir.join("recognition.json")));
     match settings {
-        Ok(settings) => Ok(settings),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
+        Ok(settings)
+            if settings.is_object()
+                && (settings["Modes"].is_null() || settings["Modes"].is_object())
+                && (settings["CustomRules"].is_null()
+                    || settings["CustomRules"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(|item| item.is_object()))) =>
+        {
+            Ok(settings)
+        }
+        Ok(_) => Err("识别设置文件格式错误。".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::json!({})),
         Err(e) => Err(format!("无法读取识别设置：{e}")),
     }
 }
 
-pub(crate) fn privacy_document(frame:&Frame)->Result<Vec<crate::privacy::document::Source>,String>{
-    Ok(read_lines(frame)?.into_iter().map(|l|crate::privacy::document::Source{text:l.text,bounds:l.bounds,words:l.words,word_bounds:l.word_bounds}).collect())
+pub(crate) fn privacy_document(
+    frame: &Frame,
+) -> Result<Vec<crate::privacy::document::Source>, String> {
+    Ok(read_lines(frame)?
+        .into_iter()
+        .map(|l| crate::privacy::document::Source {
+            text: l.text,
+            bounds: l.bounds,
+            words: l.words,
+            word_bounds: l.word_bounds,
+        })
+        .collect())
 }
 
-pub(crate) fn privacy_candidates(frame:&Frame, settings:&serde_json::Value,cancel:&std::sync::atomic::AtomicBool)->Result<Vec<crate::privacy::Candidate>,String>{
-    let mut candidates=Vec::new();
-    if crate::privacy::needs_text(settings){
-        let lines=read_lines(frame)?;
-        if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("已取消隐私扫描。".into())}
-        let text:Vec<_>=lines.iter().map(|l|crate::privacy::TextLine{text:&l.text,bounds:l.bounds,words:&l.words,word_bounds:&l.word_bounds}).collect();
-        candidates=crate::privacy::scan_text(&text,settings)?;
+pub(crate) fn privacy_candidates(
+    frame: &Frame,
+    settings: &serde_json::Value,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<crate::privacy::Candidate>, String> {
+    let mut candidates = Vec::new();
+    if crate::privacy::needs_text(settings) {
+        let lines = read_lines(frame)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("已取消隐私扫描。".into());
+        }
+        let text: Vec<_> = lines
+            .iter()
+            .map(|l| crate::privacy::TextLine {
+                text: &l.text,
+                bounds: l.bounds,
+                words: &l.words,
+                word_bounds: &l.word_bounds,
+            })
+            .collect();
+        candidates = crate::privacy::scan_text(&text, settings)?;
     }
-    candidates.extend(crate::privacy::visual::collect(frame,settings,cancel)?);
-    Ok(crate::privacy::prepare(candidates,frame.width,frame.height))
+    candidates.extend(crate::privacy::visual::collect(frame, settings, cancel)?);
+    Ok(crate::privacy::prepare(
+        candidates,
+        frame.width,
+        frame.height,
+    ))
 }
 
-pub fn redact(frame:Frame,owner:HWND)->Result<Option<Frame>,String>{
-    crate::review::review(frame,preferences()?,owner,true)
+pub fn redact(frame: Frame, owner: HWND) -> Result<Option<Frame>, String> {
+    crate::review::review(frame, preferences()?, owner, true)
 }
 
-pub fn review_before_output(frame:Frame,owner:HWND)->Result<Option<Frame>,String>{
-    let settings=preferences()?;
-    if settings["ScanAutomatically"]==true{crate::review::review(frame,settings,owner,false)}else{Ok(Some(frame))}
+pub fn review_before_output(frame: Frame, owner: HWND) -> Result<Option<Frame>, String> {
+    let settings = preferences()?;
+    if settings["ScanAutomatically"] == true {
+        crate::review::review(frame, settings, owner, false)
+    } else {
+        Ok(Some(frame))
+    }
 }

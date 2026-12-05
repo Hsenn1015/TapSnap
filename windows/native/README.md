@@ -1,6 +1,6 @@
 # TapSnap Windows Rust 预览版
 
-独立的 Windows 桌面程序，使用 Win32、Windows Imaging Component 和 Media Foundation。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
+独立的 Windows 桌面程序，使用 Win32、Windows Imaging Component 和 Media Foundation。基础包静态链接 Visual C++ 运行库。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
 
 ## 安装和试用
 

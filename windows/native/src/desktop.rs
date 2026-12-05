@@ -45,6 +45,8 @@ mod shortcut_window;
 mod text_reader;
 #[path = "translation_options.rs"]
 mod translation_options;
+#[path = "window_shortcut.rs"]
+mod window_shortcut;
 pub(crate) use overlay::draw_recording_ink;
 use overlay::Mode;
 
@@ -445,6 +447,7 @@ unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LP
         }
         TRAY_EVENT if l as u32 == WM_RBUTTONUP => choose_tray_action(window),
         WM_DESTROY => {
+            window_shortcut::clear();
             tray(window, NIM_DELETE);
             RemoveClipboardFormatListener(window);
             for i in 1..=COMMANDS.len() {
@@ -551,6 +554,14 @@ unsafe fn message_loop() -> Result<(), String> {
             ),
         );
     }
+    if let Ok(settings) = floating::config() {
+        let _ = window_shortcut::change(
+            window,
+            settings["AppSnapshotTrigger"]
+                .as_str()
+                .unwrap_or("DoubleCtrl"),
+        );
+    }
     let mut message: MSG = mem::zeroed();
     loop {
         match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
@@ -559,6 +570,7 @@ unsafe fn message_loop() -> Result<(), String> {
             _ => {
                 if shortcut_window::intercept(&message)
                     || crate::history::intercept(&message)
+                    || text_reader::intercept(&message)
                     || overlay::edit_key(&message)
                 {
                     continue;

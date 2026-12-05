@@ -11,7 +11,7 @@ use windows_sys::{
 };
 
 pub(super) const FIRST: usize = 600;
-pub(super) const LAST: usize = FIRST + 19;
+pub(super) const LAST: usize = FIRST + 58;
 const FORMATS: &[&str] = &["png", "jpg", "webp", "avif", "heic", "tiff", "bmp", "gif"];
 const OPTIONS: &[(&str, &str, bool)] = &[
     ("CopyAfterConfirm", "确认截图时复制", true),
@@ -22,7 +22,20 @@ const OPTIONS: &[(&str, &str, bool)] = &[
     ("RecordSystemAudio", "录制系统声音", false),
     ("RecordMicrophone", "录制麦克风", false),
     ("RecordCamera", "录制摄像头画中画", false),
+    ("RecordShowClicks", "显示鼠标点击", false),
+    ("RecordShowScrolls", "显示滚轮方向", false),
+    ("ShowMagnifier", "框选时显示放大镜", true),
+    ("ShowSelectionSize", "显示选区尺寸", true),
+    ("AutoSnapSelection", "自动吸附窗口", true),
 ];
+const TRIGGERS: &[&str] = &[
+    "DoubleCtrl",
+    "DoubleAlt",
+    "DoubleShift",
+    "CustomShortcut",
+    "Off",
+];
+const OUTPUTS: &[&str] = &["Copy", "Pin", "Edit", "Save"];
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const STARTUP: *const u16 = w!("TapSnap Rust Preview");
 
@@ -76,7 +89,7 @@ pub(super) unsafe fn append(parent: HMENU) {
         return;
     }
     for (i, (key, title, default)) in OPTIONS.iter().enumerate() {
-        if i == 4 {
+        if i == 4 || i == 10 {
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         }
         menu_item(
@@ -88,7 +101,7 @@ pub(super) unsafe fn append(parent: HMENU) {
     }
     menu_item(
         menu,
-        FIRST + 8,
+        FIRST + 20,
         "60 FPS 录屏",
         config["RecordFrameRate"].as_u64() == Some(60),
     );
@@ -98,7 +111,7 @@ pub(super) unsafe fn append(parent: HMENU) {
         for (i, ext) in FORMATS.iter().enumerate() {
             menu_item(
                 format,
-                FIRST + 10 + i,
+                FIRST + 30 + i,
                 &ext.to_ascii_uppercase(),
                 config["SaveFormat"]
                     .as_str()
@@ -113,10 +126,46 @@ pub(super) unsafe fn append(parent: HMENU) {
             wide("默认图片格式").as_ptr(),
         );
     }
-    menu_item(menu, FIRST + 18, "选择截图保存目录…", false);
+    let snap = CreatePopupMenu();
+    if !snap.is_null() {
+        for (i, title) in [
+            "双击 Ctrl",
+            "双击 Alt",
+            "双击 Shift",
+            "自定义快捷键",
+            "关闭双击触发",
+        ]
+        .iter()
+        .enumerate()
+        {
+            menu_item(
+                snap,
+                FIRST + 50 + i,
+                title,
+                config["AppSnapshotTrigger"]
+                    .as_str()
+                    .unwrap_or("DoubleCtrl")
+                    == TRIGGERS[i],
+            );
+        }
+        AppendMenuW(snap, MF_SEPARATOR, 0, ptr::null());
+        for (i, title) in ["截取后复制", "截取后贴图", "截取后编辑", "截取后保存"]
+            .iter()
+            .enumerate()
+        {
+            menu_item(
+                snap,
+                FIRST + 55 + i,
+                title,
+                config["AppSnapshotOutput"].as_str().unwrap_or("Copy") == OUTPUTS[i],
+            );
+        }
+        AppendMenuW(menu, MF_POPUP, snap as usize, wide("活动窗口快照").as_ptr());
+    }
+    menu_item(menu, FIRST + 38, "选择截图保存目录…", false);
     menu_item(
         menu,
-        FIRST + 19,
+        FIRST + 39,
         "登录 Windows 时启动预览版",
         launch_at_login(),
     );
@@ -135,7 +184,7 @@ pub(super) unsafe fn apply(owner: HWND, id: usize) -> Result<(), String> {
             let current = floating::config().map_err(|e| e.to_string())?;
             (key, (!current[key].as_bool().unwrap_or(default)).into())
         }
-        8 => {
+        20 => {
             let current = floating::config().map_err(|e| e.to_string())?;
             (
                 "RecordFrameRate",
@@ -147,8 +196,8 @@ pub(super) unsafe fn apply(owner: HWND, id: usize) -> Result<(), String> {
                 .into(),
             )
         }
-        i @ 10..=17 => ("SaveFormat", FORMATS[i - 10].into()),
-        18 => {
+        i @ 30..=37 => ("SaveFormat", FORMATS[i - 30].into()),
+        38 => {
             let mut display = vec![0u16; 260];
             let info = BROWSEINFOW {
                 hwndOwner: owner,
@@ -177,7 +226,23 @@ pub(super) unsafe fn apply(owner: HWND, id: usize) -> Result<(), String> {
                 path.to_str().ok_or("目录名称无法写入设置。")?.into(),
             )
         }
-        19 => return set_startup(!launch_at_login()),
+        39 => return set_startup(!launch_at_login()),
+        idx @ 50..=54 => {
+            let trigger = TRIGGERS[idx - 50];
+            let old = floating::config().map_err(|e| e.to_string())?;
+            super::window_shortcut::change(owner, trigger)?;
+            let result = floating::update_settings(|cfg| {
+                cfg.insert("AppSnapshotTrigger".into(), trigger.into());
+            });
+            if result.is_err() {
+                let _ = super::window_shortcut::change(
+                    owner,
+                    old["AppSnapshotTrigger"].as_str().unwrap_or("DoubleCtrl"),
+                );
+            }
+            return result;
+        }
+        idx @ 55..=58 => ("AppSnapshotOutput", OUTPUTS[idx - 55].into()),
         _ => return Ok(()),
     };
     floating::update_settings(|settings| {

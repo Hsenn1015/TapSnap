@@ -18,185 +18,378 @@ pub(super) struct Review {
 
 impl Review {
     pub(super) fn new(frame: Frame, horizontal: bool) -> Self {
-        Self { frame:Rc::new(frame),horizontal,start:0,end:0,detailed:false,scroll:0 }
+        Self {
+            frame: Rc::new(frame),
+            horizontal,
+            start: 0,
+            end: 0,
+            detailed: false,
+            scroll: 0,
+        }
     }
-    fn length(&self)->u32 {
-        if self.horizontal { self.frame.width } else {self.frame.height}
-    }
-
-    fn region(&self)->Rect {
-        let f=&self.frame;
-        let (x,y)=(f.x,f.y);
+    fn length(&self) -> u32 {
         if self.horizontal {
-            Rect{left:x+self.start as i32,top:y,right:x+(f.width-self.end) as i32,bottom:y+f.height as i32}
+            self.frame.width
         } else {
-            Rect{left:x,top:y+self.start as i32,right:x+f.width as i32,bottom:y+(f.height-self.end) as i32}
+            self.frame.height
         }
     }
 
-    pub(super) fn output(&self)->Result<Rc<Frame>,String>{
-        if self.start==0 && self.end==0 {return Ok(Rc::clone(&self.frame));}
-        self.frame.crop(self.region()).map(Rc::new).ok_or_else(||"裁切区域无效".into())
+    fn region(&self) -> Rect {
+        let f = &self.frame;
+        let (x, y) = (f.x, f.y);
+        if self.horizontal {
+            Rect {
+                left: x + self.start as i32,
+                top: y,
+                right: x + (f.width - self.end) as i32,
+                bottom: y + f.height as i32,
+            }
+        } else {
+            Rect {
+                left: x,
+                top: y + self.start as i32,
+                right: x + f.width as i32,
+                bottom: y + (f.height - self.end) as i32,
+            }
+        }
     }
 
-    fn blank_end(&self)->u32 {
-        let f=&self.frame;
-        let cross=if self.horizontal{f.height}else{f.width};
-        let checked=self.length()-self.end;
+    pub(super) fn output(&self) -> Result<Rc<Frame>, String> {
+        if self.start == 0 && self.end == 0 {
+            return Ok(Rc::clone(&self.frame));
+        }
+        self.frame
+            .crop(self.region())
+            .map(Rc::new)
+            .ok_or_else(|| "裁切区域无效".into())
+    }
+
+    fn blank_end(&self) -> u32 {
+        let f = &self.frame;
+        let cross = if self.horizontal { f.height } else { f.width };
+        let checked = self.length() - self.end;
         for i in (self.start..checked).rev() {
-            let any_mark=(0..cross).any(|c|{
-                let (x,y)=if self.horizontal{(i,c)}else{(c,i)};
-                let offset=(y as usize*f.width as usize+x as usize)*4;
-                let p=&f.bgra[offset..offset+4];
-                p[3]!=0 && p!=[255,255,255,255]
+            let any_mark = (0..cross).any(|c| {
+                let (x, y) = if self.horizontal { (i, c) } else { (c, i) };
+                let offset = (y as usize * f.width as usize + x as usize) * 4;
+                let p = &f.bgra[offset..offset + 4];
+                p[3] != 0 && p != [255, 255, 255, 255]
             });
-            if any_mark{return checked-1-i;}
+            if any_mark {
+                return checked - 1 - i;
+            }
         }
         0
     }
 }
 
-pub(super) unsafe fn show(hwnd:HWND,horizontal:bool)->Result<(),String>{
+pub(super) unsafe fn show(hwnd: HWND, horizontal: bool) -> Result<(), String> {
     // Reuse the capturing window so there is never an intermediate full-resolution copy.
-    let monitor=MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST);
-    let mut info:MONITORINFO=zeroed();info.cbSize=size_of::<MONITORINFO>() as u32;
-    if GetMonitorInfoW(monitor,&mut info)==0{return Err(std::io::Error::last_os_error().to_string());}
-    let area=info.rcWork;
-    let w=(area.right-area.left).min(700);let h=(area.bottom-area.top).min(620);
-    SetWindowPos(hwnd,HWND_NOTOPMOST,area.left+(area.right-area.left-w)/2,area.top+(area.bottom-area.top-h)/2,
-        w,h,SWP_NOACTIVATE);
-    let (start,end)=if horizontal{("左侧裁切（px）","右侧裁切（px）")}else{("顶部裁切（px）","底部裁切（px）")};
-    let controls=[
-        (EDIT,"BUTTON","标注编辑",278,5,88,28,0),
-        (SCALE,"BUTTON","适配宽度",374,5,98,28,0),
-        (0,"STATIC",start,8,48,98,23,0),(START,"EDIT","0",108,44,66,25,WS_BORDER|ES_NUMBER as u32),
-        (0,"STATIC",end,182,48,98,23,0),(END,"EDIT","0",282,44,66,25,WS_BORDER|ES_NUMBER as u32),
-        (BLANK,"BUTTON","去除末端留白",356,42,112,28,0),(RESET,"BUTTON","重置裁切",476,42,88,28,0),
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let mut info: MONITORINFO = zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(monitor, &mut info) == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let area = info.rcWork;
+    let w = (area.right - area.left).min(700);
+    let h = (area.bottom - area.top).min(620);
+    SetWindowPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        area.left + (area.right - area.left - w) / 2,
+        area.top + (area.bottom - area.top - h) / 2,
+        w,
+        h,
+        SWP_NOACTIVATE,
+    );
+    let (start, end) = if horizontal {
+        ("左侧裁切（px）", "右侧裁切（px）")
+    } else {
+        ("顶部裁切（px）", "底部裁切（px）")
+    };
+    let controls = [
+        (EDIT, "BUTTON", "标注编辑", 278, 5, 88, 28, 0),
+        (SCALE, "BUTTON", "适配宽度", 374, 5, 98, 28, 0),
+        (0, "STATIC", start, 8, 48, 98, 23, 0),
+        (
+            START,
+            "EDIT",
+            "0",
+            108,
+            44,
+            66,
+            25,
+            WS_BORDER | ES_NUMBER as u32,
+        ),
+        (0, "STATIC", end, 182, 48, 98, 23, 0),
+        (
+            END,
+            "EDIT",
+            "0",
+            282,
+            44,
+            66,
+            25,
+            WS_BORDER | ES_NUMBER as u32,
+        ),
+        (BLANK, "BUTTON", "去除末端留白", 356, 42, 112, 28, 0),
+        (RESET, "BUTTON", "重置裁切", 476, 42, 88, 28, 0),
     ];
-    for (id,kind,label,x,y,w,h,flags) in controls {
-        let label=if id==SCALE && horizontal{"适配高度"}else{label};
-        let control=CreateWindowExW(0,wide(kind).as_ptr(),wide(label).as_ptr(),WS_CHILD|WS_VISIBLE|WS_TABSTOP|flags,
-            x,y,w,h,hwnd,id as HMENU,GetModuleHandleW(null()),null());
-        if control.is_null(){return Err(std::io::Error::last_os_error().to_string());}
-        if matches!(id,START|END){ SendMessageW(control,0x00c5,7,0); } // EM_SETLIMITTEXT
+    for (id, kind, label, x, y, w, h, flags) in controls {
+        let label = if id == SCALE && horizontal {
+            "适配高度"
+        } else {
+            label
+        };
+        let control = CreateWindowExW(
+            0,
+            wide(kind).as_ptr(),
+            wide(label).as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | flags,
+            x,
+            y,
+            w,
+            h,
+            hwnd,
+            id as HMENU,
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if control.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if matches!(id, START | END) {
+            SendMessageW(control, 0x00c5, 7, 0);
+        } // EM_SETLIMITTEXT
     }
     Ok(())
 }
 
-pub(super) unsafe fn refresh(hwnd:HWND,session:&Session){
-    let title_text=session.review.borrow().as_ref().map(|r|{
-        let rect=r.region();
-        format!("预览 · {} × {}",rect.right-rect.left,rect.bottom-rect.top)
+pub(super) unsafe fn refresh(hwnd: HWND, session: &Session) {
+    let title_text = session.review.borrow().as_ref().map(|r| {
+        let rect = r.region();
+        format!(
+            "预览 · {} × {}",
+            rect.right - rect.left,
+            rect.bottom - rect.top
+        )
     });
-    if let Some(text)=title_text {title(hwnd,&text);}
-    InvalidateRect(hwnd,null(),1);
+    if let Some(text) = title_text {
+        title(hwnd, &text);
+    }
+    InvalidateRect(hwnd, null(), 1);
 }
 
-pub(super) unsafe fn command(hwnd:HWND,session:&Session,id:usize,notification:usize){
-    if !matches!(id,START|END|BLANK|RESET|SCALE){ return; }
-    let mut editor_updates=Vec::new();
-    let mut feedback=None;
+pub(super) unsafe fn command(hwnd: HWND, session: &Session, id: usize, notification: usize) {
+    if !matches!(id, START | END | BLANK | RESET | SCALE) {
+        return;
+    }
+    let mut editor_updates = Vec::new();
+    let mut feedback = None;
     {
-        let mut guard=session.review.borrow_mut();
-        let Some(view)=guard.as_mut()else{return;};
+        let mut guard = session.review.borrow_mut();
+        let Some(view) = guard.as_mut() else {
+            return;
+        };
         match id {
-            START|END if notification==EN_CHANGE as usize || notification==EN_KILLFOCUS as usize => {
-                let input=GetDlgItem(hwnd,id as i32);
-                let mut buf=[0u16;16];
-                let n=GetWindowTextW(input,buf.as_mut_ptr(),buf.len() as i32).max(0) as usize;
-                let entered=String::from_utf16_lossy(&buf[..n]).parse::<u32>().unwrap_or(0);
-                let max=view.length()-1-if id==START{view.end}else{view.start};
-                let actual=entered.min(max);
-                if id==START{view.start=actual}else{view.end=actual}
-                if entered!=actual || (n==0 && notification==EN_KILLFOCUS as usize) {editor_updates.push((id,actual));}
+            START | END
+                if notification == EN_CHANGE as usize || notification == EN_KILLFOCUS as usize =>
+            {
+                let input = GetDlgItem(hwnd, id as i32);
+                let mut buf = [0u16; 16];
+                let n = GetWindowTextW(input, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+                let entered = String::from_utf16_lossy(&buf[..n])
+                    .parse::<u32>()
+                    .unwrap_or(0);
+                let max = view.length() - 1 - if id == START { view.end } else { view.start };
+                let actual = entered.min(max);
+                if id == START {
+                    view.start = actual
+                } else {
+                    view.end = actual
+                }
+                if entered != actual || (n == 0 && notification == EN_KILLFOCUS as usize) {
+                    editor_updates.push((id, actual));
+                }
             }
             BLANK => {
-                let blank=view.blank_end();
-                if blank==0{feedback=Some("没有可去除的纯白或透明末端留白");}
-                else{view.end+=blank;editor_updates.push((END,view.end));}
+                let blank = view.blank_end();
+                if blank == 0 {
+                    feedback = Some("没有可去除的纯白或透明末端留白");
+                } else {
+                    view.end += blank;
+                    editor_updates.push((END, view.end));
+                }
             }
-            RESET=>{view.start=0;view.end=0;editor_updates.extend([(START,0),(END,0)]);}
-            SCALE=>{view.detailed=!view.detailed;}
-            _=>return,
+            RESET => {
+                view.start = 0;
+                view.end = 0;
+                editor_updates.extend([(START, 0), (END, 0)]);
+            }
+            SCALE => {
+                view.detailed = !view.detailed;
+            }
+            _ => return,
         }
-        view.scroll=0;
+        view.scroll = 0;
     }
     // SetWindowTextW synchronously sends EN_CHANGE. Release the document borrow first.
-    for (id,value) in editor_updates {SetWindowTextW(GetDlgItem(hwnd,id as i32),wide(&value.to_string()).as_ptr());}
-    if id==SCALE {
-        let detailed=session.review.borrow().as_ref().is_some_and(|r|r.detailed);
-        SetWindowTextW(GetDlgItem(hwnd,SCALE as i32),wide(if detailed{"显示全图"}else if session.horizontal{"适配高度"}else{"适配宽度"}).as_ptr());
+    for (id, value) in editor_updates {
+        SetWindowTextW(
+            GetDlgItem(hwnd, id as i32),
+            wide(&value.to_string()).as_ptr(),
+        );
     }
-    refresh(hwnd,session);
-    if let Some(message)=feedback{crate::desktop::report(hwnd,message);}
+    if id == SCALE {
+        let detailed = session.review.borrow().as_ref().is_some_and(|r| r.detailed);
+        SetWindowTextW(
+            GetDlgItem(hwnd, SCALE as i32),
+            wide(if detailed {
+                "显示全图"
+            } else if session.horizontal {
+                "适配高度"
+            } else {
+                "适配宽度"
+            })
+            .as_ptr(),
+        );
+    }
+    refresh(hwnd, session);
+    if let Some(message) = feedback {
+        crate::desktop::report(hwnd, message);
+    }
 }
 
-pub(super) unsafe fn scroll(hwnd:HWND,session:&Session,delta:i16){
-    if let Some(view)=session.review.borrow_mut().as_mut(){
+pub(super) unsafe fn scroll(hwnd: HWND, session: &Session, delta: i16) {
+    if let Some(view) = session.review.borrow_mut().as_mut() {
         if view.detailed {
-            let step=i64::from(delta)*2;
-            view.scroll=(i64::from(view.scroll)-step).clamp(0,i64::from(view.length()-view.start-view.end)-1) as u32;
+            let step = i64::from(delta) * 2;
+            view.scroll = (i64::from(view.scroll) - step)
+                .clamp(0, i64::from(view.length() - view.start - view.end) - 1)
+                as u32;
         }
     }
-    InvalidateRect(hwnd,null(),0);
+    InvalidateRect(hwnd, null(), 0);
 }
 
-pub(super) unsafe fn paint(hwnd:HWND,session:&Session) {
-    let mut ps:PAINTSTRUCT=zeroed();
-    let dc=BeginPaint(hwnd,&mut ps);
-    let mut client:RECT=zeroed();GetClientRect(hwnd,&mut client);
-    let (available_w,available_h)=((client.right-16).max(1) as u32,(client.bottom-86).max(1) as u32);
-    if let Some(view)=session.review.borrow().as_ref(){
-        let f=&view.frame;let r=view.region();
-        let (mut x,mut y)=((r.left-f.x) as u32,(r.top-f.y) as u32);
-        let (w,h)=((r.right-r.left) as u32,(r.bottom-r.top) as u32);
-        let (sx,sy)=(f64::from(available_w)/f64::from(w),f64::from(available_h)/f64::from(h));
-        let scale=if view.detailed {if view.horizontal{sy}else{sx}}else{sx.min(sy)}.min(1.0);
-        let (nw,nh)=((f64::from(w)*scale).round().clamp(1.0,f64::from(available_w)) as u32,
-            (f64::from(h)*scale).round().clamp(1.0,f64::from(available_h)) as u32);
-        if view.detailed {
-            if view.horizontal{x+=view.scroll.min(w.saturating_sub((f64::from(nw)/scale).ceil() as u32));}
-            else{y+=view.scroll.min(h.saturating_sub((f64::from(nh)/scale).ceil() as u32));}
+pub(super) unsafe fn paint(hwnd: HWND, session: &Session) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(hwnd, &mut ps);
+    let mut client: RECT = zeroed();
+    GetClientRect(hwnd, &mut client);
+    let (available_w, available_h) = (
+        (client.right - 16).max(1) as u32,
+        (client.bottom - 86).max(1) as u32,
+    );
+    if let Some(view) = session.review.borrow().as_ref() {
+        let f = &view.frame;
+        let r = view.region();
+        let (mut x, mut y) = ((r.left - f.x) as u32, (r.top - f.y) as u32);
+        let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+        let (sx, sy) = (
+            f64::from(available_w) / f64::from(w),
+            f64::from(available_h) / f64::from(h),
+        );
+        let scale = if view.detailed {
+            if view.horizontal {
+                sy
+            } else {
+                sx
+            }
+        } else {
+            sx.min(sy)
         }
-        // Sample only on-screen pixels, including when a long edge exceeds a GDI bitmap's screen-coordinate range.
-        let mut pixels=Vec::with_capacity(nw as usize*nh as usize*4);
-        for row in 0..nh {
-            let vy=(y+(f64::from(row)/scale) as u32).min(f.height-1);
-            for col in 0..nw {
-                let vx=(x+(f64::from(col)/scale) as u32).min(f.width-1);
-                let at=(vy as usize*f.width as usize+vx as usize)*4;
-                pixels.extend_from_slice(&f.bgra[at..at+4]);
+        .min(1.0);
+        let (nw, nh) = (
+            (f64::from(w) * scale)
+                .round()
+                .clamp(1.0, f64::from(available_w)) as u32,
+            (f64::from(h) * scale)
+                .round()
+                .clamp(1.0, f64::from(available_h)) as u32,
+        );
+        if view.detailed {
+            if view.horizontal {
+                x += view
+                    .scroll
+                    .min(w.saturating_sub((f64::from(nw) / scale).ceil() as u32));
+            } else {
+                y += view
+                    .scroll
+                    .min(h.saturating_sub((f64::from(nh) / scale).ceil() as u32));
             }
         }
-        let mut format:BITMAPINFO=zeroed();
-        format.bmiHeader.biSize=size_of::<BITMAPINFOHEADER>() as u32;
-        format.bmiHeader.biWidth=nw as i32;format.bmiHeader.biHeight=-(nh as i32);
-        format.bmiHeader.biPlanes=1;format.bmiHeader.biBitCount=32;
-        let left=8+(available_w-nw) as i32/2;let top=78+(available_h-nh) as i32/2;
-        SetDIBitsToDevice(dc,left,top,nw,nh,0,0,0,nh,pixels.as_ptr().cast(),&format,DIB_RGB_COLORS);
+        // Sample only on-screen pixels, including when a long edge exceeds a GDI bitmap's screen-coordinate range.
+        let mut pixels = Vec::with_capacity(nw as usize * nh as usize * 4);
+        for row in 0..nh {
+            let vy = (y + (f64::from(row) / scale) as u32).min(f.height - 1);
+            for col in 0..nw {
+                let vx = (x + (f64::from(col) / scale) as u32).min(f.width - 1);
+                let at = (vy as usize * f.width as usize + vx as usize) * 4;
+                pixels.extend_from_slice(&f.bgra[at..at + 4]);
+            }
+        }
+        let mut format: BITMAPINFO = zeroed();
+        format.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        format.bmiHeader.biWidth = nw as i32;
+        format.bmiHeader.biHeight = -(nh as i32);
+        format.bmiHeader.biPlanes = 1;
+        format.bmiHeader.biBitCount = 32;
+        let left = 8 + (available_w - nw) as i32 / 2;
+        let top = 78 + (available_h - nh) as i32 / 2;
+        SetDIBitsToDevice(
+            dc,
+            left,
+            top,
+            nw,
+            nh,
+            0,
+            0,
+            0,
+            nh,
+            pixels.as_ptr().cast(),
+            &format,
+            DIB_RGB_COLORS,
+        );
     }
-    EndPaint(hwnd,&ps);
+    EndPaint(hwnd, &ps);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn trims_both_axes_without_losing_faint_marks_or_cropping_a_blank_page(){
-        let mut frame=Frame{x:-104,y:-40,width:6,height:7,bgra:vec![255;6*7*4]};
-        let at=(3*6+2)*4;
-        frame.bgra[at]=254;
-        let mut view=Review::new(frame.clone(),false);
-        assert_eq!(view.blank_end(),3);
-        view.start=2;view.end=view.blank_end();
-        let result=view.output().unwrap();
-        assert_eq!((result.x,result.y,result.width,result.height),(-104,-38,6,2));
-        let mut view=Review::new(frame.clone(),true);
-        assert_eq!(view.blank_end(),3);
-        view.start=1;view.end=view.blank_end();
-        let result=view.output().unwrap();
-        assert_eq!((result.x,result.y,result.width,result.height),(-103,-40,2,7));
-        frame.bgra[at+3]=0;
-        assert_eq!(Review::new(frame,true).blank_end(),0);
+    fn trims_both_axes_without_losing_faint_marks_or_cropping_a_blank_page() {
+        let mut frame = Frame {
+            x: -104,
+            y: -40,
+            width: 6,
+            height: 7,
+            bgra: vec![255; 6 * 7 * 4],
+        };
+        let at = (3 * 6 + 2) * 4;
+        frame.bgra[at] = 254;
+        let mut view = Review::new(frame.clone(), false);
+        assert_eq!(view.blank_end(), 3);
+        view.start = 2;
+        view.end = view.blank_end();
+        let result = view.output().unwrap();
+        assert_eq!(
+            (result.x, result.y, result.width, result.height),
+            (-104, -38, 6, 2)
+        );
+        let mut view = Review::new(frame.clone(), true);
+        assert_eq!(view.blank_end(), 3);
+        view.start = 1;
+        view.end = view.blank_end();
+        let result = view.output().unwrap();
+        assert_eq!(
+            (result.x, result.y, result.width, result.height),
+            (-103, -40, 2, 7)
+        );
+        frame.bgra[at + 3] = 0;
+        assert_eq!(Review::new(frame, true).blank_end(), 0);
     }
 }

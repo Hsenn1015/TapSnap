@@ -67,7 +67,7 @@ impl Drop for CaptureSurface {
 }
 
 pub fn snapshot() -> Result<Frame, String> {
-    let _windows=crate::capture_windows::CaptureWindows::prepare();
+    let _windows = crate::capture_windows::CaptureWindows::prepare();
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -78,7 +78,7 @@ pub fn snapshot() -> Result<Frame, String> {
 }
 
 pub fn snapshot_region(rect: Rect) -> Result<Frame, String> {
-    let _windows=crate::capture_windows::CaptureWindows::prepare();
+    let _windows = crate::capture_windows::CaptureWindows::prepare();
     snapshot_recording(rect, false)
 }
 
@@ -120,6 +120,51 @@ unsafe fn draw_cursor(dc: HDC, x: i32, y: i32) {
 }
 
 fn capture_at(x: i32, y: i32, width: i32, height: i32, cursor: bool) -> Result<Frame, String> {
+    capture_with(x, y, width, height, |screen, memory| unsafe {
+        if BitBlt(
+            memory,
+            0,
+            0,
+            width,
+            height,
+            screen,
+            x,
+            y,
+            SRCCOPY | CAPTUREBLT,
+        ) == 0
+        {
+            return Err(last_error("读取屏幕像素失败"));
+        }
+        if cursor {
+            draw_cursor(memory, x, y);
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn print_window(hwnd: HWND, outer: Rect) -> Result<Frame, String> {
+    let w = outer.right.checked_sub(outer.left).ok_or("窗口宽度无效")?;
+    let h = outer.bottom.checked_sub(outer.top).ok_or("窗口高度无效")?;
+    if w <= 0 || h <= 0 || Frame::byte_len(w as u32, h as u32).is_none_or(|n| n > 512 * 1024 * 1024)
+    {
+        return Err("窗口尺寸无效".into());
+    }
+    capture_with(outer.left, outer.top, w, h, |_, memory| unsafe {
+        if windows_sys::Win32::Storage::Xps::PrintWindow(hwnd, memory, 2) == 0 {
+            Err(last_error("无法绘制窗口内容"))
+        } else {
+            Ok(())
+        }
+    })
+}
+
+fn capture_with(
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+    draw: impl FnOnce(HDC, HDC) -> Result<(), String>,
+) -> Result<Frame, String> {
     if width <= 0 || height <= 0 {
         return Err("没有可用的截图区域。".into());
     }
@@ -160,23 +205,7 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32, cursor: bool) -> Result<F
             return Err(last_error("加载截图缓冲区失败"));
         }
         surface.previous = previous;
-        if BitBlt(
-            surface.memory,
-            0,
-            0,
-            width,
-            height,
-            surface.screen,
-            x,
-            y,
-            SRCCOPY | CAPTUREBLT,
-        ) == 0
-        {
-            return Err(last_error("读取屏幕像素失败"));
-        }
-        if cursor {
-            draw_cursor(surface.memory, x, y);
-        }
+        draw(surface.screen, surface.memory)?;
         if GdiFlush() == 0 {
             return Err(last_error("刷新截图像素失败"));
         }
