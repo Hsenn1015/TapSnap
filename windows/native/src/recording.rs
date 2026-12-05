@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "recording_audio.rs"]
 mod audio;
+#[path = "recording_camera.rs"]
+mod camera;
 #[path = "recording_gif.rs"]
 mod gif_export;
 #[path = "recording_review.rs"]
@@ -43,6 +45,7 @@ pub fn stop_if_active() -> bool {
 #[derive(Clone, Copy)]
 struct Preferences {
     cursor: bool,
+    camera: bool,
     fps: u32,
     audio_filter: u32,
 }
@@ -55,6 +58,7 @@ impl Preferences {
         let system = data["RecordSystemAudio"].as_bool().unwrap_or(false);
         let mic = data["RecordMicrophone"].as_bool().unwrap_or(false);
         Self {
+            camera: data["RecordCamera"].as_bool().unwrap_or(false),
             cursor: data["RecordCursor"].as_bool().unwrap_or(true),
             fps: if data["RecordFrameRate"].as_u64().unwrap_or(30) >= 60 {
                 60
@@ -167,8 +171,44 @@ fn record(
         }
         result => result?,
     };
+    // Device setup and its permission dialogs are outside the captured timeline.
+    encoder.set_paused(true, Duration::ZERO)?;
+    let camera = if prefs.camera {
+        match camera::Camera::start() {
+            Ok(camera) => Some(camera),
+            Err(error) => {
+                let message: Vec<u16> = format!("无法打开摄像头：{error}\n是否继续只录屏幕？")
+                    .encode_utf16()
+                    .chain([0])
+                    .collect();
+                if unsafe {
+                    MessageBoxW(
+                        controls.0,
+                        message.as_ptr(),
+                        w!("TapSnap 录屏"),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                    )
+                } != IDYES
+                {
+                    return Ok(());
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let _windows = crate::capture_windows::CaptureWindows::prepare();
+    let capture_frame = || -> Result<_, String> {
+        let mut frame = snapshot_recording(rect, prefs.cursor)?;
+        if let Some(camera) = &camera {
+            camera.draw(&mut frame);
+        }
+        Ok(frame)
+    };
+    let mut last = capture_frame()?;
+    encoder.set_paused(false, Duration::ZERO)?;
     let start = Instant::now();
-    let mut last = snapshot_recording(rect, prefs.cursor)?;
     let mut last_time = Duration::ZERO;
     let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = start + interval;
@@ -203,7 +243,7 @@ fn record(
             if let Some(since) = paused_at.take() {
                 paused_total += now - since;
                 encoder.set_paused(false, last_time)?;
-                last = snapshot_recording(rect, prefs.cursor)?;
+                last = capture_frame()?;
                 next = now + interval;
                 shown_seconds = u64::MAX;
             }
@@ -230,13 +270,14 @@ fn record(
             );
             continue;
         }
-        let current = snapshot_recording(rect, prefs.cursor)?;
+        let current = capture_frame()?;
         let stamp = start.elapsed().saturating_sub(paused_total);
         encoder.push(&last, last_time, stamp - last_time)?;
         last_time = stamp;
         last = current;
         next = start + stamp + paused_total + interval;
     };
+    drop(camera);
     encoder.push(
         &last,
         last_time,

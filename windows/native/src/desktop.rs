@@ -29,10 +29,14 @@ mod annotation_style;
 mod editor_view;
 #[path = "floating.rs"]
 mod floating;
+#[path = "general_menu.rs"]
+mod general_menu;
 #[path = "overlay.rs"]
 mod overlay;
 #[path = "presets.rs"]
 mod presets;
+#[path = "privacy_options.rs"]
+mod privacy_options;
 #[path = "recognition_menu.rs"]
 mod recognition_menu;
 #[path = "shortcut_window.rs"]
@@ -41,6 +45,7 @@ mod shortcut_window;
 mod text_reader;
 #[path = "translation_options.rs"]
 mod translation_options;
+pub(crate) use overlay::draw_recording_ink;
 use overlay::Mode;
 
 const TRAY_EVENT: u32 = WM_APP + 1;
@@ -60,6 +65,7 @@ const TRANSLATION_SETTINGS: usize = 26;
 const OPEN_IMAGE: usize = 27;
 const EDIT_CLIPBOARD: usize = 28;
 const BALL: usize = 13;
+const GALLERY: usize = 15;
 const QUIT: usize = 16;
 const SETTINGS: usize = 17;
 const SHIFT_CONTROL: u32 = MOD_SHIFT | MOD_CONTROL;
@@ -155,6 +161,12 @@ const COMMANDS: &[Command] = &[
         label: "截图秒译",
         default: (SHIFT_CONTROL, 0x54),
         mode: Some(Mode::Translation),
+    },
+    Command {
+        key: "gallery",
+        label: "侧边画廊",
+        default: (SHIFT_CONTROL, 0x47),
+        mode: None,
     },
 ];
 
@@ -266,7 +278,7 @@ unsafe fn choose_tray_action(window: HWND) {
         TOGGLE_PINS,
         wide("显示 / 隐藏所有贴图").as_ptr(),
     );
-    AppendMenuW(menu, MF_STRING, PRIVACY, wide("手机/邮箱打码").as_ptr());
+    AppendMenuW(menu, MF_STRING, PRIVACY, wide("隐私打码").as_ptr());
     AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
     AppendMenuW(
         menu,
@@ -280,6 +292,7 @@ unsafe fn choose_tray_action(window: HWND) {
         TRANSLATION_SETTINGS,
         wide("翻译设置…").as_ptr(),
     );
+    general_menu::append(menu);
     recognition_menu::append(menu);
     AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
     AppendMenuW(menu, MF_STRING, QUIT, wide("退出 TapSnap").as_ptr());
@@ -300,10 +313,10 @@ unsafe fn choose_tray_action(window: HWND) {
     dispatch(window, command as usize, foreground);
 }
 
-pub(crate) fn read_image_text(frame:crate::pixels::Frame)->Result<(),String>{
-    let owner=unsafe{GetForegroundWindow()};
-    if let Some(frame)=crate::ocr::review_before_output(frame,owner)?{
-        unsafe{text_reader::start(text_reader::Task::Text,frame)}?;
+pub(crate) fn read_image_text(frame: crate::pixels::Frame) -> Result<(), String> {
+    let owner = unsafe { GetForegroundWindow() };
+    if let Some(frame) = crate::ocr::review_before_output(frame, owner)? {
+        unsafe { text_reader::start(text_reader::Task::Text, frame) }?;
     }
     Ok(())
 }
@@ -343,6 +356,7 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
         TOOLBAR => floating::toggle(window, false),
         BALL => floating::toggle(window, true),
         HISTORY => crate::history::show(window),
+        GALLERY => crate::history::gallery(window),
         PIN_CLIPBOARD => {
             if let Err(e) = crate::pin::from_clipboard(window) {
                 report(window, &e);
@@ -363,8 +377,20 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
                 report(window, &e);
             }
         }
+        general_menu::FIRST..=general_menu::LAST => {
+            if let Err(e) = general_menu::apply(window, id) {
+                report(window, &e);
+            }
+        }
+        privacy_options::FIRST..=privacy_options::LAST => {
+            if let Err(e) = privacy_options::apply(window, id) {
+                report(window, &e)
+            }
+        }
         recognition_menu::FIRST..=recognition_menu::LAST => {
-            if let Err(e)=recognition_menu::apply(id) { report(window,&e); }
+            if let Err(e) = recognition_menu::apply(id) {
+                report(window, &e);
+            }
         }
         SETTINGS => shortcut_window::show(window),
         TRANSLATION_SETTINGS => {
@@ -531,7 +557,10 @@ unsafe fn message_loop() -> Result<(), String> {
             -1 => return Err(std::io::Error::last_os_error().to_string()),
             0 => return Ok(()),
             _ => {
-                if shortcut_window::intercept(&message) || overlay::edit_key(&message) {
+                if shortcut_window::intercept(&message)
+                    || crate::history::intercept(&message)
+                    || overlay::edit_key(&message)
+                {
                     continue;
                 }
                 TranslateMessage(&message);

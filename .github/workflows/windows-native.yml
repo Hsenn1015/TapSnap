@@ -91,3 +91,32 @@ jobs:
           name: TapSnap-Rust-OCR-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
+
+  packaged-ocr:
+    needs: [windows, optional-ocr]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: TapSnap-Rust-OCR-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/download
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: TapSnap-Rust-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/download
+      - name: Verify screenshot OCR with both distributed packages
+        shell: pwsh
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'portable'
+          Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-Rust-windows-${{ matrix.arch }}.zip" $app
+          Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip" $app -Force
+          ./windows/native/verify-ocr.ps1 -Executable "$app/TapSnap.exe"

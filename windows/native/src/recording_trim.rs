@@ -28,13 +28,127 @@ pub struct Info {
     pub fps: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Redact,
+    Outline,
+    Underline,
+    Highlight,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Redact => "实心打码",
+            Self::Outline => "红色矩形",
+            Self::Underline => "下划线",
+            Self::Highlight => "黄色高亮",
+        }
+    }
+    pub fn next(self) -> Self {
+        match self {
+            Self::Redact => Self::Outline,
+            Self::Outline => Self::Underline,
+            Self::Underline => Self::Highlight,
+            Self::Highlight => Self::Redact,
+        }
+    }
+    pub fn rgba(self) -> [u8; 4] {
+        match self {
+            Self::Redact => [0, 0, 0, 255],
+            Self::Highlight => [255, 214, 0, 98],
+            _ => [245, 65, 60, 255],
+        }
+    }
+    pub fn paint(self, rect: Rect, pixels: &mut [u8], width: u32, height: u32, bgra: bool) {
+        let mut color = self.rgba();
+        if bgra {
+            color.swap(0, 2);
+        }
+        for r in self.strips(rect) {
+            for y in r.top.max(0)..r.bottom.min(height as i32) {
+                for x in r.left.max(0)..r.right.min(width as i32) {
+                    let i = (y as usize * width as usize + x as usize) * 4;
+                    for c in 0..3 {
+                        pixels[i + c] = ((u32::from(color[c]) * u32::from(color[3])
+                            + u32::from(pixels[i + c]) * u32::from(255 - color[3])
+                            + 127)
+                            / 255) as u8;
+                    }
+                    pixels[i + 3] = 255;
+                }
+            }
+        }
+    }
+    // Every editor and exporter draws the same strips with source-image coordinates.
+    pub fn strips(self, r: Rect) -> Vec<Rect> {
+        if matches!(self, Self::Redact | Self::Highlight) {
+            return vec![r];
+        }
+        let stroke = ((r.right - r.left).min(r.bottom - r.top) / 14).clamp(2, 6);
+        let bottom = Rect {
+            top: (r.bottom - stroke).max(r.top),
+            ..r
+        };
+        if self == Self::Underline {
+            return vec![bottom];
+        }
+        let top = Rect {
+            bottom: (r.top + stroke).min(r.bottom),
+            ..r
+        };
+        if top.bottom >= bottom.top {
+            return vec![r];
+        }
+        vec![
+            top,
+            bottom,
+            Rect {
+                top: top.bottom,
+                bottom: bottom.top,
+                right: (r.left + stroke).min(r.right),
+                ..r
+            },
+            Rect {
+                top: top.bottom,
+                bottom: bottom.top,
+                left: (r.right - stroke).max(r.left),
+                ..r
+            },
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    pub rect: Rect,
+    pub kind: Kind,
+    pub start: f64,
+    pub end: f64,
+}
+
+impl Mark {
+    // GIF uses hundredths. Expand a privacy mask outwards to cover partial ticks.
+    pub(super) fn gif_span(self) -> [u64; 2] {
+        if self.kind == Kind::Redact {
+            [
+                (self.start * 100.0 + 1e-8).floor() as u64,
+                (self.end * 100.0 - 1e-8).ceil() as u64,
+            ]
+        } else {
+            [
+                (self.start * 100.0).round() as u64,
+                (self.end * 100.0).round() as u64,
+            ]
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Edit {
     pub start: f64,
     pub end: f64,
-    pub mask: Option<Rect>,
-    pub mask_start: f64,
-    pub mask_end: f64,
+    pub marks: Vec<Mark>,
 }
 impl Edit {
     pub fn validate(&self, duration: f64) -> Result<(), String> {
@@ -48,8 +162,8 @@ impl Edit {
         if !valid(self.start, self.end) {
             return Err("请填写范围内的裁剪起止时间，结束时间应大于开始时间。".into());
         }
-        if self.mask.is_some() && !valid(self.mask_start, self.mask_end) {
-            return Err("请填写范围内的打码起止时间。".into());
+        if self.marks.iter().any(|mark| !valid(mark.start, mark.end)) {
+            return Err("请填写范围内的标注起止时间。".into());
         }
         Ok(())
     }
@@ -236,9 +350,9 @@ pub fn thumbnail(path: &Path, gif: bool, sec: f64, info: Info) -> Result<Frame, 
     })
 }
 
-pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Result<(), String> {
+pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Result<(), String> {
     edit.validate(info.seconds)?;
-    if edit.mask.is_none() && edit.start == 0.0 && (edit.end - info.seconds).abs() < 0.001 {
+    if edit.marks.is_empty() && edit.start == 0.0 && (edit.end - info.seconds).abs() < 0.001 {
         return fs::copy(src, dest).map(drop).map_err(|e| e.to_string());
     }
     if gif {
@@ -250,32 +364,39 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Res
         clip.SetTrimTimeFromEnd(ticks((info.seconds - edit.end).max(0.0)))?;
         let composition = MediaComposition::new()?;
         composition.Clips()?.Append(&clip)?;
-        let first = edit.mask_start.max(edit.start);
-        let last = edit.mask_end.min(edit.end);
-        if let Some(mask) = edit.mask.filter(|_| last > first) {
-            let solid = MediaClip::CreateFromColor(
-                windows::UI::Color {
-                    A: 255,
-                    R: 0,
-                    G: 0,
-                    B: 0,
-                },
-                ticks(last - first),
-            )?;
-            let overlay = MediaOverlay::CreateWithPositionAndOpacity(
-                &solid,
-                windows::Foundation::Rect {
-                    X: mask.left as f32,
-                    Y: mask.top as f32,
-                    Width: (mask.right - mask.left) as f32,
-                    Height: (mask.bottom - mask.top) as f32,
-                },
-                1.0,
-            )?;
-            overlay.SetDelay(ticks(first - edit.start))?;
-            let layer = MediaOverlayLayer::new()?;
-            layer.Overlays()?.Append(&overlay)?;
-            composition.OverlayLayers()?.Append(&layer)?;
+        for mark in &edit.marks {
+            let first = mark.start.max(edit.start);
+            let last = mark.end.min(edit.end);
+            if last <= first {
+                continue;
+            }
+            let [r, g, b, a] = mark.kind.rgba();
+            for strip in mark.kind.strips(mark.rect) {
+                let solid = MediaClip::CreateFromColor(
+                    windows::UI::Color {
+                        A: 255,
+                        R: r,
+                        G: g,
+                        B: b,
+                    },
+                    ticks(last - first),
+                )?;
+                let overlay = MediaOverlay::CreateWithPositionAndOpacity(
+                    &solid,
+                    windows::Foundation::Rect {
+                        X: strip.left as f32,
+                        Y: strip.top as f32,
+                        Width: (strip.right - strip.left) as f32,
+                        Height: (strip.bottom - strip.top) as f32,
+                    },
+                    f64::from(a) / 255.0,
+                )?;
+                overlay.SetDelay(ticks(first - edit.start))?;
+                // Separate layers permit several marks to cover the same playback time.
+                let layer = MediaOverlayLayer::new()?;
+                layer.Overlays()?.Append(&overlay)?;
+                composition.OverlayLayers()?.Append(&layer)?;
+            }
         }
         // The captured MP4 can lack optional bitrate or frame-rate attributes.
         // Use the same concrete H.264 profile as the recorder for the new file.
@@ -308,7 +429,7 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Res
     })
 }
 
-fn export_gif(src: &Path, dest: &Path, edit: Edit) -> Result<(), String> {
+fn export_gif(src: &Path, dest: &Path, edit: &Edit) -> Result<(), String> {
     let mut input = gif_reader(src)?;
     let (width, height) = (input.width(), input.height());
     let file = File::create(dest).map_err(|e| e.to_string())?;
@@ -336,31 +457,30 @@ fn export_gif(src: &Path, dest: &Path, edit: Edit) -> Result<(), String> {
             continue;
         }
         let mut pixels = frame.buffer.to_vec();
-        let mask_start = (edit.mask_start * 100.0).round() as u64;
-        let mask_end = (edit.mask_end * 100.0).round() as u64;
-        // Split display time when a redaction begins or ends halfway through a GIF frame.
+        // Split display time when any mark changes halfway through a GIF frame.
         let mut boundaries = vec![left, right];
-        if edit.mask.is_some() {
-            boundaries.extend(
-                [mask_start, mask_end]
-                    .into_iter()
-                    .filter(|&v| left < v && v < right),
-            );
-        }
+        boundaries.extend(
+            edit.marks
+                .iter()
+                .flat_map(|m| m.gif_span())
+                .filter(|&tick| left < tick && tick < right),
+        );
         boundaries.sort_unstable();
         boundaries.dedup();
         for span in boundaries.windows(2) {
             pixels.copy_from_slice(&frame.buffer);
-            if let Some(rect) = edit
-                .mask
-                .filter(|_| span[0] >= mask_start && span[0] < mask_end)
-            {
-                for y in rect.top.max(0)..rect.bottom.min(i32::from(frame.height)) {
-                    for x in rect.left.max(0)..rect.right.min(i32::from(frame.width)) {
-                        let offset = (y as usize * usize::from(frame.width) + x as usize) * 4;
-                        pixels[offset..offset + 4].copy_from_slice(&[0, 0, 0, 255]);
-                    }
+            for mark in &edit.marks {
+                let [from, to] = mark.gif_span();
+                if span[0] < from || span[0] >= to {
+                    continue;
                 }
+                mark.kind.paint(
+                    mark.rect,
+                    &mut pixels,
+                    u32::from(frame.width),
+                    u32::from(frame.height),
+                    false,
+                );
             }
             let mut result =
                 gif::Frame::from_rgba_speed(frame.width, frame.height, &mut pixels, 15);
@@ -416,26 +536,45 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (src, dst) = (tmp.path().join("src.gif"), tmp.path().join("dst.gif"));
         source(&src, true);
-        let region = Some(Rect {
+        let region = Rect {
             left: 10,
             top: 10,
             right: 20,
             bottom: 20,
-        });
+        };
         let edit = Edit {
             start: 0.05,
             end: 0.25,
-            mask: region,
-            mask_start: 0.08,
-            mask_end: 0.17,
+            marks: vec![
+                Mark {
+                    rect: region,
+                    kind: Kind::Redact,
+                    start: 0.08,
+                    end: 0.17,
+                },
+                Mark {
+                    rect: Rect {
+                        left: 34,
+                        top: 34,
+                        right: 54,
+                        bottom: 54,
+                    },
+                    kind: Kind::Outline,
+                    start: 0.10,
+                    end: 0.25,
+                },
+            ],
         };
-        export(&src, &dst, true, info(&src, true).unwrap(), edit).unwrap();
+        export(&src, &dst, true, info(&src, true).unwrap(), &edit).unwrap();
         let output = info(&dst, true).unwrap();
         assert!((output.seconds - 0.2).abs() < 0.001);
         for (at, red) in [(0.0, 240), (0.04, 0), (0.15, 240)] {
             let frame = thumbnail(&dst, true, at, output).unwrap();
             assert_eq!(frame.bgra[(15 * 64 + 15) * 4 + 2], red);
             assert_eq!(frame.bgra[2], 240);
+            let edge = (34 * 64 + 40) * 4;
+            assert_eq!(frame.bgra[edge + 1], if at >= 0.05 { 65 } else { 0 });
+            assert_eq!(frame.bgra[(40 * 64 + 40) * 4 + 1], 0);
         }
     }
 
@@ -448,16 +587,19 @@ mod tests {
         let edit = Edit {
             start: 0.1,
             end: 0.7,
-            mask: Some(Rect {
-                left: 8,
-                top: 8,
-                right: 40,
-                bottom: 40,
-            }),
-            mask_start: 0.1,
-            mask_end: 0.7,
+            marks: vec![Mark {
+                rect: Rect {
+                    left: 8,
+                    top: 8,
+                    right: 40,
+                    bottom: 40,
+                },
+                kind: Kind::Redact,
+                start: 0.1,
+                end: 0.7,
+            }],
         };
-        export(&src, &dst, false, info(&src, false).unwrap(), edit).unwrap();
+        export(&src, &dst, false, info(&src, false).unwrap(), &edit).unwrap();
         let output = info(&dst, false).unwrap();
         assert_eq!(
             crate::capture::imaging_worker(|| mp4_clip(&dst)?.EmbeddedAudioTracks()?.Size())

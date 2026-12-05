@@ -67,6 +67,7 @@ impl Drop for CaptureSurface {
 }
 
 pub fn snapshot() -> Result<Frame, String> {
+    let _windows=crate::capture_windows::CaptureWindows::prepare();
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -77,6 +78,7 @@ pub fn snapshot() -> Result<Frame, String> {
 }
 
 pub fn snapshot_region(rect: Rect) -> Result<Frame, String> {
+    let _windows=crate::capture_windows::CaptureWindows::prepare();
     snapshot_recording(rect, false)
 }
 
@@ -354,12 +356,19 @@ pub(crate) fn copy_unicode(text: &str, owner: HWND) -> Result<(), String> {
 }
 
 pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
-    let gif = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+    let gif = if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gif"))
+    {
         let data = fs::read(path).map_err(|e| e.to_string())?;
         let format = unsafe { RegisterClipboardFormatW(windows_sys::w!("GIF")) };
-        if format == 0 { return Err(last_error("注册 GIF 剪贴板格式失败")); }
+        if format == 0 {
+            return Err(last_error("注册 GIF 剪贴板格式失败"));
+        }
         Some((format, ClipboardMemory::from_bytes(&data)?))
-    } else { None };
+    } else {
+        None
+    };
     let header = DROPFILES {
         pFiles: size_of::<DROPFILES>() as u32,
         fWide: 1,
@@ -381,7 +390,9 @@ pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
     let memory = ClipboardMemory::from_bytes(&bytes)?;
     let _clipboard = Clipboard::open_for_write(owner)?;
     memory.publish(CF_HDROP.into())?;
-    if let Some((format, content)) = gif { content.publish(format)?; }
+    if let Some((format, content)) = gif {
+        content.publish(format)?;
+    }
     Ok(())
 }
 
@@ -562,20 +573,28 @@ fn encode_system_image(frame: &Frame, extension: &str) -> windows::core::Result<
 }
 
 pub fn read_image(path: &Path) -> Result<Frame, String> {
+    decode_image(path, None)
+}
+
+pub(crate) fn thumbnail(path: &Path, max: u32) -> Result<Frame, String> {
+    if max == 0 {
+        return Err("缩略图最长边必须大于零。".into());
+    }
+    decode_image(path, Some(max))
+}
+
+fn decode_image(path: &Path, max: Option<u32>) -> Result<Frame, String> {
     use windows::Graphics::Imaging::{
         BitmapAlphaMode, BitmapDecoder, BitmapPixelFormat, BitmapTransform, ColorManagementMode,
         ExifOrientationMode,
     };
-    use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    use windows::Storage::StorageFile;
+    let path = std::path::absolute(path).map_err(|e| e.to_string())?;
     imaging_worker(|| {
-        let stream = InMemoryRandomAccessStream::new()?;
-        let writer = DataWriter::CreateDataWriter(&stream.GetOutputStreamAt(0)?)?;
-        writer.WriteBytes(&bytes)?;
-        writer.StoreAsync()?.get()?;
-        writer.FlushAsync()?.get()?;
-        writer.DetachStream()?;
-        stream.Seek(0)?;
+        let file =
+            StorageFile::GetFileFromPathAsync(&windows::core::HSTRING::from(path.as_path()))?
+                .get()?;
+        let stream = file.OpenReadAsync()?.get()?;
         let decoder = BitmapDecoder::CreateAsync(&stream)?.get()?;
         let width = decoder.OrientedPixelWidth()?;
         let height = decoder.OrientedPixelHeight()?;
@@ -586,11 +605,22 @@ pub fn read_image(path: &Path) -> Result<Frame, String> {
                 "图片超过 512 MB 的贴图大小限制。",
             ));
         }
+        let transform = BitmapTransform::new()?;
+        let longest = width.max(height);
+        let (width, height) = if let Some(max) = max.filter(|&max| max < longest) {
+            let scale = |n: u32| (u64::from(n) * u64::from(max) / u64::from(longest)).max(1) as u32;
+            // The decoder applies scaling before EXIF orientation.
+            transform.SetScaledWidth(scale(decoder.PixelWidth()?))?;
+            transform.SetScaledHeight(scale(decoder.PixelHeight()?))?;
+            (scale(width), scale(height))
+        } else {
+            (width, height)
+        };
         let data = decoder
             .GetPixelDataTransformedAsync(
                 BitmapPixelFormat::Bgra8,
                 BitmapAlphaMode::Straight,
-                &BitmapTransform::new()?,
+                &transform,
                 ExifOrientationMode::RespectExifOrientation,
                 ColorManagementMode::ColorManageToSRgb,
             )?
@@ -653,6 +683,24 @@ mod tests {
             assert_eq!((decoded.width, decoded.height), (2, 2));
             assert_eq!(decoded.bgra, frame.bgra);
         }
+    }
+
+    #[test]
+    fn history_thumbnail_preserves_orientation_and_limits_the_longest_edge() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("竖图.png");
+        let image = Frame {
+            x: 0,
+            y: 0,
+            width: 12,
+            height: 36,
+            bgra: [1, 34, 180, 255].repeat(12 * 36),
+        };
+        save_image_to_path(&image, &path).unwrap();
+        let preview = thumbnail(&path, 18).unwrap();
+        assert_eq!((preview.width, preview.height), (6, 18));
+        assert_eq!(preview.bgra.len(), 6 * 18 * 4);
+        assert_eq!(&preview.bgra[..4], &[1, 34, 180, 255]);
     }
 
     #[test]

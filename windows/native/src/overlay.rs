@@ -111,7 +111,7 @@ const BUTTONS: &[(Action, &str)] = &[
     (Action::Save, "保存"),
     (Action::Pin, "贴图"),
     (Action::Ocr, "识字"),
-    (Action::Privacy, "手机/邮箱打码"),
+    (Action::Privacy, "隐私打码"),
     (Action::LongShot(false), "长截图"),
     (Action::LongShot(true), "横长截"),
     (Action::Record, "录屏"),
@@ -926,6 +926,31 @@ unsafe fn mosaic(dc: HDC, r: RECT, block: i32) {
     DeleteDC(small);
 }
 
+pub(crate) unsafe fn draw_recording_ink(dc: HDC, tool: &str, points: &[POINT], text: &str) {
+    if points.is_empty() {
+        return;
+    }
+    let tool = match tool {
+        "Arrow" => Tool::Arrow,
+        "Ellipse" => Tool::Ellipse,
+        "Text" => Tool::Text,
+        "Pen" => Tool::Pen,
+        "Line" => Tool::Line,
+        _ => return,
+    };
+    let mut style = Style::load(tool.setting_name());
+    style.color = 0xffffff;
+    draw_mark(
+        dc,
+        &Mark {
+            tool,
+            points: points.to_vec(),
+            text: text.into(),
+            style,
+        },
+    );
+}
+
 unsafe fn draw_mark(dc: HDC, mark: &Mark) {
     let start = mark.points[0];
     let end = *mark.points.last().unwrap_or(&start);
@@ -1202,7 +1227,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
             Mode::LongShot => "框选滚动区域 · Enter 长截图",
             Mode::Record => "框选录制区域 · Enter 录屏",
             Mode::QuickCapture => "框选截图范围 · 松手复制",
-            Mode::Privacy => "框选截图范围 · Enter 手机/邮箱打码",
+            Mode::Privacy => "框选截图范围 · Enter 隐私打码",
         };
         button(dc, tip, hint, false);
     }
@@ -1450,9 +1475,12 @@ unsafe fn action(window: HWND, selected: Action) {
                     (Action::Copy, Output::Image(frame)) => {
                         copy_image(&frame, window).map(|()| true)
                     }
-                    (Action::Privacy, Output::Image(frame)) => crate::ocr::redact(&frame)
-                        .and_then(|masked| crate::pin::show(&masked))
-                        .map(|()| true),
+                    (Action::Privacy, Output::Image(frame)) => {
+                        match crate::ocr::redact(frame, window)? {
+                            Some(masked) => crate::pin::show(&masked).map(|()| true),
+                            None => Ok(false),
+                        }
+                    }
                     (Action::Pin, Output::Image(frame)) => crate::pin::show(&frame).map(|()| true),
                     (
                         Action::QuickOcr

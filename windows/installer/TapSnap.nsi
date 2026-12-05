@@ -128,9 +128,9 @@ SectionEnd
 Section "Uninstall"
     SetShellVarContext current
     !insertmacro WaitForTapSnap
-    ReadRegStr $0 HKCU "${RUN_KEY}" "TapSnap"
+    ReadRegStr $0 HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
     ${If} $0 == '"$INSTDIR\app\TapSnap.exe"'
-        DeleteRegValue HKCU "${RUN_KEY}" "TapSnap"
+        DeleteRegValue HKCU "${RUN_KEY}" "${PRODUCT_NAME}"
     ${EndIf}
     Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
     DeleteRegKey HKCU "${UNINSTALL_KEY}"

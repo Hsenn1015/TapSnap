@@ -1,5 +1,8 @@
 use crate::capture::{copy_image, copy_unicode, read_image, save_image_to_path};
 use crate::desktop::{report, wide};
+#[path="history_view.rs"]
+mod view;
+pub(crate) use view::intercept;
 use crate::pixels::Frame;
 use crate::settings::{directory, read_json, write_json};
 use serde_json::{json, Value};
@@ -241,12 +244,16 @@ pub fn changed(window: HWND) {
         let content = read_clipboard(true);
         LAST_SEQUENCE.set(Some(GetClipboardSequenceNumber()));
         drop(guard);
-        if let Some(content) = content { let _ = add(content); }
+        if let Some(content) = content { if add(content).is_ok() { view::notify(); } }
     }
 }
 
 pub fn show(window: HWND) {
-    if let Err(error) = unsafe { choose(window) } { report(window, &error); }
+    if let Err(error) = unsafe { view::open(window,false) } { report(window, &error); }
+}
+
+pub fn gallery(window: HWND) {
+    if let Err(error) = unsafe {view::open(window,true)} { report(window,&error); }
 }
 
 #[cfg(test)]
@@ -285,83 +292,4 @@ mod tests {
             assert!(image_name(&row).is_none());
         }
     }
-}
-
-unsafe fn choose(window: HWND) -> Result<(), String> {
-    let folder = folder().map_err(|e| e.to_string())?;
-    let rows = load(&folder).map_err(|e| e.to_string())?;
-    if rows.is_empty() { report(window, "剪贴板历史为空。复制图片或文字后即可在这里查看。"); return Ok(()); }
-    let menu = CreatePopupMenu();
-    if menu.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
-    let mut ids = Vec::new();
-    for (images, group) in [(true, "图片"), (false, "文字")] {
-        let list = CreatePopupMenu();
-        if list.is_null() { continue; }
-        let mut count = 0;
-        for pinned in [true,false] {
-            for row in rows.iter().filter(|r| (image_name(r).is_some() == images) && (r["Pinned"] == true) == pinned) {
-                let group = CreatePopupMenu();
-                if group.is_null() { continue; }
-                let id = 10 + ids.len() * 5;
-                ids.push(row["Id"].as_str().unwrap().to_owned());
-                AppendMenuW(group, MF_STRING, id, wide("复制").as_ptr());
-                AppendMenuW(group, MF_STRING, id+1, wide(if pinned {"取消固定"} else {"固定这条记录"}).as_ptr());
-                AppendMenuW(group, MF_STRING, id+2, wide("贴到桌面").as_ptr());
-                if images { AppendMenuW(group, MF_STRING, id+4, wide("编辑标注").as_ptr()); }
-                AppendMenuW(group, MF_STRING, id+3, wide("删除").as_ptr());
-                let label = if let Some(text) = row["Text"].as_str() {
-                    text.chars().take(48).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>()
-                } else { format!("图片 {}", row["Date"].as_str().unwrap_or("")) };
-                let label = format!("{}{}", if pinned {"★ "} else {""}, label.replace('&', "&&"));
-                AppendMenuW(list, MF_POPUP, group as usize, wide(&label).as_ptr());
-                count += 1;
-            }
-        }
-        if count == 0 { DestroyMenu(list); }
-        else { AppendMenuW(menu, MF_POPUP, list as usize, wide(&format!("{group} ({count})")).as_ptr()); }
-    }
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, 1, wide("清空未固定的记录").as_ptr());
-    let mut cursor: POINT = zeroed();
-    GetCursorPos(&mut cursor);
-    SetForegroundWindow(window);
-    let action = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, 0, window, null());
-    DestroyMenu(menu);
-    if action == 0 { return Ok(()); }
-    let mut rows = load(&folder).map_err(|e| e.to_string())?;
-    if action == 1 {
-        if MessageBoxW(window, wide("清空所有未固定的剪贴板记录？").as_ptr(), wide("TapSnap").as_ptr(), MB_YESNO | MB_DEFBUTTON2) == IDYES {
-            let (kept, removed): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r["Pinned"] == true);
-            persist(&folder, kept, &removed).map_err(|e| e.to_string())?;
-        }
-        return Ok(());
-    }
-    let action = action as usize - 10;
-    let Some(id) = ids.get(action / 5) else { return Ok(()) };
-    let Some(index) = rows.iter().position(|r| r["Id"].as_str() == Some(id)) else { return Ok(()) };
-    let row = &rows[index];
-    match action % 5 {
-        0 => {
-            if let Some(name) = image_name(row) { copy_image(&read_image(&folder.join(name))?, window)?; }
-            else if let Some(text) = row["Text"].as_str() { copy_unicode(text, window)?; }
-            LAST_SEQUENCE.set(Some(GetClipboardSequenceNumber()));
-        }
-        1 => {
-            rows[index]["Pinned"] = json!(row["Pinned"] != true);
-            persist(&folder, rows, &[]).map_err(|e| e.to_string())?;
-        }
-        2 => {
-            let content = if let Some(name)=image_name(row) { Content::Image(read_image(&folder.join(name))?) }
-                else { Content::Text(row["Text"].as_str().ok_or("历史记录缺少文字")?.to_owned()) };
-            crate::pin::show_content(content)?;
-        }
-        4 => {
-            if let Some(name)=image_name(row){crate::desktop::edit_image(read_image(&folder.join(name))?)?;}
-        }
-        _ => {
-            let removed = rows.remove(index);
-            persist(&folder, rows, &[removed]).map_err(|e| e.to_string())?;
-        }
-    }
-    Ok(())
 }

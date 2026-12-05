@@ -48,15 +48,19 @@ pub fn restore_session() {
 
 pub fn restore_closed() -> Result<(), String> {
     let mut data = store::read()?;
-    let old = data["Closed"].as_array().unwrap().first().ok_or("暂无可恢复的贴图")?.clone();
-    let mut row = old.clone();
-    let frame = read_image(&store::image_path(row["Id"].as_str().ok_or("贴图编号无效")?)?)?;
+    if data["Open"].as_array().unwrap().len()>=40 {return Err("已打开 40 张贴图，请先关闭一张".into());}
+    let mut restored=None;
+    for (index,row) in data["Closed"].as_array().unwrap().iter().enumerate(){
+        let path=store::image_path(row["Id"].as_str().ok_or("贴图编号无效")?)?;
+        if let Ok(frame)=read_image(&path){restored=Some((index,row.clone(),frame));break;}
+    }
+    let (index,mut row,frame)=restored.ok_or("暂无可恢复的贴图")?;
     row["ClickThrough"] = json!(false);
     row["ContentBytes"] = json!(frame.bgra.len());
     data["AllHidden"] = json!(false);
     if let Some(hidden) = data["HiddenGroups"].as_array_mut() { hidden.retain(|g| g != &row["Group"]); }
     let window = open_saved(frame, &row, &data)?;
-    data["Closed"].as_array_mut().unwrap().remove(0);
+    data["Closed"].as_array_mut().unwrap().remove(index);
     data["Open"].as_array_mut().unwrap().push(row);
     if let Err(error) = store::commit(&mut data) { unsafe { DestroyWindow(window); } return Err(error); }
     refresh_visibility(&data);
@@ -254,6 +258,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_EXITSIZEMOVE | WM_TIMER => {
             KillTimer(hwnd,1);
             if let Ok(mut data) = store::read() {
+                if msg==WM_EXITSIZEMOVE && data["Preferences"]["Snap"]!=false {
+                    let mut bounds:RECT=zeroed();let mut mi:MONITORINFO=zeroed();
+                    mi.cbSize=size_of::<MONITORINFO>() as u32;
+                    if GetWindowRect(hwnd,&mut bounds)!=0 && GetMonitorInfoW(MonitorFromRect(&bounds,MONITOR_DEFAULTTONEAREST),&mut mi)!=0 {
+                        let (x,y)=snap(bounds,mi.rcMonitor);
+                        SetWindowPos(hwnd,null_mut(),x,y,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
+                    }
+                }
                 if let Some(row) = data["Open"].as_array_mut().unwrap().iter_mut().find(|r| r["Id"] == pin.id) {
                     remember_bounds(hwnd, row);
                     let _ = store::commit(&mut data);
@@ -287,6 +299,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     0
+}
+
+fn snap(bounds:RECT,area:RECT)->(i32,i32) {
+    let (mut x,mut y)=(bounds.left,bounds.top);
+    if (bounds.left-area.left).abs()<16 {x=area.left;}
+    if (bounds.top-area.top).abs()<16 {y=area.top;}
+    if (bounds.right-area.right).abs()<16 {x=area.right-(bounds.right-bounds.left);}
+    if (bounds.bottom-area.bottom).abs()<16 {y=area.bottom-(bounds.bottom-bounds.top);}
+    (x,y)
 }
 
 unsafe fn dpi(hwnd: HWND) -> f64 { GetDpiForWindow(hwnd).max(96) as f64 / 96.0 }
@@ -355,6 +376,7 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
         AppendMenuW(menu,MF_STRING,id,wide(label).as_ptr());
     }
     if pin.source_text.is_none() { AppendMenuW(menu,MF_STRING,11,wide("识别文字").as_ptr()); }
+    AppendMenuW(menu,MF_STRING,12,wide("鼠标穿透（在贴图分组内恢复操作）").as_ptr());
     let groups = store::read().map(|data| group_editor::names(&data)).unwrap_or_default();
     if !groups.is_empty() {
         let submenu = CreatePopupMenu();
@@ -382,7 +404,7 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
             3 => { SendMessageW(hwnd,WM_CLOSE,0,0); }
             4 => { if let Some(s)=pin.source_text.as_deref() { report(hwnd,copy_unicode(s,hwnd)); } }
             5 => report(hwnd,crate::desktop::edit_image((*frame).clone())),
-            6..=10 => report(hwnd, change_view(hwnd,pin,command)),
+            6..=10 | 12 => report(hwnd, change_view(hwnd,pin,command)),
             11 => report(hwnd,crate::desktop::read_image_text((*frame).clone())),
             i if i >= 100 => {
                 if let Some(group)=groups.get((i-100) as usize){report(hwnd,group_editor::move_pin(&pin.id,group));}
@@ -396,6 +418,13 @@ unsafe fn change_view(hwnd:HWND,pin:&Pin,command:i32)->Result<(),String> {
     let mut data=store::read()?;
     let row=data["Open"].as_array_mut().unwrap().iter_mut().find(|r|r["Id"]==pin.id).ok_or("贴图已关闭")?;
     remember_bounds(hwnd,row);
+    if command==12 {
+        row["ClickThrough"]=json!(true);
+        store::commit(&mut data)?;
+        let flags=GetWindowLongPtrW(hwnd,GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd,GWL_EXSTYLE,flags|WS_EX_TRANSPARENT as isize);
+        return Ok(());
+    }
     if command==10 {
         let topmost=row["Topmost"]==false;
         row["Topmost"]=json!(topmost);
@@ -495,6 +524,15 @@ unsafe fn report(hwnd: HWND, result: Result<(), String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snaps_in_physical_pixels_on_a_monitor_to_the_left(){
+        let area=RECT{left:-1920,top:-120,right:0,bottom:960};
+        let bounds=RECT{left:-1910,top:20,right:-1710,bottom:160};
+        assert_eq!(snap(bounds,area),(-1920,20));
+        let bounds=RECT{left:-216,top:815,right:-10,bottom:956};
+        assert_eq!(snap(bounds,area),(-206,819));
+    }
+
     #[test]
     fn restored_pin_applies_saved_rotation_then_flipping() {
         let frame = Frame { x: -9, y: 4, width: 3, height: 2,

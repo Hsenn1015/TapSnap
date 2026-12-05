@@ -14,6 +14,7 @@ const RENAME: usize = 24;
 const REMOVE: usize = 25;
 const TOGGLE: usize = 26;
 const STATUS: usize = 27;
+const INTERACT: usize = 28;
 
 pub(super) fn names(data: &Value) -> Vec<String> {
     let mut result = vec![String::from("默认")];
@@ -58,6 +59,7 @@ pub(super) fn show(owner: HWND) -> Result<(),String> {
             (RENAME,"BUTTON","重命名",313,46,97,29,0),
             (TOGGLE,"BUTTON","显示 / 隐藏",204,88,95,29,0),
             (REMOVE,"BUTTON","删除分组",313,88,97,29,0),
+            (INTERACT,"BUTTON","恢复组内鼠标操作",204,128,206,29,0),
             (STATUS,"STATIC","",10,170,404,24,0),
         ];
         for (id,kind,label,x,y,w,h,flags) in controls {
@@ -137,6 +139,24 @@ unsafe fn action(hwnd:HWND, command:usize) -> Result<(),String> {
             groups.retain(|g|g!=&group);hidden.retain(|g|g!=&group);
             reassign(&mut data,&group,"默认");select="默认";
         }
+        INTERACT=>{
+            let mut ids=Vec::new();
+            for row in data["Open"].as_array_mut().unwrap(){
+                if row["Group"]==group && row["ClickThrough"]==true{
+                    row["ClickThrough"]=json!(false);
+                    ids.push(row["Id"].as_str().unwrap().to_owned());
+                }
+            }
+            store::commit(&mut data)?;
+            let windows=super::OPEN.with_borrow(Clone::clone);
+            for (id,pin) in windows{
+                if ids.contains(&id){
+                    let flags=GetWindowLongPtrW(pin,GWL_EXSTYLE);
+                    SetWindowLongPtrW(pin,GWL_EXSTYLE,flags&!(WS_EX_TRANSPARENT as isize));
+                }
+            }
+            return refresh(hwnd,&group);
+        }
         TOGGLE=>{
             if hidden.contains(&group){hidden.retain(|g|g!=&group);}else{hidden.push(group.clone());}
         }
@@ -175,7 +195,7 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
         let id=w&0xffff;
         if id==LIST && (w>>16)==LBN_SELCHANGE as usize {
             if let (Some(g),Ok(data))=(selected(hwnd),store::read()){describe(hwnd,&data,&g);}
-        } else if matches!(id,ADD|RENAME|REMOVE|TOGGLE) && (w>>16)==BN_CLICKED as usize {
+        } else if matches!(id,ADD|RENAME|REMOVE|TOGGLE|INTERACT) && (w>>16)==BN_CLICKED as usize {
             if let Err(error)=action(hwnd,id){crate::desktop::report(hwnd,&error);}
         }
         return 0;

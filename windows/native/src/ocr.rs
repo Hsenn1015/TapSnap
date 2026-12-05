@@ -274,43 +274,23 @@ pub(crate) fn preferences() -> Result<serde_json::Value, String> {
     }
 }
 
-fn mask_lines(frame: &mut Frame, lines: Vec<Line>, settings: &serde_json::Value) -> bool {
-    let mut matched = false;
-    for line in lines
-        .into_iter()
-        .filter(|line| crate::privacy::should_mask(&line.text, settings))
-    {
-        matched = true;
-        // Cover the entire OCR line so punctuation and partially segmented words are included.
-        let left = (line.bounds.left - 2).clamp(0, frame.width as i32) as usize;
-        let right = (line.bounds.right + 2).clamp(0, frame.width as i32) as usize;
-        let top = (line.bounds.top - 2).clamp(0, frame.height as i32) as usize;
-        let bottom = (line.bounds.bottom + 2).clamp(0, frame.height as i32) as usize;
-        for y in top..bottom {
-            let row = y * frame.width as usize;
-            for pixel in frame.bgra[(row + left) * 4..(row + right) * 4].chunks_exact_mut(4) {
-                pixel.copy_from_slice(&[0, 0, 0, 255]);
-            }
-        }
+pub(crate) fn privacy_candidates(frame:&Frame, settings:&serde_json::Value,cancel:&std::sync::atomic::AtomicBool)->Result<Vec<crate::privacy::Candidate>,String>{
+    let mut candidates=Vec::new();
+    if crate::privacy::needs_text(settings){
+        let lines=read_lines(frame)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed){return Err("已取消隐私扫描。".into())}
+        let text:Vec<_>=lines.iter().map(|l|crate::privacy::TextLine{text:&l.text,bounds:l.bounds,words:&l.words,word_bounds:&l.word_bounds}).collect();
+        candidates=crate::privacy::scan_text(&text,settings)?;
     }
-    matched
+    candidates.extend(crate::privacy::visual::collect(frame,settings,cancel)?);
+    Ok(crate::privacy::prepare(candidates,frame.width,frame.height))
 }
 
-pub fn redact(frame: &Frame) -> Result<Frame, String> {
-    let mut output = frame.clone();
-    let lines = read_lines(frame)?;
-    if !mask_lines(&mut output, lines, &preferences()?) {
-        return Err("当前启用的规则未识别到手机号或邮箱，可以使用手动遮盖。".into());
-    }
-    Ok(output)
+pub fn redact(frame:Frame,owner:HWND)->Result<Option<Frame>,String>{
+    crate::review::review(frame,preferences()?,owner,true)
 }
 
-pub fn review_before_output(mut frame: Frame, owner: HWND) -> Result<Option<Frame>, String> {
-    let settings = preferences()?;
-    if settings["ScanAutomatically"] != true {
-        return Ok(Some(frame));
-    }
-    let lines = read_lines(&frame)?;
-    mask_lines(&mut frame, lines, &settings);
-    Ok(crate::review::confirm(&frame, owner)?.then_some(frame))
+pub fn review_before_output(frame:Frame,owner:HWND)->Result<Option<Frame>,String>{
+    let settings=preferences()?;
+    if settings["ScanAutomatically"]==true{crate::review::review(frame,settings,owner,false)}else{Ok(Some(frame))}
 }

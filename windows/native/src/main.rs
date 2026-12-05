@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod capture;
 #[cfg(windows)]
+mod capture_windows;
+#[cfg(windows)]
 mod desktop;
 #[cfg(windows)]
 mod history;

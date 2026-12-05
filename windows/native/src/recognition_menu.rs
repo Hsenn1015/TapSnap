@@ -60,6 +60,7 @@ pub(super) unsafe fn append(menu: HMENU) {
             cfg[*key].as_bool().unwrap_or(*default),
         );
     }
+    super::privacy_options::append(submenu, &cfg);
     AppendMenuW(
         menu,
         MF_POPUP,

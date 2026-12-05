@@ -29,6 +29,8 @@ const CANCEL: usize = 107;
 const REFRESH_MASK: usize = 108;
 const GIF_SAVE: usize = 109;
 const GIF_COPY: usize = 110;
+const ADD_MARK: usize = 111;
+const KIND: usize = 112;
 const MASK_FROM: usize = 201;
 const MASK_TO: usize = 202;
 
@@ -39,10 +41,21 @@ struct Review {
     mask: Option<Rect>,
     mask_time: (f64, f64),
     displayed: f64,
+    kind: trim::Kind,
+    marks: Vec<trim::Mark>,
+    rendered: bool,
     command: usize,
 }
 
 impl Review {
+    fn draft(&self) -> Option<trim::Mark> {
+        self.mask.map(|rect| trim::Mark {
+            rect,
+            kind: self.kind,
+            start: self.mask_time.0,
+            end: self.mask_time.1,
+        })
+    }
     fn viewport(&self) -> Rect {
         let scale =
             (VIEW_W as f64 / self.info.width as f64).min(VIEW_H as f64 / self.info.height as f64);
@@ -107,6 +120,33 @@ impl Review {
         let w = viewport.right - viewport.left;
         let h = viewport.bottom - viewport.top;
         SetStretchBltMode(dc, HALFTONE);
+        let mut composed = std::borrow::Cow::Borrowed(&self.frame.bgra);
+        if !self.rendered {
+            for mark in self.marks.iter().copied().chain(self.draft()) {
+                if !(mark.start <= self.displayed && self.displayed < mark.end)
+                    && !(self.anchor.is_some() && self.mask == Some(mark.rect))
+                {
+                    continue;
+                }
+                let project = |v: i32, n: u32, total: u32| {
+                    (i64::from(v) * i64::from(n) / i64::from(total)) as i32
+                };
+                let r = mark.rect;
+                let rect = Rect {
+                    left: project(r.left, self.frame.width, self.info.width),
+                    right: project(r.right, self.frame.width, self.info.width),
+                    top: project(r.top, self.frame.height, self.info.height),
+                    bottom: project(r.bottom, self.frame.height, self.info.height),
+                };
+                mark.kind.paint(
+                    rect,
+                    composed.to_mut(),
+                    self.frame.width,
+                    self.frame.height,
+                    true,
+                );
+            }
+        }
         StretchDIBits(
             dc,
             viewport.left,
@@ -117,26 +157,11 @@ impl Review {
             0,
             self.frame.width as i32,
             self.frame.height as i32,
-            self.frame.bgra.as_ptr().cast(),
+            composed.as_ptr().cast(),
             &bitmap,
             DIB_RGB_COLORS,
             SRCCOPY,
         );
-        if let Some(rect) = self.mask.filter(|_| {
-            self.anchor.is_some()
-                || self.mask_time.0 <= self.displayed && self.displayed < self.mask_time.1
-        }) {
-            let project = |value, origin, display: i32, pixels: u32| {
-                origin + (i64::from(value) * i64::from(display) / i64::from(pixels)) as i32
-            };
-            let covering = RECT {
-                left: project(rect.left, viewport.left, w, self.info.width),
-                top: project(rect.top, viewport.top, h, self.info.height),
-                right: project(rect.right, viewport.left, w, self.info.width),
-                bottom: project(rect.bottom, viewport.top, h, self.info.height),
-            };
-            FillRect(dc, &covering, GetStockObject(BLACK_BRUSH) as HBRUSH);
-        }
         EndPaint(window, &paint);
     }
 }
@@ -319,6 +344,9 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         mask_time: (0.0, info.seconds),
         displayed: 0.0,
         command: 0,
+        kind: trim::Kind::Redact,
+        marks: Vec::new(),
+        rendered: false,
     });
     unsafe {
         let class = w!("TapSnapNativeRecordingReview");
@@ -341,7 +369,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             738,
-            if gif { 495 } else { 525 },
+            if gif { 516 } else { 556 },
             null_mut(),
             null_mut(),
             registration.hInstance,
@@ -377,11 +405,14 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         label("保留时间（秒）", 8, 351, 130)?;
         let from = edit("0", 145, 347, 0)?;
         let to = edit(&format!("{:.3}", info.seconds), 224, 347, 0)?;
-        label("打码时间（秒）", 308, 351, 135)?;
+        label("标注时间（秒）", 308, 351, 135)?;
         let mask_from = edit("0", 450, 347, MASK_FROM)?;
         let mask_to = edit(&format!("{:.3}", info.seconds), 528, 347, MASK_TO)?;
-        button("清除打码", 607, 347, 99, RESET)?;
-        label("拖动框选打码区域，重新框选可替换。", 8, 386, 340)?;
+        button("撤销一条", 607, 347, 99, RESET)?;
+        let kind_button = button("实心打码 ▾", 8, 379, 120, KIND)?;
+        button("添加到时间轴", 134, 379, 148, ADD_MARK)?;
+        let count = label("已添加 0 条，拖动预览图框选。", 289, 382, 415)?;
+
         let gif_options = if gif {
             None
         } else {
@@ -393,7 +424,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             button("复制 GIF", 576, 412, 128, GIF_COPY)?;
             Some((fps, edge))
         };
-        let bottom = if gif { 397 } else { 448 };
+        let bottom = if gif { 422 } else { 456 };
         let status = label("", 8, bottom + 3, 350)?;
         button("保存", 371, bottom, 96, SAVE)?;
         button("保存并复制", 473, bottom, 121, COPY)?;
@@ -416,6 +447,14 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             }
             let cmd = std::mem::take(&mut state.command);
             let action = (|| -> Result<bool, String> {
+                if state.rendered
+                    && (matches!(cmd, ADD_MARK | KIND | RESET | REFRESH_MASK)
+                        || message.message == WM_LBUTTONDOWN && message.hwnd == window)
+                {
+                    gif_play.take();
+                    state.frame = trim::thumbnail(src, gif, state.displayed, info)?;
+                    state.rendered = false;
+                }
                 match cmd {
                     CANCEL => return Ok(true),
                     REFRESH_MASK => {
@@ -425,8 +464,38 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         );
                         InvalidateRect(window, null(), 0);
                     }
-                    RESET => {
-                        state.mask = None;
+                    KIND | RESET | ADD_MARK => {
+                        if cmd == KIND {
+                            state.kind = state.kind.next();
+                            SetWindowTextW(
+                                kind_button,
+                                wide(&format!("{} ▾", state.kind.label())).as_ptr(),
+                            );
+                        } else if cmd == RESET {
+                            if state.mask.take().is_none() {
+                                state.marks.pop();
+                            }
+                        } else {
+                            let mut mark = state.draft().ok_or("请先在预览图中拖动框选。")?;
+                            mark.start = number(mask_from)?;
+                            mark.end = number(mask_to)?;
+                            trim::Edit {
+                                start: 0.0,
+                                end: info.seconds,
+                                marks: vec![mark],
+                            }
+                            .validate(info.seconds)?;
+                            state.marks.push(mark);
+                            state.mask = None;
+                        }
+                        SetWindowTextW(
+                            count,
+                            wide(&format!(
+                                "已添加 {} 条，拖动预览图框选。",
+                                state.marks.len()
+                            ))
+                            .as_ptr(),
+                        );
                         InvalidateRect(window, null(), 0);
                     }
                     PLAY if gif_play.is_some() => {
@@ -436,42 +505,63 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         let choice = trim::Edit {
                             start: number(from)?,
                             end: number(to)?,
-                            mask: state.mask,
-                            mask_start: number(mask_from)?,
-                            mask_end: number(mask_to)?,
+                            marks: {
+                                let mut marks = state.marks.clone();
+                                if let Some(mut draft) = state.draft() {
+                                    draft.start = number(mask_from)?;
+                                    draft.end = number(mask_to)?;
+                                    marks.push(draft);
+                                }
+                                marks
+                            },
                         };
                         choice.validate(info.seconds)?;
                         let gif_output = if matches!(cmd, GIF_SAVE | GIF_COPY) {
                             let (fps, edge) = gif_options.ok_or("请打开 MP4 录屏以转换 GIF。")?;
                             let (fps, edge) = (number(fps)?, number(edge)?);
-                            if !(1.0..=60.0).contains(&fps) || fps.fract() != 0.0 ||
-                               !(0.0..=65535.0).contains(&edge) || edge.fract() != 0.0 {
-                                return Err("GIF 帧率应为 1–60 的整数，最长边应为 0–65535 的整数。".into());
+                            if !(1.0..=60.0).contains(&fps)
+                                || fps.fract() != 0.0
+                                || !(0.0..=65535.0).contains(&edge)
+                                || edge.fract() != 0.0
+                            {
+                                return Err(
+                                    "GIF 帧率应为 1–60 的整数，最长边应为 0–65535 的整数。".into(),
+                                );
                             }
                             let path = if cmd == GIF_SAVE {
-                                let Some(path) = choose_output(window, "TapSnap-录屏", "GIF 动图\0*.gif\0\0", "gif")? else {
+                                let Some(path) = choose_output(
+                                    window,
+                                    "TapSnap-录屏",
+                                    "GIF 动图\0*.gif\0\0",
+                                    "gif",
+                                )?
+                                else {
                                     return Ok(false);
                                 };
                                 Some(path)
-                            } else { None };
+                            } else {
+                                None
+                            };
                             Some((fps as u32, edge as u32, path))
-                        } else { None };
+                        } else {
+                            None
+                        };
                         play.take();
                         gif_play.take();
                         preview_path.take();
-                        let output = tempfile::Builder::new()
-                            .suffix(if gif { ".gif" } else { ".mp4" })
-                            .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
-                            .map_err(|e| e.to_string())?
-                            .into_temp_path();
-                        // Playback and delivery use the same rendered result, including every redacted frame.
-                        trim::export(src, &output, gif, info, choice)?;
                         if let Some((fps, edge, target)) = gif_output {
-                            let directory = target.as_deref().and_then(Path::parent).map(Path::to_owned)
+                            let directory = target
+                                .as_deref()
+                                .and_then(Path::parent)
+                                .map(Path::to_owned)
                                 .unwrap_or_else(std::env::temp_dir);
-                            let animation = tempfile::Builder::new().prefix("TapSnap-").suffix(".gif")
-                                .tempfile_in(directory).map_err(|e| e.to_string())?.into_temp_path();
-                            gif_export::convert(&output, &animation, fps, edge)?;
+                            let animation = tempfile::Builder::new()
+                                .prefix("TapSnap-")
+                                .suffix(".gif")
+                                .tempfile_in(directory)
+                                .map_err(|e| e.to_string())?
+                                .into_temp_path();
+                            gif_export::convert(src, &animation, fps, edge, &choice)?;
                             if let Some(target) = target {
                                 animation.persist(target).map_err(|e| e.to_string())?;
                                 SetWindowTextW(status, w!("GIF 已保存"));
@@ -480,7 +570,16 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                                 animation.keep().map_err(|e| e.to_string())?;
                                 SetWindowTextW(status, w!("GIF 已复制"));
                             }
-                        } else if cmd == PLAY {
+                            return Ok(false);
+                        }
+                        let output = tempfile::Builder::new()
+                            .suffix(if gif { ".gif" } else { ".mp4" })
+                            .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
+                            .map_err(|e| e.to_string())?
+                            .into_temp_path();
+                        // Playback and delivery use the same rendered result, including every redacted frame.
+                        trim::export(src, &output, gif, info, &choice)?;
+                        if cmd == PLAY {
                             if gif {
                                 gif_play = Some((
                                     Instant::now(),
@@ -530,6 +629,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                             .unwrap_or(0.0)
                         };
                         let sec = requested.clamp(0.0, (info.seconds - 0.001).max(0.0));
+                        state.rendered = false;
                         state.frame = trim::thumbnail(src, gif, sec, info)?;
                         state.displayed = sec;
                         SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
@@ -541,6 +641,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         if sec >= *duration {
                             gif_play = None;
                         } else if let Some(frame) = playback.advance_to(sec)? {
+                            state.rendered = true;
                             state.frame = frame;
                             state.displayed = sec + *offset;
                             SetWindowTextW(seek, wide(&format!("{:.3}", state.displayed)).as_ptr());

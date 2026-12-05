@@ -30,6 +30,75 @@ public static class DesktopProbe {
     [DllImport("kernel32.dll")] static extern IntPtr GlobalLock(IntPtr handle);
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
 
+    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool SetDlgItemText(IntPtr window, int id, string value);
+    [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
+    [StructLayout(LayoutKind.Sequential)] struct Rect {public int left,top,right,bottom;}
+    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd,IntPtr dc);
+    [DllImport("gdi32.dll")] static extern uint GetPixel(IntPtr dc,int x,int y);
+
+    static void Until(string name, Func<bool> ready) {
+        var timer=Stopwatch.StartNew();
+        while(timer.ElapsedMilliseconds<15000) { if(ready()) return; Thread.Sleep(50); }
+        throw new Exception("Desktop regression timed out: "+name);
+    }
+    static bool GalleryHasArrow(IntPtr list) {
+        if(list==IntPtr.Zero || !GetClientRect(list,out Rect r)) return false;
+        var dc=GetDC(list);
+        try {
+            for(int y=35;y<55;y++)
+                for(int x=r.right/2-10;x<=r.right/2+10;x++){
+                    uint c=GetPixel(dc,x,y);
+                    if(c!=0xffffffff && (int)(c&255) > (int)((c>>16)&255)+60) return true;
+                }
+            return false;
+        } finally {ReleaseDC(list,dc);}
+    }
+    static void CheckHistoryAndLongshot(Process app,IntPtr tray,IntPtr fixture,int x,int y) {
+        Send(tray,0x312,6,0,0);
+        var history=Wait(app,"TapSnap.Rust.History",true);
+        Until("history query control",()=>GetDlgItem(history,41)!=IntPtr.Zero);
+        var list=GetDlgItem(history,43);
+        if(!SetDlgItemText(history,41,"does-not-exist-3892")) throw new Exception("History search failed");
+        Until("empty search results",()=>SendMessage(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64()==0);
+        SetDlgItemText(history,41,"120×80");
+        Until("image dimensions search",()=>SendMessage(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64()==1);
+        Send(history,0x111,45,0,0);
+        Wait(app,"TapSnap.Rust.History",false);
+        VerifyClipboard(fixture);
+
+        Send(tray,0x312,15,0,0);
+        var gallery=Wait(app,"TapSnap.Rust.Gallery",true);
+        Until("gallery thumbnail with source arrow",()=>GalleryHasArrow(GetDlgItem(gallery,43)));
+        Send(gallery,0x10,0,0,0);
+        Wait(app,"TapSnap.Rust.Gallery",false);
+
+        Send(tray,0x312,3,0,0);
+        var selection=Wait(app,"TapSnap.Native.Selection",true);
+        Drag(selection,x,y,x+120,y+80);
+        Send(selection,0x100,13,0,0);
+        var scroll=Wait(app,"TapSnap.Rust.LongShot",true);
+        Send(scroll,0x111,1,0,0);
+        Until("longshot crop controls",()=>GetDlgItem(scroll,31)!=IntPtr.Zero && GetDlgItem(scroll,32)!=IntPtr.Zero);
+        SetDlgItemText(scroll,31,"7");
+        SetDlgItemText(scroll,32,"11");
+        Until("longshot preview dimensions",()=>{
+            var title=new StringBuilder(120);GetWindowText(scroll,title,title.Capacity);return title.ToString().Contains("120 × 62");
+        });
+        Send(scroll,0x111,3,0,0);
+        Wait(app,"TapSnap.Rust.LongShot",false);
+        Until("trimmed longshot clipboard pixels",()=>{
+            if(!OpenClipboard(fixture))return false;
+            try {
+                var h=GetClipboardData(8);if(h==IntPtr.Zero)return false;
+                var data=GlobalLock(h);if(data==IntPtr.Zero)return false;
+                try{return Marshal.ReadInt32(data,4)==120 && Math.Abs(Marshal.ReadInt32(data,8))==62;}
+                finally{GlobalUnlock(h);}
+            } finally{CloseClipboard();}
+        });
+    }
     static IntPtr Wait(Process app, string cls, bool open) {
         var timer = Stopwatch.StartNew();
         while (timer.ElapsedMilliseconds < 15000 && !app.HasExited) {
@@ -141,6 +210,7 @@ public static class DesktopProbe {
                     Wait(app, "TapSnap.Rust.Pin", false);
                     Send(tray, 0x312, 19, 0, 0); // Restore the last closed pin.
                     Wait(app, "TapSnap.Rust.Pin", true);
+                    CheckHistoryAndLongshot(app,tray,fixture,x,y);
                     Send(tray, 0x312, 1, 0, 0);
                     Send(Wait(app, "TapSnap.Native.Selection", true), 0x100, 27, 0, 0);
                     Wait(app, "TapSnap.Native.Selection", false);
