@@ -26,6 +26,8 @@ mod settings;
 mod stitching;
 #[cfg(any(windows, test))]
 mod table;
+#[cfg(windows)]
+mod translation;
 
 #[cfg(windows)]
 fn main() {

@@ -40,8 +40,11 @@ jobs:
       - name: Test native components on Windows
         run: cargo +stable test --target ${{ matrix.target }} -- --test-threads=1
       - name: Build portable Windows executable
+        id: build
+        if: ${{ !cancelled() }}
         run: cargo +stable build --release --target ${{ matrix.target }}
       - name: Verify desktop workflow and package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: |
           $exe = (Resolve-Path "target/${{ matrix.target }}/release/TapSnap.exe").Path
           ./verify-desktop.ps1 -Executable $exe
@@ -50,10 +53,41 @@ jobs:
           $expected = @{'x64'=0x8664; 'arm64'=0xAA64}['${{ matrix.arch }}']
           if ($machine -ne $expected) { throw "Unexpected PE machine: $machine" }
           ./package.ps1 -Executable $exe -Architecture ${{ matrix.arch }} -Output $env:RUNNER_TEMP
+          $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapRustInstallCheck'
+          $setup = Join-Path $env:RUNNER_TEMP 'TapSnap-Rust-windows-${{ matrix.arch }}-Setup.exe'
+          $install = Start-Process $setup -ArgumentList "/S /D=$installDir" -PassThru -Wait
+          if ($install.ExitCode -or !(Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent install failed.' }
+          if ((Get-FileHash "$installDir/app/TapSnap.exe").Hash -ne (Get-FileHash $exe).Hash) { throw 'Installed executable differs from build.' }
+          $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
+          if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent uninstall failed.' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: TapSnap-Rust-windows-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/TapSnap-Rust-windows-${{ matrix.arch }}.zip
             ${{ runner.temp }}/TapSnap-Rust-windows-${{ matrix.arch }}-Setup.exe
+          if-no-files-found: error
+
+  optional-ocr:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Build and run the optional OCR component
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./windows/native/rapid-ocr/package.ps1 -Arch ${{ matrix.arch }} -OutputDirectory $env:RUNNER_TEMP
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TapSnap-Rust-OCR-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip
           if-no-files-found: error

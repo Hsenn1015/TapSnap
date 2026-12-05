@@ -10,6 +10,10 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITH
 
 pub(super) const FPS: u32 = 15;
 
+pub(super) fn bitrate(width: u32, height: u32) -> u32 {
+    (u64::from(width) * u64::from(height) * 4).clamp(500_000, 40_000_000) as u32
+}
+
 pub(super) enum Encoder {
     Mp4(Mp4),
     Gif(gif::Encoder<File>),
@@ -132,10 +136,7 @@ impl Mp4 {
             let foundation = Foundation::start()?;
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None)?;
             let output = video_type(&MFVideoFormat_H264, width, height)?;
-            output.SetUINT32(
-                &MF_MT_AVG_BITRATE,
-                (u64::from(width) * u64::from(height) * 4).clamp(500_000, 40_000_000) as u32,
-            )?;
+            output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate(width, height))?;
             let stream = writer.AddStream(&output)?;
             let input = video_type(&MFVideoFormat_NV12, width, height)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;

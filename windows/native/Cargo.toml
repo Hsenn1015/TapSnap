@@ -17,14 +17,23 @@ tempfile = "3"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 gif = "0.13"
+hmac = "0.12"
 image-webp = "0.2"
+md-5 = "0.10"
 png = "0.17"
+ravif = { version = "0.13", default-features = false }
 rxing = { version = "=0.7.1", default-features = false }
+sha2 = "0.10"
+url = "2.5"
+zeroize = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -58,6 +67,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Performance",
     "Win32_System_WinRT",
 ] }
+
+[target.'cfg(windows)'.dev-dependencies]
+avif-parse = "1.4"
 
 [profile.release]
 lto = "thin"

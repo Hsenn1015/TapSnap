@@ -32,9 +32,10 @@ pub fn is_active() -> bool {
 }
 
 pub fn stop_if_active() -> bool {
-    STATE
-        .compare_exchange(RECORDING, SAVE, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+    match STATE.compare_exchange(RECORDING, SAVE, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(current) => current != IDLE,
+    }
 }
 
 pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {

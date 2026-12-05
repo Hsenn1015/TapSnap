@@ -25,6 +25,8 @@ use windows_sys::Win32::{
 mod annotation_effects;
 #[path = "annotation_style.rs"]
 mod annotation_style;
+#[path = "editor_view.rs"]
+mod editor_view;
 #[path = "floating.rs"]
 mod floating;
 #[path = "overlay.rs"]
@@ -35,6 +37,8 @@ mod presets;
 mod shortcut_window;
 #[path = "text_reader.rs"]
 mod text_reader;
+#[path = "translation_options.rs"]
+mod translation_options;
 use overlay::Mode;
 
 const TRAY_EVENT: u32 = WM_APP + 1;
@@ -50,6 +54,9 @@ const DELAY: usize = 22;
 const PIN_GROUPS: usize = 23;
 const TOOLBAR: usize = 24;
 const PRESETS: usize = 25;
+const TRANSLATION_SETTINGS: usize = 26;
+const OPEN_IMAGE: usize = 27;
+const EDIT_CLIPBOARD: usize = 28;
 const BALL: usize = 13;
 const QUIT: usize = 16;
 const SETTINGS: usize = 17;
@@ -141,6 +148,12 @@ const COMMANDS: &[Command] = &[
         default: (0, 0),
         mode: None,
     },
+    Command {
+        key: "quickTranslate",
+        label: "截图秒译",
+        default: (SHIFT_CONTROL, 0x54),
+        mode: Some(Mode::Translation),
+    },
 ];
 
 fn shortcut_label(mods: u32, vk: u32) -> String {
@@ -223,6 +236,18 @@ unsafe fn choose_tray_action(window: HWND) {
         };
         AppendMenuW(menu, MF_STRING, i + 1, wide(&label).as_ptr());
     }
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        OPEN_IMAGE,
+        wide("打开图片并编辑…").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        EDIT_CLIPBOARD,
+        wide("编辑剪贴板图片").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, PRESETS, wide("截图预设…").as_ptr());
     AppendMenuW(menu, MF_STRING, MONITOR, wide("全屏截图").as_ptr());
     AppendMenuW(menu, MF_STRING, DELAY, wide("延时截图（3 秒）").as_ptr());
@@ -247,6 +272,12 @@ unsafe fn choose_tray_action(window: HWND) {
         TOOLBAR,
         wide("显示 / 隐藏桌面工具栏").as_ptr(),
     );
+    AppendMenuW(
+        menu,
+        MF_STRING,
+        TRANSLATION_SETTINGS,
+        wide("翻译设置…").as_ptr(),
+    );
     AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
     AppendMenuW(menu, MF_STRING, QUIT, wide("退出 TapSnap").as_ptr());
     let mut at: POINT = mem::zeroed();
@@ -266,8 +297,28 @@ unsafe fn choose_tray_action(window: HWND) {
     dispatch(window, command as usize, foreground);
 }
 
+pub(crate) fn edit_image(frame: crate::pixels::Frame) -> Result<(), String> {
+    unsafe { overlay::open_image(frame) }
+}
+
 unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
     match id {
+        OPEN_IMAGE => {
+            if let Err(e) = editor_view::open_file(window)
+                .and_then(|frame| frame.map(edit_image).transpose().map(|_| ()))
+            {
+                report(window, &e);
+            }
+        }
+        EDIT_CLIPBOARD => {
+            let result = crate::history::current(window).and_then(|item| match item {
+                crate::history::Content::Image(frame) => edit_image(frame),
+                _ => Err("剪贴板中没有可编辑的图片。".into()),
+            });
+            if let Err(e) = result {
+                report(window, &e);
+            }
+        }
         DELAY => {
             if SetTimer(window, DELAY, 3000, None) == 0 {
                 report(window, "无法启动延时截图。");
@@ -302,9 +353,14 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         SETTINGS => shortcut_window::show(window),
+        TRANSLATION_SETTINGS => {
+            if let Err(e) = translation_options::show(window) {
+                report(window, &e);
+            }
+        }
         QUIT => {
             if crate::recording::stop_if_active() {
-                report(window, "录屏正在保存。保存完成后可退出 TapSnap。");
+                report(window, "请先完成当前录屏的保存或预览，再退出 TapSnap。");
             } else {
                 DestroyWindow(window);
             }

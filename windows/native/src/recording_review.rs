@@ -386,6 +386,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         ShowWindow(window, SW_SHOWNORMAL);
         let mut play = None::<Playback>;
         let mut gif_play = None::<(Instant, trim::GifPlayback)>;
+        let mut frame_times = None::<Vec<f64>>;
         SetTimer(window, 1, 70, None);
         loop {
             let mut message = std::mem::zeroed();
@@ -447,16 +448,34 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                     }
                     PREV | NEXT | SEEK => {
                         gif_play = None;
-                        let delta = match cmd {
-                            PREV => -1.0 / 15.0,
-                            NEXT => 1.0 / 15.0,
-                            _ => 0.0,
-                        };
                         let entered = number(seek)?;
                         if !entered.is_finite() {
                             return Err("请输入有效预览秒数。".into());
                         }
-                        let sec = (entered + delta).clamp(0.0, (info.seconds - 0.001).max(0.0));
+                        let requested = if cmd == SEEK {
+                            entered
+                        } else {
+                            if frame_times.is_none() {
+                                frame_times = Some(trim::frame_times(src, gif)?);
+                            }
+                            let times = frame_times.as_deref().unwrap();
+                            if cmd == NEXT {
+                                times
+                                    .get(times.partition_point(|&time| time <= entered + 0.0005))
+                                    .or(times.last())
+                                    .copied()
+                            } else {
+                                times
+                                    .get(
+                                        times
+                                            .partition_point(|&time| time < entered - 0.0005)
+                                            .saturating_sub(1),
+                                    )
+                                    .copied()
+                            }
+                            .unwrap_or(0.0)
+                        };
+                        let sec = requested.clamp(0.0, (info.seconds - 0.001).max(0.0));
                         state.frame = trim::thumbnail(src, gif, sec, info)?;
                         state.displayed = sec;
                         SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());

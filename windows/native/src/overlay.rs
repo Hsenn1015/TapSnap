@@ -1,6 +1,8 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     mem, ptr,
+    rc::Rc,
 };
 
 use windows_sys::Win32::{
@@ -74,6 +76,8 @@ enum Action {
     Color,
     Size,
     SavePreset,
+    WindowEditor,
+    Fit,
     Confirm,
     Undo,
     Redo,
@@ -82,6 +86,7 @@ enum Action {
     Pin,
     Ocr,
     QuickOcr,
+    Translation,
     Barcodes,
     Table,
     Formula,
@@ -119,6 +124,7 @@ pub(super) enum Mode {
     Pin,
     Ocr,
     QuickOcr,
+    Translation,
     LongShot,
     Record,
     QuickCapture,
@@ -138,6 +144,7 @@ impl Mode {
             Self::Pin => Action::Pin,
             Self::Ocr | Self::MonitorOcr => Action::Ocr,
             Self::QuickOcr => Action::QuickOcr,
+            Self::Translation => Action::Translation,
             Self::LongShot => Action::LongShot(false),
             Self::Record => Action::Record,
             Self::Privacy => Action::Privacy,
@@ -178,15 +185,20 @@ struct Session {
     mode: Mode,
     preset: Option<super::presets::Preset>,
     source_name: String,
+    from_desktop: bool,
+    view: Option<super::editor_view::View>,
 }
 
 thread_local! {
     static LAST_SELECTION: Cell<Option<Rect>> = const { Cell::new(None) };
-    static SESSION: RefCell<Option<Session>> = const { RefCell::new(None) };
+    static SESSIONS: RefCell<HashMap<usize,Rc<RefCell<Session>>>> = RefCell::new(HashMap::new());
 }
 
-fn with_session<T>(act: impl FnOnce(&mut Session) -> T) -> Option<T> {
-    SESSION.with(|s| s.borrow_mut().as_mut().map(act))
+fn with_session<T>(window: HWND, act: impl FnOnce(&mut Session) -> T) -> Option<T> {
+    let session = SESSIONS.with(|all| all.borrow().get(&(window as usize)).cloned())?;
+    let mut state = session.try_borrow_mut().ok()?;
+    let result = act(&mut state);
+    Some(result)
 }
 
 pub(super) unsafe fn register() -> Result<(), String> {
@@ -206,25 +218,53 @@ pub(super) unsafe fn register() -> Result<(), String> {
 }
 
 pub(super) unsafe fn open(mode: Mode, foreground: HWND) -> Result<(), String> {
-    open_with(mode, foreground, None)
+    open_with(mode, foreground, None, None)
 }
 
 pub(super) unsafe fn open_preset(preset: super::presets::Preset) -> Result<(), String> {
-    open_with(Mode::Capture, GetForegroundWindow(), Some(preset))
+    open_with(Mode::Capture, GetForegroundWindow(), Some(preset), None)
+}
+
+pub(super) unsafe fn open_image(image: Frame) -> Result<(), String> {
+    let width = i32::try_from(image.width).ok().filter(|n| *n > 0);
+    let height = i32::try_from(image.height).ok().filter(|n| *n > 0);
+    if width.is_none()
+        || height.is_none()
+        || Frame::byte_len(image.width, image.height) != Some(image.bgra.len())
+    {
+        return Err("图片尺寸无效。".into());
+    }
+    open_with(Mode::Capture, GetForegroundWindow(), None, Some(image))
 }
 
 unsafe fn open_with(
     mode: Mode,
     foreground: HWND,
     preset: Option<super::presets::Preset>,
+    image: Option<Frame>,
 ) -> Result<(), String> {
     let name = wide(CLASS);
-    let current = FindWindowW(name.as_ptr(), ptr::null());
+    let current = SESSIONS
+        .with(|sessions| {
+            sessions.borrow().iter().find_map(|(&id, s)| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|s| s.view.is_none().then_some(id as HWND))
+            })
+        })
+        .unwrap_or(ptr::null_mut());
     if !current.is_null() {
         SetForegroundWindow(current);
+        if image.is_some() {
+            return Err("请先完成或关闭当前图片编辑。".into());
+        }
         return Ok(());
     }
-    let screen = snapshot()?;
+    let editing = image.is_some();
+    let screen = match image {
+        Some(frame) => frame,
+        None => snapshot()?,
+    };
     let (x, y, width, height) = (
         screen.x,
         screen.y,
@@ -311,6 +351,16 @@ unsafe fn open_with(
             "预设所在屏幕或区域已变动，请在当前屏幕重新框选。",
         );
     }
+    let bounds = if editing {
+        Some(Rect {
+            left: x,
+            top: y,
+            right: x.checked_add(width).ok_or("图片坐标越界。")?,
+            bottom: y.checked_add(height).ok_or("图片坐标越界。")?,
+        })
+    } else {
+        bounds
+    };
     let region = bounds.map(|b| RECT {
         left: (b.left - x).clamp(0, width),
         top: (b.top - y).clamp(0, height),
@@ -344,28 +394,42 @@ unsafe fn open_with(
         mode,
         preset,
         source_name: super::presets::app_name(foreground),
+        from_desktop: !editing,
+        view: editing.then(super::editor_view::View::new),
     };
-    SESSION.with(|cell| cell.replace(Some(s)));
+    let mut pending = Some(s);
     let window = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+        if editing {
+            0
+        } else {
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW
+        },
         name.as_ptr(),
-        wide(&title).as_ptr(),
-        WS_POPUP,
-        x,
-        y,
-        width,
-        height,
+        wide(if editing {
+            "TapSnap 图片编辑 · 滚轮缩放 / 中键平移"
+        } else {
+            &title
+        })
+        .as_ptr(),
+        if editing {
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN
+        } else {
+            WS_POPUP
+        },
+        if editing { CW_USEDEFAULT } else { x },
+        if editing { CW_USEDEFAULT } else { y },
+        if editing { 900 } else { width },
+        if editing { 660 } else { height },
         ptr::null_mut(),
         ptr::null_mut(),
         GetModuleHandleW(ptr::null()),
-        ptr::null(),
+        (&mut pending as *mut Option<Session>).cast(),
     );
     if window.is_null() {
         let error = std::io::Error::last_os_error().to_string();
-        SESSION.with(|cell| cell.replace(None));
         return Err(error);
     }
-    with_session(|s| s.dpi = GetDpiForWindow(window).max(96));
+    with_session(window, |s| s.dpi = GetDpiForWindow(window).max(96));
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(window);
@@ -417,7 +481,7 @@ fn clamp_point(p: POINT, r: RECT) -> POINT {
 
 fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     let scale = |v: i32| v * s.dpi as i32 / 96;
-    let area = s.work_area;
+    let area = s.view.map(|v| v.client).unwrap_or(s.work_area);
     let available = (area.right - area.left).max(1);
     let height = scale(32).max(1);
     let mut next_x = 0;
@@ -425,6 +489,9 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     let mut widest = 0;
     let mut buttons = Vec::with_capacity(BUTTONS.len());
     for &(action, label) in BUTTONS {
+        if s.view.is_some() && matches!(action, Action::Record | Action::LongShot(_)) {
+            continue;
+        }
         let units: i32 = label
             .chars()
             .map(|ch| if ch.is_ascii() { 1 } else { 2 })
@@ -447,10 +514,18 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
         next_x += width;
         widest = widest.max(next_x);
     }
-    let left = region.left.clamp(area.left, area.right - widest);
+    let left = if s.view.is_some() {
+        0
+    } else {
+        region
+            .left
+            .clamp(area.left, (area.right - widest).max(area.left))
+    };
     let below = region.bottom + scale(5);
     let total_height = (row + 1) * height;
-    let top = if below + total_height <= area.bottom {
+    let top = if s.view.is_some() {
+        0
+    } else if below + total_height <= area.bottom {
         below.max(area.top)
     } else {
         (region.top - scale(5) - total_height)
@@ -465,12 +540,16 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     buttons
 }
 
-unsafe fn down(s: &mut Session, p: POINT) -> Option<Action> {
+unsafe fn down(s: &mut Session, client: POINT) -> Option<Action> {
+    let p = s.view.map(|v| v.image(client)).unwrap_or(client);
     if let Some(r) = s.region {
-        if let Some((_, action, _)) = toolbar(s, r).into_iter().find(|(b, _, _)| inside(*b, p)) {
+        if let Some((_, action, _)) = toolbar(s, r)
+            .into_iter()
+            .find(|(b, _, _)| inside(*b, client))
+        {
             return Some(action);
         }
-        if s.tool == Tool::Select {
+        if s.tool == Tool::Select && GetKeyState(VK_SHIFT as i32) >= 0 {
             let grip = (5 * s.dpi / 96) as i32;
             let around = RECT {
                 left: r.left - grip,
@@ -494,7 +573,7 @@ unsafe fn down(s: &mut Session, p: POINT) -> Option<Action> {
                 return None;
             }
         }
-        if inside(r, p) {
+        if inside(r, p) && !(s.tool == Tool::Select && GetKeyState(VK_SHIFT as i32) < 0) {
             if matches!(s.tool, Tool::Text | Tool::Watermark) {
                 return Some(Action::TextAt(p.x, p.y));
             }
@@ -531,12 +610,19 @@ unsafe fn down(s: &mut Session, p: POINT) -> Option<Action> {
             return None;
         }
     }
+    if s.view.is_some()
+        && (p.x < 0 || p.y < 0 || p.x >= s.screen.width as i32 || p.y >= s.screen.height as i32)
+    {
+        return None;
+    }
     s.region = None;
     s.polygon.clear();
     s.hover = None;
-    s.marks.clear();
-    s.undone.clear();
-    s.undo.clear();
+    if s.view.is_none() {
+        s.marks.clear();
+        s.undone.clear();
+        s.undo.clear();
+    }
     s.drawing = None;
     s.anchor = Some(p);
     None
@@ -726,10 +812,22 @@ unsafe fn options(window: HWND) {
         (Action::Size, "粗细 / 大小…"),
         (Action::Redo, "重做 (Ctrl+Y)"),
         (Action::SavePreset, "将选区保存为预设…"),
+        (Action::WindowEditor, "在窗口编辑选区"),
+        (Action::Fit, "使图片适应窗口"),
         (Action::Barcodes, "二维码 / 条码"),
         (Action::Table, "表格识别（CSV）"),
         (Action::Formula, "公式识别（LaTeX）"),
+        (Action::Translation, "截图翻译"),
     ];
+    let editing = with_session(window, |s| s.view.is_some()).unwrap_or(false);
+    let choices: Vec<_> = choices
+        .into_iter()
+        .filter(|(a, _)| match a {
+            Action::WindowEditor | Action::SavePreset => !editing,
+            Action::Fit => editing,
+            _ => true,
+        })
+        .collect();
     let labels: Vec<_> = choices.iter().map(|c| c.1.to_owned()).collect();
     if let Some(i) = popup(window, &labels) {
         action(window, choices[i].0);
@@ -760,7 +858,7 @@ unsafe fn popup(window: HWND, labels: &[String]) -> Option<usize> {
 }
 
 unsafe fn change_style(window: HWND, selected: Action) {
-    let Some((tool, mut style)) = with_session(|s| (s.tool, s.style)) else {
+    let Some((tool, mut style)) = with_session(window, |s| (s.tool, s.style)) else {
         return;
     };
     if matches!(tool, Tool::Select | Tool::Eraser | Tool::Blackout) {
@@ -800,7 +898,7 @@ unsafe fn change_style(window: HWND, selected: Action) {
             style.width = sizes[i];
         }
     }
-    with_session(|s| s.style = style);
+    with_session(window, |s| s.style = style);
     if let Err(e) = style.save(tool.setting_name()) {
         report(window, &e);
     }
@@ -1022,6 +1120,10 @@ unsafe fn button(dc: HDC, bounds: RECT, label: &str, active: bool) {
 }
 
 unsafe fn paint(dc: HDC, s: &Session) {
+    let state = SaveDC(dc);
+    if let Some(view) = s.view {
+        view.prepare(dc);
+    }
     let screen = &s.screen;
     let info = dib_info(screen.width, screen.height);
     let (w, h) = (screen.width as i32, screen.height as i32);
@@ -1080,11 +1182,6 @@ unsafe fn paint(dc: HDC, s: &Session) {
         };
         FrameRect(dc, &inner, border);
         DeleteObject(border);
-        if s.anchor.is_none() && s.adjusting.is_none() {
-            for (bounds, action, label) in toolbar(s, r) {
-                button(dc, bounds, label, action == Action::Tool(s.tool));
-            }
-        }
     } else {
         let area = s.work_area;
         let scale = s.dpi as i32;
@@ -1101,6 +1198,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
             Mode::Pin => "框选贴图范围 · Enter 贴图",
             Mode::Ocr | Mode::MonitorOcr => "框选文字 · Enter 查看识别结果",
             Mode::QuickOcr => "框选文字 · 松手复制识别结果",
+            Mode::Translation => "框选要翻译的文字 · 松手翻译",
             Mode::LongShot => "框选滚动区域 · Enter 长截图",
             Mode::Record => "框选录制区域 · Enter 录屏",
             Mode::QuickCapture => "框选截图范围 · 松手复制",
@@ -1109,6 +1207,20 @@ unsafe fn paint(dc: HDC, s: &Session) {
         button(dc, tip, hint, false);
     }
     SelectObject(dc, previous_font);
+    RestoreDC(dc, state);
+    if let Some(r) = s
+        .region
+        .filter(|_| s.anchor.is_none() && s.adjusting.is_none())
+    {
+        let ui = SaveDC(dc);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xffffff);
+        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+        for (bounds, action, label) in toolbar(s, r) {
+            button(dc, bounds, label, action == Action::Tool(s.tool));
+        }
+        RestoreDC(dc, ui);
+    }
 }
 
 fn absolute_region(s: &Session) -> Result<Rect, String> {
@@ -1164,10 +1276,76 @@ enum Output {
 }
 
 unsafe fn action(window: HWND, selected: Action) {
-    with_session(|s| s.finish_polygon());
+    with_session(window, |s| s.finish_polygon());
     match selected {
+        Action::Fit => {
+            with_session(window, |s| {
+                if let Some(v) = s.view.as_mut() {
+                    v.reset(s.screen.width, s.screen.height);
+                }
+            });
+        }
+        Action::WindowEditor => {
+            let result = with_session(window, |s| -> Result<(), String> {
+                let r = s.region.ok_or("请先框选要编辑的区域。")?;
+                s.screen = s.screen.crop(absolute_region(s)?).ok_or("无法裁切选区。")?;
+                let shift = |mark: &mut Mark| {
+                    for p in &mut mark.points {
+                        p.x -= r.left;
+                        p.y -= r.top;
+                    }
+                };
+                s.marks.iter_mut().for_each(shift);
+                for edit in s.undo.iter_mut().chain(s.undone.iter_mut()) {
+                    if let Edit::Insert(_, m) = edit {
+                        shift(m);
+                    }
+                }
+                s.region = Some(RECT {
+                    left: 0,
+                    top: 0,
+                    right: s.screen.width as i32,
+                    bottom: s.screen.height as i32,
+                });
+                s.view = Some(super::editor_view::View::new());
+                Ok(())
+            });
+            if let Some(Err(error)) = result {
+                report(window, &error);
+                return;
+            }
+            SetWindowLongPtrW(window, GWL_EXSTYLE, WS_EX_APPWINDOW as isize);
+            SetWindowLongPtrW(
+                window,
+                GWL_STYLE,
+                (WS_VISIBLE | WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN) as isize,
+            );
+            SetWindowTextW(
+                window,
+                wide("TapSnap 图片编辑 · 滚轮缩放 / 中键平移").as_ptr(),
+            );
+            let mut cursor: POINT = mem::zeroed();
+            GetCursorPos(&mut cursor);
+            let area = monitor_area(
+                cursor,
+                0,
+                0,
+                GetSystemMetrics(SM_CXSCREEN),
+                GetSystemMetrics(SM_CYSCREEN),
+            );
+            let margin = 16;
+            SetWindowPos(
+                window,
+                HWND_NOTOPMOST,
+                area.left + margin,
+                area.top + margin,
+                (area.right - area.left - 2 * margin).clamp(1, 900),
+                (area.bottom - area.top - 2 * margin).clamp(1, 660),
+                SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
         Action::SavePreset => {
-            if let Some(Ok(area)) = with_session(|s| absolute_region(s)) {
+            if let Some(Ok(area)) = with_session(window, |s| absolute_region(s)) {
                 let tray = FindWindowW(wide("TapSnap.Native.Tray").as_ptr(), ptr::null());
                 match super::presets::show(tray, Some(area)) {
                     Ok(()) => {
@@ -1186,13 +1364,13 @@ unsafe fn action(window: HWND, selected: Action) {
         Action::Color | Action::Size => change_style(window, selected),
         Action::Tool(tool) => {
             let style = Style::load(tool.setting_name());
-            with_session(|s| {
+            with_session(window, |s| {
                 s.tool = tool;
                 s.style = style;
             });
         }
         Action::Undo => {
-            with_session(|s| {
+            with_session(window, |s| {
                 if let Some(edit) = s.undo.pop() {
                     let next = s.apply(edit);
                     s.undone.push(next);
@@ -1200,7 +1378,7 @@ unsafe fn action(window: HWND, selected: Action) {
             });
         }
         Action::Redo => {
-            with_session(|s| {
+            with_session(window, |s| {
                 if let Some(edit) = s.undone.pop() {
                     let next = s.apply(edit);
                     s.undo.push(next);
@@ -1208,7 +1386,7 @@ unsafe fn action(window: HWND, selected: Action) {
             });
         }
         _ => {
-            let frame = with_session(|s| {
+            let frame = with_session(window, |s| {
                 if s.busy
                     || s.anchor.is_some()
                     || s.adjusting.is_some()
@@ -1249,6 +1427,7 @@ unsafe fn action(window: HWND, selected: Action) {
                                 | Action::Barcodes
                                 | Action::Table
                                 | Action::Formula
+                                | Action::Translation
                         ) =>
                     {
                         let Some(approved) = crate::ocr::review_before_output(frame, window)?
@@ -1264,7 +1443,7 @@ unsafe fn action(window: HWND, selected: Action) {
                     (Action::Save, Output::Image(frame)) => save_image(&frame, window),
                     (Action::Confirm, Output::Image(frame)) => {
                         let (preset, source) =
-                            with_session(|s| (s.preset.clone(), s.source_name.clone()))
+                            with_session(window, |s| (s.preset.clone(), s.source_name.clone()))
                                 .unwrap_or_default();
                         super::presets::confirm(&frame, window, preset.as_ref(), &source)
                     }
@@ -1280,7 +1459,8 @@ unsafe fn action(window: HWND, selected: Action) {
                         | Action::Ocr
                         | Action::Table
                         | Action::Barcodes
-                        | Action::Formula,
+                        | Action::Formula
+                        | Action::Translation,
                         Output::Image(frame),
                     ) => {
                         use super::text_reader::{start, Task};
@@ -1290,6 +1470,7 @@ unsafe fn action(window: HWND, selected: Action) {
                             Action::Table => Task::Table,
                             Action::Barcodes => Task::Barcode,
                             Action::Formula => Task::Formula,
+                            Action::Translation => Task::Translation,
                             _ => unreachable!(),
                         };
                         start(task, frame).map(|()| true)
@@ -1300,9 +1481,11 @@ unsafe fn action(window: HWND, selected: Action) {
                     _ => unreachable!(),
                 }
             });
-            with_session(|s| s.busy = false);
+            with_session(window, |s| s.busy = false);
             if matches!(result, Ok(true)) {
-                if let Some(Ok(r)) = with_session(|s| absolute_region(s)) {
+                if let Some(Some(Ok(r))) =
+                    with_session(window, |s| s.from_desktop.then(|| absolute_region(s)))
+                {
                     LAST_SELECTION.with(|last| last.set(Some(r)));
                 }
                 DestroyWindow(window);
@@ -1321,18 +1504,21 @@ unsafe fn action(window: HWND, selected: Action) {
 }
 
 unsafe fn begin_text(window: HWND, p: POINT) {
-    let Some(Some(r)) = with_session(|s| s.region) else {
+    if with_session(window, |s| s.region.is_some()) != Some(true) {
         return;
-    };
-    let width = (r.right - r.left).min(240).max(1);
-    let left = p.x.min(r.right - width);
+    }
+    let pos = with_session(window, |s| s.view.map(|v| v.device(p)).unwrap_or(p)).unwrap_or(p);
+    let mut client = mem::zeroed();
+    GetClientRect(window, &mut client);
+    let width = (client.right - client.left).min(240).max(1);
+    let left = pos.x.clamp(0, (client.right - width).max(0));
     let control = CreateWindowExW(
         0,
         wide("EDIT").as_ptr(),
         ptr::null(),
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32,
         left,
-        p.y,
+        pos.y,
         width,
         24,
         window,
@@ -1350,19 +1536,19 @@ unsafe fn begin_text(window: HWND, p: POINT) {
         GetStockObject(DEFAULT_GUI_FONT) as usize,
         1,
     );
-    with_session(|s| s.edit = Some((control, p)));
+    with_session(window, |s| s.edit = Some((control, p)));
     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(control);
 }
 
 unsafe fn finish_text(window: HWND, commit: bool) {
-    let Some(Some((edit, p))) = with_session(|s| s.edit.take()) else {
+    let Some(Some((edit, p))) = with_session(window, |s| s.edit.take()) else {
         return;
     };
     if commit {
         let mut text = vec![0u16; (GetWindowTextLengthW(edit) as usize).min(65_535) + 1];
         let length = GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32);
         if length > 0 {
-            with_session(|s| {
+            with_session(window, |s| {
                 s.add(Mark {
                     tool: s.tool,
                     points: vec![p],
@@ -1383,7 +1569,11 @@ pub(super) unsafe fn edit_key(message: &MSG) -> bool {
     {
         return false;
     }
-    if with_session(|s| s.edit.is_some_and(|(hwnd, _)| hwnd == message.hwnd)) != Some(true) {
+    let window = GetParent(message.hwnd);
+    if with_session(window, |s| {
+        s.edit.is_some_and(|(hwnd, _)| hwnd == message.hwnd)
+    }) != Some(true)
+    {
         return false;
     }
     // Plain Enter is reserved for IME composition in the text field.
@@ -1413,20 +1603,76 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
         p
     };
     match msg {
+        WM_NCCREATE => {
+            let create = &*(l as *const CREATESTRUCTW);
+            let Some(pending) = create.lpCreateParams.cast::<Option<Session>>().as_mut() else {
+                return 0;
+            };
+            let Some(state) = pending.take() else {
+                return 0;
+            };
+            SESSIONS.with(|map| {
+                map.borrow_mut()
+                    .insert(window as usize, Rc::new(RefCell::new(state)))
+            });
+            return DefWindowProcW(window, msg, w, l);
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
             let mut paint_state = mem::zeroed();
             let dc = BeginPaint(window, &mut paint_state);
-            with_session(|s| paint(dc, s));
+            with_session(window, |s| paint(dc, s));
             EndPaint(window, &paint_state);
         }
         WM_DISPLAYCHANGE => {
-            DestroyWindow(window);
+            if with_session(window, |s| s.view.is_none()) == Some(true) {
+                DestroyWindow(window);
+            }
+        }
+        WM_SIZE => {
+            let mut client = mem::zeroed();
+            GetClientRect(window, &mut client);
+            with_session(window, |s| {
+                if let Some(v) = s.view.as_mut() {
+                    v.resize(client, s.screen.width, s.screen.height);
+                }
+            });
+            InvalidateRect(window, ptr::null(), 0);
+        }
+        WM_MOUSEWHEEL => {
+            let mut p = POINT {
+                x: l as i16 as i32,
+                y: (l >> 16) as i16 as i32,
+            };
+            ScreenToClient(window, &mut p);
+            let steps = ((w >> 16) as i16) as f64 / 120.;
+            with_session(window, |s| {
+                if let Some(v) = s.view.as_mut() {
+                    v.zoom(p, 1.2f64.powf(steps));
+                }
+            });
+            InvalidateRect(window, ptr::null(), 0);
+        }
+        WM_MBUTTONDOWN => {
+            if with_session(window, |s| {
+                s.view.as_mut().map(|v| v.pan_begin(point())).is_some()
+            }) == Some(true)
+            {
+                SetCapture(window);
+            }
+        }
+        WM_MBUTTONUP => {
+            if with_session(window, |s| {
+                s.view.as_mut().is_some_and(|v| v.drag.take().is_some())
+            }) == Some(true)
+            {
+                ReleaseCapture();
+            }
         }
         WM_LBUTTONDOWN => {
             finish_text(window, true);
             let mut capture = false;
-            let selected = with_session(|s| {
+            let selected = with_session(window, |s| {
                 if s.busy {
                     return None;
                 }
@@ -1446,15 +1692,21 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
         }
         WM_MOUSEMOVE => {
-            let changed = with_session(|s| {
+            let changed = with_session(window, |s| {
+                let raw = point();
+                if let Some(v) = s.view.as_mut().filter(|v| v.drag.is_some()) {
+                    v.pan(raw);
+                    return true;
+                }
+                let p = s.view.map(|v| v.image(raw)).unwrap_or(raw);
                 if !s.polygon.is_empty() {
-                    s.hover = s.region.map(|r| clamp_point(point(), r));
+                    s.hover = s.region.map(|r| clamp_point(p, r));
                     return true;
                 }
                 if s.anchor.is_none() && s.adjusting.is_none() && s.drawing.is_none() {
                     return false;
                 }
-                moved(s, point());
+                moved(s, p);
                 true
             })
             .unwrap_or(false);
@@ -1463,19 +1715,24 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
         }
         WM_LBUTTONUP => {
-            let changed = with_session(|s| {
+            let changed = with_session(window, |s| {
                 if s.anchor.is_none() && s.adjusting.is_none() && s.drawing.is_none() {
                     return false;
                 }
-                up(s, point());
+                let p = point();
+                up(s, s.view.map(|v| v.image(p)).unwrap_or(p));
                 true
             })
             .unwrap_or(false);
             if changed {
                 ReleaseCapture();
-                let quick = with_session(|s| {
-                    (s.region.is_some() && matches!(s.mode, Mode::QuickCapture | Mode::QuickOcr))
-                        .then(|| s.mode.confirm())
+                let quick = with_session(window, |s| {
+                    (s.region.is_some()
+                        && matches!(
+                            s.mode,
+                            Mode::QuickCapture | Mode::QuickOcr | Mode::Translation
+                        ))
+                    .then(|| s.mode.confirm())
                 })
                 .flatten();
                 if let Some(selected) = quick {
@@ -1486,7 +1743,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
         }
         WM_CAPTURECHANGED => {
-            with_session(|s| {
+            with_session(window, |s| {
+                if let Some(v) = s.view.as_mut() {
+                    v.drag = None;
+                }
                 if s.anchor.take().is_some() {
                     s.region = None;
                 }
@@ -1496,16 +1756,16 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             InvalidateRect(window, ptr::null(), 0);
         }
         WM_KEYDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONUP => {
-            if with_session(|s| s.busy).unwrap_or(true) {
+            if with_session(window, |s| s.busy).unwrap_or(true) {
                 return 0;
             }
-            if with_session(|s| !s.polygon.is_empty()) == Some(true)
+            if with_session(window, |s| !s.polygon.is_empty()) == Some(true)
                 && (msg == WM_LBUTTONDBLCLK
                     || msg == WM_RBUTTONUP
                     || w as u16 == VK_RETURN
                     || w as u16 == VK_ESCAPE)
             {
-                with_session(|s| {
+                with_session(window, |s| {
                     if msg == WM_KEYDOWN && w as u16 == VK_ESCAPE {
                         s.polygon.clear();
                         s.hover = None;
@@ -1519,11 +1779,11 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let a = match msg {
-                WM_LBUTTONDBLCLK => with_session(|s| s.mode.confirm()),
+                WM_LBUTTONDBLCLK => with_session(window, |s| s.mode.confirm()),
                 WM_RBUTTONUP => Some(Action::Cancel),
                 _ => match w as u16 {
                     VK_ESCAPE => Some(Action::Cancel),
-                    VK_RETURN => with_session(|s| s.mode.confirm()),
+                    VK_RETURN => with_session(window, |s| s.mode.confirm()),
                     0x43 if ctrl => Some(Action::Copy),
                     0x53 if ctrl => Some(Action::Save),
                     0x5a if ctrl && shift => Some(Action::Redo),
@@ -1555,7 +1815,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
         }
         WM_NCDESTROY => {
-            SESSION.with(|cell| cell.replace(None));
+            SESSIONS.with(|all| all.borrow_mut().remove(&(window as usize)));
             return DefWindowProcW(window, msg, w, l);
         }
         _ => return DefWindowProcW(window, msg, w, l),
@@ -1604,6 +1864,8 @@ mod tests {
             mode: Mode::Capture,
             preset: None,
             source_name: String::new(),
+            from_desktop: true,
+            view: None,
         }
     }
 

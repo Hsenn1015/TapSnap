@@ -1,6 +1,7 @@
 use crate::pixels::{Frame, Rect};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use windows::core::{Error, HSTRING};
 use windows::Foundation::TimeSpan;
@@ -104,6 +105,53 @@ pub fn info(path: &Path, gif: bool) -> Result<Info, String> {
 pub struct GifPlayback {
     reader: gif::Decoder<BufReader<File>>,
     until: f64,
+}
+
+pub fn frame_times(path: &Path, gif: bool) -> Result<Vec<f64>, String> {
+    if gif {
+        let mut reader = gif_reader(path)?;
+        let mut ticks = 0u64;
+        let mut times = Vec::new();
+        while let Some(frame) = reader.read_next_frame().map_err(|e| e.to_string())? {
+            times.push(ticks as f64 / 100.0);
+            ticks += u64::from(frame.delay.max(1));
+        }
+        return Ok(times);
+    }
+    use windows::Win32::Media::MediaFoundation::*;
+    let _foundation = super::video::Foundation::start().map_err(|e| e.to_string())?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe {
+        let reader = MFCreateSourceReaderFromURL(windows::core::PCWSTR(wide.as_ptr()), None)
+            .map_err(|e| e.to_string())?;
+        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let mut times = Vec::new();
+        loop {
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            reader
+                .ReadSample(
+                    stream,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut time),
+                    Some(&mut sample),
+                )
+                .map_err(|e| e.to_string())?;
+            if sample.is_some() {
+                times.push(time as f64 / TICKS);
+            }
+            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+                break;
+            }
+            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+                return Err("无法读取录屏时间轴。".into());
+            }
+        }
+        times.sort_by(f64::total_cmp);
+        times.dedup();
+        Ok(times)
+    }
 }
 
 impl GifPlayback {
@@ -219,18 +267,15 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Res
             layer.Overlays()?.Append(&overlay)?;
             composition.OverlayLayers()?.Append(&layer)?;
         }
-        let profile = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::Auto)?;
-        let source = clip.GetVideoEncodingProperties()?;
+        // The captured MP4 can lack optional bitrate or frame-rate attributes.
+        // Use the same concrete H.264 profile as the recorder for the new file.
+        let profile = MediaEncodingProfile::CreateMp4(VideoEncodingQuality::HD720p)?;
         let video = profile.Video()?;
-        video.SetWidth(source.Width()?)?;
-        video.SetHeight(source.Height()?)?;
-        video.SetBitrate(source.Bitrate()?.max(500_000))?;
-        video
-            .FrameRate()?
-            .SetNumerator(source.FrameRate()?.Numerator()?)?;
-        video
-            .FrameRate()?
-            .SetDenominator(source.FrameRate()?.Denominator()?)?;
+        video.SetWidth(info.width)?;
+        video.SetHeight(info.height)?;
+        video.SetBitrate(super::video::bitrate(info.width, info.height))?;
+        video.FrameRate()?.SetNumerator(super::video::FPS)?;
+        video.FrameRate()?.SetDenominator(1)?;
         if clip.EmbeddedAudioTracks()?.Size()? == 0 {
             profile.SetAudio(None)?;
         }
@@ -239,8 +284,10 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Res
                 &system_file(dest)?,
                 MediaTrimmingPreference::Precise,
                 &profile,
-            )?
-            .get()?;
+            )
+            .map_err(|e| Error::new(e.code(), format!("准备录屏裁剪失败：{e}")))?
+            .get()
+            .map_err(|e| Error::new(e.code(), format!("渲染录屏裁剪失败：{e}")))?;
         if result != TranscodeFailureReason::None {
             return Err(Error::new(
                 E_FAIL,

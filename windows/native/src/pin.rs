@@ -333,6 +333,7 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
         AppendMenuW(menu, MF_STRING, command, wide(label).as_ptr());
     }
     if pin.source_text.is_some() { AppendMenuW(menu, MF_STRING, 4, wide("复制文字").as_ptr()); }
+    AppendMenuW(menu, MF_STRING, 5, wide("编辑标注").as_ptr());
     let groups = store::read().map(|data| group_editor::names(&data)).unwrap_or_default();
     if !groups.is_empty() {
         let submenu = CreatePopupMenu();
@@ -358,6 +359,7 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
             2 => report(hwnd, save_image(&pin.frame, hwnd).map(|_| ())),
             3 => { SendMessageW(hwnd,WM_CLOSE,0,0); }
             4 => { if let Some(s)=pin.source_text.as_deref() { report(hwnd,copy_unicode(s,hwnd)); } }
+            5 => report(hwnd,crate::desktop::edit_image(pin.frame.clone())),
             i if i >= 100 => {
                 if let Some(group)=groups.get((i-100) as usize){report(hwnd,group_editor::move_pin(&pin.id,group));}
             }

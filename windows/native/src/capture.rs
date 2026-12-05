@@ -5,19 +5,22 @@ use std::io::{self, Write};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::ptr::{copy_nonoverlapping, null_mut};
+use std::ptr::null_mut;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE, GMEM_ZEROINIT,
+};
 use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 fn last_error(action: &str) -> String {
@@ -68,17 +71,32 @@ pub fn snapshot() -> Result<Frame, String> {
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        capture_at(x, y, width, height)
+        capture_at(x, y, width, height, false)
     }
 }
 
 pub fn snapshot_region(rect: Rect) -> Result<Frame, String> {
-    let width = rect.right.checked_sub(rect.left).ok_or("截图区域太大。")?;
-    let height = rect.bottom.checked_sub(rect.top).ok_or("截图区域太大。")?;
-    capture_at(rect.left, rect.top, width, height)
+    snapshot_recording(rect, false)
 }
 
-fn capture_at(x: i32, y: i32, width: i32, height: i32) -> Result<Frame, String> {
+pub fn snapshot_recording(rect: Rect, cursor: bool) -> Result<Frame, String> {
+    let width = rect.right.checked_sub(rect.left).ok_or("截图区域太大。")?;
+    let height = rect.bottom.checked_sub(rect.top).ok_or("截图区域太大。")?;
+    capture_at(rect.left, rect.top, width, height, cursor)
+}
+
+unsafe fn draw_cursor(dc: HDC, x: i32, y: i32) {
+    let mut cursor = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..zeroed() };
+    if GetCursorInfo(&mut cursor) == 0 || cursor.flags & CURSOR_SHOWING == 0 { return; }
+    let mut icon: ICONINFO = zeroed();
+    if GetIconInfo(cursor.hCursor, &mut icon) == 0 { return; }
+    DrawIconEx(dc, cursor.ptScreenPos.x - x - icon.xHotspot as i32,
+        cursor.ptScreenPos.y - y - icon.yHotspot as i32, cursor.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
+    if !icon.hbmMask.is_null() { DeleteObject(icon.hbmMask); }
+    if !icon.hbmColor.is_null() { DeleteObject(icon.hbmColor); }
+}
+
+fn capture_at(x: i32, y: i32, width: i32, height: i32, cursor: bool) -> Result<Frame, String> {
     if width <= 0 || height <= 0 {
         return Err("没有可用的截图区域。".into());
     }
@@ -129,11 +147,11 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32) -> Result<Frame, String> 
             x,
             y,
             SRCCOPY | CAPTUREBLT,
-        ) == 0
-            || GdiFlush() == 0
-        {
+        ) == 0 {
             return Err(last_error("读取屏幕像素失败"));
         }
+        if cursor { draw_cursor(surface.memory, x, y); }
+        if GdiFlush() == 0 { return Err(last_error("刷新截图像素失败")); }
         let mut bgra = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
         // BI_RGB defines the fourth byte as reserved. Normalise it before PNG or clipboard export.
         for pixel in bgra.chunks_exact_mut(4) {
@@ -196,8 +214,12 @@ struct ClipboardMemory(HGLOBAL);
 
 impl ClipboardMemory {
     fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        Self::fill(bytes.len(), |memory| memory.copy_from_slice(bytes))
+    }
+
+    fn fill(length: usize, write: impl FnOnce(&mut [u8])) -> Result<Self, String> {
         unsafe {
-            let memory = Self(GlobalAlloc(GMEM_MOVEABLE, bytes.len()));
+            let memory = Self(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, length));
             if memory.0.is_null() {
                 return Err(last_error("无法分配剪贴板空间"));
             }
@@ -205,7 +227,7 @@ impl ClipboardMemory {
             if destination.is_null() {
                 return Err(last_error("无法写入剪贴板缓冲区"));
             }
-            copy_nonoverlapping(bytes.as_ptr(), destination.cast(), bytes.len());
+            write(std::slice::from_raw_parts_mut(destination.cast(), length));
             GlobalUnlock(memory.0);
             Ok(memory)
         }
@@ -266,26 +288,32 @@ impl Drop for Clipboard {
 pub fn copy_image(frame: &Frame, owner: HWND) -> Result<(), String> {
     let png = ClipboardMemory::from_bytes(&encode_png(frame)?)?;
     let header = bitmap_header(frame.width as i32, frame.height as i32);
-    let mut dib = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + frame.bgra.len());
     let header_bytes = unsafe {
         std::slice::from_raw_parts(
             (&header as *const BITMAPINFOHEADER).cast::<u8>(),
             size_of::<BITMAPINFOHEADER>(),
         )
     };
-    dib.extend_from_slice(header_bytes);
-    // Traditional clipboard readers expect a bottom-up DIB with positive height.
-    for row in frame.bgra.chunks_exact(frame.width as usize * 4).rev() {
-        dib.extend_from_slice(row);
-    }
-    let bitmap = ClipboardMemory::from_bytes(&dib)?;
+    // Write bottom-up rows directly into the clipboard allocation to avoid another
+    // full screenshot-sized temporary during a high-resolution copy.
+    let bitmap = ClipboardMemory::fill(header_bytes.len() + frame.bgra.len(), |buffer| {
+        let (header, pixels) = buffer.split_at_mut(header_bytes.len());
+        header.copy_from_slice(header_bytes);
+        let stride = frame.width as usize * 4;
+        for (dst, src) in pixels
+            .chunks_exact_mut(stride)
+            .zip(frame.bgra.rchunks_exact(stride))
+        {
+            dst.copy_from_slice(src);
+        }
+    })?;
     let png_format = unsafe { RegisterClipboardFormatW([80, 78, 71, 0].as_ptr()) };
     if png_format == 0 {
         return Err(last_error("注册 PNG 剪贴板格式失败"));
     }
     let _clipboard = Clipboard::open_for_write(owner)?;
-    bitmap.publish(CF_DIB.into())?;
-    png.publish(png_format)
+    png.publish(png_format)?;
+    bitmap.publish(CF_DIB.into())
 }
 
 pub(crate) fn copy_unicode(text: &str, owner: HWND) -> Result<(), String> {
@@ -372,7 +400,7 @@ pub(crate) fn choose_output_type(
 }
 
 pub fn save_image(frame: &Frame, owner: HWND) -> Result<bool, String> {
-    const FILTER: &str = "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0WebP 图片\0*.webp\0BMP 图片\0*.bmp\0TIFF 图片\0*.tiff;*.tif\0GIF 图片\0*.gif\0HEIC 图片（需要系统编码器）\0*.heic;*.heif\0AVIF 图片（需要系统编码器）\0*.avif\0\0";
+    const FILTER: &str = "PNG 图片\0*.png\0JPEG 图片\0*.jpg;*.jpeg\0WebP 图片\0*.webp\0BMP 图片\0*.bmp\0TIFF 图片\0*.tiff;*.tif\0GIF 图片\0*.gif\0HEIC 图片（需要系统编码器）\0*.heic;*.heif\0AVIF 图片\0*.avif\0\0";
     let Some(path) = choose_output(owner, "TapSnap", FILTER, "png")? else {
         return Ok(false);
     };
@@ -405,7 +433,27 @@ pub fn save_image_to_path(frame: &Frame, path: &Path) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             bytes
         }
-        "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "gif" | "heic" | "heif" | "avif" => {
+        "avif" => {
+            validate(frame)?;
+            let rgba: Vec<_> = frame
+                .bgra
+                .chunks_exact(4)
+                .map(|p| ravif::RGBA8::new(p[2], p[1], p[0], p[3]))
+                .collect();
+            ravif::Encoder::new()
+                .with_quality(92.0)
+                .with_alpha_quality(100.0)
+                .with_bit_depth(ravif::BitDepth::Eight)
+                .with_speed(10)
+                .encode_rgba(ravif::Img::new(
+                    &rgba,
+                    frame.width as usize,
+                    frame.height as usize,
+                ))
+                .map_err(|error| format!("无法编码 AVIF 图片：{error}"))?
+                .avif_file
+        }
+        "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "gif" | "heic" | "heif" => {
             validate(frame)?;
             imaging_worker(|| encode_system_image(frame, &extension))?
         }
@@ -445,23 +493,10 @@ fn encode_system_image(frame: &Frame, extension: &str) -> windows::core::Result<
         "gif" => BitmapEncoder::GifEncoderId()?,
         "heic" | "heif" => BitmapEncoder::HeifEncoderId()?,
         _ => {
-            let mut found = None;
-            for codec in BitmapEncoder::GetEncoderInformationEnumerator()? {
-                if codec.FileExtensions()?.into_iter().any(|s| {
-                    s.to_string_lossy()
-                        .trim_start_matches('.')
-                        .eq_ignore_ascii_case(extension)
-                }) {
-                    found = Some(codec.CodecId()?);
-                    break;
-                }
-            }
-            found.ok_or_else(|| {
-                windows::core::Error::new(
-                    windows::Win32::Foundation::E_NOTIMPL,
-                    "系统缺少此格式的图像编码器。",
-                )
-            })?
+            return Err(windows::core::Error::new(
+                windows::Win32::Foundation::E_INVALIDARG,
+                "不支持的图片格式。",
+            ))
         }
     };
     let stream = InMemoryRandomAccessStream::new()?;
@@ -611,6 +646,28 @@ mod tests {
             save_image_to_path(&frame, &path).unwrap();
             assert!(fs::read(path).unwrap().starts_with(signature));
         }
+    }
+
+    #[test]
+    fn bundled_avif_encoder_writes_independently_parseable_color_and_alpha_items() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("透明.avif");
+        let mut frame = fixture();
+        frame.bgra[3] = 96;
+        save_image_to_path(&frame, &path).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[4..8], b"ftyp");
+        let parsed = avif_parse::read_avif(&mut bytes.as_slice()).unwrap();
+        let metadata = parsed.primary_item_metadata().unwrap();
+        assert_eq!(
+            (
+                metadata.max_frame_width.get(),
+                metadata.max_frame_height.get()
+            ),
+            (2, 2)
+        );
+        assert!(parsed.alpha_item.is_some());
+        assert!(!parsed.primary_item.is_empty());
     }
 
     #[test]

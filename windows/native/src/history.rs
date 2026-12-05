@@ -302,11 +302,12 @@ unsafe fn choose(window: HWND) -> Result<(), String> {
             for row in rows.iter().filter(|r| (image_name(r).is_some() == images) && (r["Pinned"] == true) == pinned) {
                 let group = CreatePopupMenu();
                 if group.is_null() { continue; }
-                let id = 10 + ids.len() * 4;
+                let id = 10 + ids.len() * 5;
                 ids.push(row["Id"].as_str().unwrap().to_owned());
                 AppendMenuW(group, MF_STRING, id, wide("复制").as_ptr());
                 AppendMenuW(group, MF_STRING, id+1, wide(if pinned {"取消固定"} else {"固定这条记录"}).as_ptr());
                 if images { AppendMenuW(group, MF_STRING, id+2, wide("贴到桌面").as_ptr()); }
+                if images { AppendMenuW(group, MF_STRING, id+4, wide("编辑标注").as_ptr()); }
                 AppendMenuW(group, MF_STRING, id+3, wide("删除").as_ptr());
                 let label = if let Some(text) = row["Text"].as_str() {
                     text.chars().take(48).map(|c| if c.is_control() { ' ' } else { c }).collect::<String>()
@@ -336,10 +337,10 @@ unsafe fn choose(window: HWND) -> Result<(), String> {
         return Ok(());
     }
     let action = action as usize - 10;
-    let Some(id) = ids.get(action / 4) else { return Ok(()) };
+    let Some(id) = ids.get(action / 5) else { return Ok(()) };
     let Some(index) = rows.iter().position(|r| r["Id"].as_str() == Some(id)) else { return Ok(()) };
     let row = &rows[index];
-    match action % 4 {
+    match action % 5 {
         0 => {
             if let Some(name) = image_name(row) { copy_image(&read_image(&folder.join(name))?, window)?; }
             else if let Some(text) = row["Text"].as_str() { copy_unicode(text, window)?; }
@@ -351,6 +352,9 @@ unsafe fn choose(window: HWND) -> Result<(), String> {
         }
         2 => {
             if let Some(name) = image_name(row) { crate::pin::show(&read_image(&folder.join(name))?)?; }
+        }
+        4 => {
+            if let Some(name)=image_name(row){crate::desktop::edit_image(read_image(&folder.join(name))?)?;}
         }
         _ => {
             let removed = rows.remove(index);
