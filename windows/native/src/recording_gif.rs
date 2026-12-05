@@ -11,7 +11,7 @@ use windows::core::{Error, Interface, PCWSTR};
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Media::MediaFoundation::*;
 
-unsafe fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
+pub(super) unsafe fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
     let buffer = sample.ConvertToContiguousBuffer()?;
     if let Ok(image) = buffer.cast::<IMF2DBuffer>() {
         let size = image.GetContiguousLength()?;
@@ -31,7 +31,7 @@ unsafe fn sample_bytes(sample: &IMFSample) -> windows::core::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn rgba_frame(
+pub(super) fn rgba_frame(
     nv12: &[u8],
     width: usize,
     height: usize,
@@ -122,7 +122,7 @@ pub fn convert(
                     right: upper(r.right, w, width),
                     bottom: upper(r.bottom, h, height),
                 },
-                ..*mark
+                ..mark.clone()
             }
         })
         .collect();
@@ -156,15 +156,21 @@ pub fn convert(
         boundaries.dedup();
         for span in boundaries.windows(2) {
             let mut pixels = rgb.to_vec();
-            for &mark in &marks {
+            for mark in &marks {
                 let [from, to] = mark.gif_span();
                 if from <= span[0] && span[0] < to {
-                    mark.kind
-                        .paint(mark.rect, &mut pixels, u32::from(w), u32::from(h), false);
+                    mark.paint(mark.rect, &mut pixels, u32::from(w), u32::from(h), false);
                 }
             }
+            super::studio::backdrop(
+                &mut pixels,
+                u32::from(w),
+                u32::from(h),
+                edit.style.backdrop,
+                false,
+            );
             let mut image = gif::Frame::from_rgba_speed(w, h, &mut pixels, 15);
-            let mut ticks = span[1] - span[0];
+            let mut ticks = edit.gif_delay(span[0], span[1], clip_start);
             while ticks > 0 {
                 image.delay = ticks.min(u64::from(u16::MAX)) as u16;
                 out.write_frame(&image).map_err(|e| e.to_string())?;
@@ -249,9 +255,11 @@ mod tests {
         }
         writer.finish().unwrap();
         let edit = Edit {
+            style: Default::default(),
             start: 0.0,
             end: 0.6,
             marks: vec![Mark {
+                ink: None,
                 rect: Rect {
                     left: 8,
                     top: 8,

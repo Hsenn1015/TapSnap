@@ -10,8 +10,8 @@ use windows_sys::{
     },
 };
 
-pub(super) const FIRST: usize = 300;
-pub(super) const LAST: usize = 334;
+pub(super) const FIRST: usize = 600;
+pub(super) const LAST: usize = FIRST + 19;
 const FORMATS: &[&str] = &["png", "jpg", "webp", "avif", "heic", "tiff", "bmp", "gif"];
 const OPTIONS: &[(&str, &str, bool)] = &[
     ("CopyAfterConfirm", "确认截图时复制", true),

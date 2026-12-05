@@ -7,14 +7,14 @@ use std::{
 };
 use url::Url;
 use windows_sys::Win32::{
-    Foundation::{LocalFree, HWND},
+    Foundation::LocalFree,
     Security::Cryptography::{
         CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     },
 };
 use zeroize::{Zeroize, Zeroizing};
 #[path = "http.rs"]
-mod http;
+pub(crate) mod http;
 
 const APIS: &[&str] = &["Google", "Baidu", "DeepL", "Azure", "Tencent", "Youdao"];
 const MODELS: &[&str] = &["DeepSeek", "Qwen", "Custom"];
@@ -39,7 +39,7 @@ fn value<'a>(v: &'a Value, key: &str, default: &'a str) -> &'a str {
     v[key].as_str().unwrap_or(default).trim()
 }
 
-struct Profile {
+pub(crate) struct Profile {
     service: String,
     endpoint: Url,
     key: Zeroizing<String>,
@@ -50,13 +50,16 @@ struct Profile {
 }
 
 fn secret(scope: &str) -> Result<Zeroizing<String>, String> {
-    let path = key_path(scope)?;
+    read_protected(&key_path(scope)?)
+}
+
+pub(crate) fn read_protected(path: &std::path::Path) -> Result<Zeroizing<String>, String> {
     let mut cipher = match fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Zeroizing::new(String::new()))
         }
-        Err(e) => return Err(format!("无法读取本机翻译密钥：{e}")),
+        Err(e) => return Err(format!("无法读取本机密钥：{e}")),
     };
     let input = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(cipher.len()).map_err(|_| "密钥格式错误。")?,
@@ -74,7 +77,7 @@ fn secret(scope: &str) -> Result<Zeroizing<String>, String> {
             &mut plain,
         ) == 0
         {
-            return Err("当前 Windows 用户无法解密该翻译服务的密钥。".into());
+            return Err("当前 Windows 用户无法解密该服务的密钥。".into());
         }
         if plain.pbData.is_null() {
             return Ok(Zeroizing::new(String::new()));
@@ -161,13 +164,21 @@ fn profile(prefs: &Value) -> Result<Profile, String> {
     })
 }
 
-pub fn destination() -> Result<String, String> {
-    let p = profile(&prefs()?)?;
-    Ok(format!(
-        "{} · {}",
-        p.service,
-        p.endpoint.origin().ascii_serialization()
-    ))
+pub fn prepare() -> Result<Profile, String> {
+    profile(&prefs()?)
+}
+
+impl Profile {
+    pub fn destination(&self) -> String {
+        format!(
+            "{} · {}",
+            self.service,
+            self.endpoint.origin().ascii_serialization()
+        )
+    }
+    pub fn translate(self, text: &str) -> Result<String, String> {
+        translate_with(self, text)
+    }
 }
 
 fn hmac(key: &[u8], s: &str) -> Vec<u8> {
@@ -215,9 +226,22 @@ fn target_code<'a>(service: &str, language: &'a str) -> &'a str {
     }
 }
 
-pub fn translate(text: &str, _owner: HWND) -> Result<String, String> {
-    let p = profile(&prefs()?)?;
-    translate_with(p, text)
+fn automatic_target(text: &str) -> &'static str {
+    let (mut han, mut kana, mut hangul, mut latin) = (0usize, 0usize, 0usize, 0usize);
+    for c in text.chars() {
+        match c as u32 {
+            0x3040..=0x30ff | 0x31f0..=0x31ff => kana += 1,
+            0xac00..=0xd7af | 0x1100..=0x11ff => hangul += 1,
+            0x4e00..=0x9fff | 0x3400..=0x4dbf => han += 1,
+            _ if c.is_ascii_alphabetic() => latin += 1,
+            _ => {}
+        }
+    }
+    if kana < 2 && hangul < 2 && han > 0 && han.saturating_mul(3) >= latin.max(1) {
+        "en"
+    } else {
+        "zh-Hans"
+    }
 }
 
 fn translate_with(p: Profile, text: &str) -> Result<String, String> {
@@ -226,11 +250,7 @@ fn translate_with(p: Profile, text: &str) -> Result<String, String> {
         return Err("待翻译文字为空。".into());
     }
     let target = if p.target == "auto" {
-        if text.chars().any(|c| ('\u{3400}'..='\u{9fff}').contains(&c)) {
-            "en"
-        } else {
-            "zh-Hans"
-        }
+        automatic_target(text)
     } else {
         &p.target
     };
@@ -527,16 +547,20 @@ fn key_path(scope: &str) -> Result<std::path::PathBuf, String> {
 }
 
 fn store_key(path: &std::path::Path, key: &str) -> Result<(), String> {
-    use std::io::Write;
     if key.is_empty() || key.len() > 4096 || !key.bytes().all(|b| (33..=126).contains(&b)) {
         return Err("API Key 格式有误。".into());
     }
+    store_protected(path, key)
+}
+
+pub(crate) fn store_protected(path: &std::path::Path, data: &str) -> Result<(), String> {
+    use std::io::Write;
     let dir = path.parent().ok_or("无法确定密钥目录。")?;
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let mut temp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
     let input = CRYPT_INTEGER_BLOB {
-        cbData: key.len() as u32,
-        pbData: key.as_ptr().cast_mut(),
+        cbData: u32::try_from(data.len()).map_err(|_| "密钥数据过长。")?,
+        pbData: data.as_ptr().cast_mut(),
     };
     let mut cipher: CRYPT_INTEGER_BLOB = unsafe { std::mem::zeroed() };
     unsafe {
@@ -551,7 +575,7 @@ fn store_key(path: &std::path::Path, key: &str) -> Result<(), String> {
         ) == 0
             || cipher.pbData.is_null()
         {
-            return Err("Windows 无法保护当前用户的翻译密钥。".into());
+            return Err("Windows 无法保护当前用户的密钥。".into());
         }
         let wrote = temp.write_all(std::slice::from_raw_parts(
             cipher.pbData,
@@ -657,6 +681,23 @@ pub fn save_options(options: &TranslationOptions, key: Option<&str>) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_user_secret_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.key");
+        assert!(read_protected(&path).unwrap().is_empty());
+        store_key(&path, "synthetic-probe-123").unwrap();
+        assert_eq!(
+            read_protected(&path).unwrap().as_str(),
+            "synthetic-probe-123"
+        );
+        assert!(!fs::read(&path)
+            .unwrap()
+            .windows(9)
+            .any(|w| w == b"synthetic"));
+        store_protected(&path, "模型服务：test").unwrap();
+        assert_eq!(read_protected(&path).unwrap().as_str(), "模型服务：test");
+    }
     #[test]
     fn settings_roundtrip_preserves_other_profiles_and_endpoint_key_scope() {
         let mut data = json!({"OcrEngine":2,"Translation":{"AutoTranslateOnOpen":false,"ApiProfiles":{"Baidu":{"AppId":"a"}}}});

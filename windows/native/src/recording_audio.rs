@@ -242,7 +242,7 @@ impl Track {
     }
 }
 
-unsafe fn audio_type(encoded: bool) -> windows::core::Result<IMFMediaType> {
+pub(super) unsafe fn audio_type(encoded: bool) -> windows::core::Result<IMFMediaType> {
     let media = MFCreateMediaType()?;
     media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
     media.SetGUID(

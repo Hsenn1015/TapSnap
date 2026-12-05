@@ -15,8 +15,14 @@ mod audio;
 mod camera;
 #[path = "recording_gif.rs"]
 mod gif_export;
+#[path = "recording_ink.rs"]
+mod ink;
+#[path = "recording_mouse.rs"]
+mod mouse;
 #[path = "recording_review.rs"]
 mod review;
+#[path = "recording_studio.rs"]
+mod studio;
 #[path = "recording_trim.rs"]
 mod trim;
 #[path = "video.rs"]
@@ -46,6 +52,7 @@ pub fn stop_if_active() -> bool {
 struct Preferences {
     cursor: bool,
     camera: bool,
+    mouse: mouse::Options,
     fps: u32,
     audio_filter: u32,
 }
@@ -58,6 +65,7 @@ impl Preferences {
         let system = data["RecordSystemAudio"].as_bool().unwrap_or(false);
         let mic = data["RecordMicrophone"].as_bool().unwrap_or(false);
         Self {
+            mouse: mouse::Options::from_settings(&data),
             camera: data["RecordCamera"].as_bool().unwrap_or(false),
             cursor: data["RecordCursor"].as_bool().unwrap_or(true),
             fps: if data["RecordFrameRate"].as_u64().unwrap_or(30) >= 60 {
@@ -199,14 +207,16 @@ fn record(
         None
     };
     let _windows = crate::capture_windows::CaptureWindows::prepare();
-    let capture_frame = || -> Result<_, String> {
+    let mut mouse = mouse::Mouse::start(controls.0, prefs.mouse)?;
+    let capture_frame = |mouse: &mut mouse::Mouse| -> Result<_, String> {
         let mut frame = snapshot_recording(rect, prefs.cursor)?;
         if let Some(camera) = &camera {
             camera.draw(&mut frame);
         }
+        mouse.paint(&mut frame);
         Ok(frame)
     };
-    let mut last = capture_frame()?;
+    let mut last = capture_frame(&mut mouse)?;
     encoder.set_paused(false, Duration::ZERO)?;
     let start = Instant::now();
     let mut last_time = Duration::ZERO;
@@ -216,7 +226,7 @@ fn record(
     let mut paused_at = None::<Instant>;
     let mut paused_total = Duration::ZERO;
     let outcome = loop {
-        controls.dispatch();
+        controls.dispatch(&mut mouse);
         let state = STATE.load(Ordering::Acquire);
         if state == CANCEL {
             return Ok(());
@@ -243,7 +253,7 @@ fn record(
             if let Some(since) = paused_at.take() {
                 paused_total += now - since;
                 encoder.set_paused(false, last_time)?;
-                last = capture_frame()?;
+                last = capture_frame(&mut mouse)?;
                 next = now + interval;
                 shown_seconds = u64::MAX;
             }
@@ -270,13 +280,14 @@ fn record(
             );
             continue;
         }
-        let current = capture_frame()?;
+        let current = capture_frame(&mut mouse)?;
         let stamp = start.elapsed().saturating_sub(paused_total);
         encoder.push(&last, last_time, stamp - last_time)?;
         last_time = stamp;
         last = current;
         next = start + stamp + paused_total + interval;
     };
+    drop(mouse);
     drop(camera);
     encoder.push(
         &last,
@@ -410,10 +421,11 @@ impl Controls {
         }
     }
 
-    fn dispatch(&self) {
+    fn dispatch(&self, mouse: &mut mouse::Mouse) {
         unsafe {
             let mut event = std::mem::zeroed();
             while PeekMessageW(&mut event, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                mouse.receive(&event, !PAUSED.load(Ordering::Acquire));
                 TranslateMessage(&event);
                 DispatchMessageW(&event);
             }

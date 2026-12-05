@@ -19,6 +19,11 @@ const NEW: i32 = 406;
 const SAVE: i32 = 407;
 const DELETE: i32 = 408;
 const DOMAIN_SAVE: i32 = 409;
+const AI_URL: i32 = 410;
+const AI_MODEL: i32 = 411;
+const AI_KEY: i32 = 412;
+const AI_SAVE: i32 = 413;
+const AI_CLEAR: i32 = 414;
 const MODES: [&str; 3] = ["自动遮盖", "待确认", "关闭"];
 pub(super) unsafe fn append(parent: HMENU, cfg: &Value) {
     let rules = CreatePopupMenu();
@@ -54,7 +59,7 @@ pub(super) unsafe fn append(parent: HMENU, cfg: &Value) {
         parent,
         MF_STRING,
         LAST,
-        wide("自定义规则与内部域名…").as_ptr(),
+        wide("自定义规则、内部域名与 AI 服务…").as_ptr(),
     );
 }
 fn settings() -> Result<Value, String> {
@@ -105,12 +110,12 @@ unsafe fn show(owner: HWND) -> Result<(), String> {
     let window = CreateWindowExW(
         WS_EX_CONTROLPARENT,
         class.as_ptr(),
-        wide("TapSnap · 自定义隐私规则").as_ptr(),
+        wide("TapSnap · 隐私补查设置").as_ptr(),
         WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         645,
-        442,
+        614,
         owner,
         ptr::null_mut(),
         module,
@@ -171,7 +176,42 @@ unsafe fn show(owner: HWND) -> Result<(), String> {
             30,
             WS_TABSTOP,
         ),
-        ("BUTTON", "关闭", IDCANCEL, 489, 343, 119, 30, WS_TABSTOP),
+        ("STATIC", "AI 模型服务地址", 0, 12, 386, 157, 24, 0),
+        ("EDIT", "", AI_URL, 175, 381, 433, 26, entry),
+        ("STATIC", "模型名称", 0, 12, 422, 156, 24, 0),
+        ("EDIT", "", AI_MODEL, 175, 418, 433, 26, entry),
+        ("STATIC", "更新 API Key（选填）", 0, 12, 459, 157, 24, 0),
+        (
+            "EDIT",
+            "",
+            AI_KEY,
+            175,
+            454,
+            433,
+            26,
+            entry | ES_PASSWORD as u32,
+        ),
+        (
+            "BUTTON",
+            "保存模型设置",
+            AI_SAVE,
+            175,
+            505,
+            130,
+            30,
+            WS_TABSTOP,
+        ),
+        (
+            "BUTTON",
+            "移除该服务密钥",
+            AI_CLEAR,
+            316,
+            505,
+            140,
+            30,
+            WS_TABSTOP,
+        ),
+        ("BUTTON", "关闭", IDCANCEL, 489, 505, 119, 30, WS_TABSTOP),
     ] {
         let c = CreateWindowExW(
             0,
@@ -206,6 +246,9 @@ unsafe fn show(owner: HWND) -> Result<(), String> {
         DOMAINS,
         wide(cfg["InternalDomains"].as_str().unwrap_or("")).as_ptr(),
     );
+    for (id, key) in [(AI_URL, "AiEndpoint"), (AI_MODEL, "AiModel")] {
+        SetDlgItemTextW(window, id, wide(cfg[key].as_str().unwrap_or("")).as_ptr());
+    }
     reload(window, &cfg, None);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
@@ -260,6 +303,30 @@ unsafe fn handle(h: HWND, id: i32) -> Result<(), String> {
         NEW => {
             SendMessageW(GetDlgItem(h, LIST), LB_SETCURSEL, usize::MAX, 0);
             load_rule(h, &Value::Null);
+        }
+        AI_SAVE | AI_CLEAR => {
+            if id == AI_CLEAR
+                && MessageBoxW(
+                    h,
+                    wide("移除该模型服务保存的 API Key？").as_ptr(),
+                    wide("TapSnap").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2,
+                ) != IDYES
+            {
+                return Ok(());
+            }
+            let key = zeroize::Zeroizing::new(value(h, AI_KEY));
+            crate::privacy::ai::configure(
+                &value(h, AI_URL),
+                &value(h, AI_MODEL),
+                if id == AI_SAVE && !key.is_empty() {
+                    Some(key.as_str())
+                } else {
+                    None
+                },
+                id == AI_CLEAR,
+            )?;
+            SetDlgItemTextW(h, AI_KEY, wide("").as_ptr());
         }
         DOMAIN_SAVE => {
             cfg["InternalDomains"] = value(h, DOMAINS).into();
@@ -320,7 +387,10 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         if id == LIST && (w >> 16) as u32 != LBN_SELCHANGE {
             return 0;
         }
-        if matches!(id, LIST | NEW | SAVE | DELETE | DOMAIN_SAVE | IDCANCEL) {
+        if matches!(
+            id,
+            LIST | NEW | SAVE | DELETE | DOMAIN_SAVE | AI_SAVE | AI_CLEAR | IDCANCEL
+        ) {
             if let Err(e) = handle(h, id) {
                 report(h, &e)
             }

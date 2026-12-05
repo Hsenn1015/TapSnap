@@ -149,7 +149,9 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
         EnableWindow(translate, 0);
     }
     if task == Task::Translation {
-        let target = crate::translation::destination().unwrap_or_else(|e| e);
+        let target = crate::translation::prepare()
+            .map(|p| p.destination())
+            .unwrap_or_else(|e| e);
         control("STATIC", DESTINATION, &format!("翻译服务 · {target}"), 0, 0);
         control("EDIT", SOURCE, "", multiline, WS_EX_CLIENTEDGE);
     }
@@ -273,7 +275,8 @@ unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("请输入要翻译的原文。".into());
     }
-    let target = crate::translation::destination()?;
+    let profile = crate::translation::prepare()?;
+    let target = profile.destination();
     SetDlgItemTextW(
         window,
         DESTINATION,
@@ -283,9 +286,7 @@ unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     EnableWindow(GetDlgItem(window, COPY), 0);
     EnableWindow(GetDlgItem(window, TRANSLATE), 0);
     // Credential and transport failures are presented in the result field by the UI thread.
-    let result = work(window, Job::Translate, move || {
-        crate::translation::translate(&text, ptr::null_mut())
-    });
+    let result = work(window, Job::Translate, move || profile.translate(&text));
     if result.is_err() {
         EnableWindow(GetDlgItem(window, TRANSLATE), 1);
     }

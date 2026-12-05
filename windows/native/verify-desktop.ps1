@@ -31,7 +31,8 @@ public static class DesktopProbe {
     [DllImport("kernel32.dll")] static extern bool GlobalUnlock(IntPtr handle);
 
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr window, int id);
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool SetDlgItemText(IntPtr window, int id, string value);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll",EntryPoint="SendMessageW",CharSet=CharSet.Unicode)] static extern IntPtr SendTextMessage(IntPtr hwnd,uint msg,IntPtr size,StringBuilder text);
     [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr window, uint msg, IntPtr w, IntPtr l);
     [StructLayout(LayoutKind.Sequential)] struct Rect {public int left,top,right,bottom;}
     [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
@@ -56,15 +57,50 @@ public static class DesktopProbe {
             return false;
         } finally {ReleaseDC(list,dc);}
     }
+    static void ExpectSize(IntPtr fixture,int width,int height) {
+        Until("clipboard "+width+" × "+height,()=>{
+            if(!OpenClipboard(fixture))return false;
+            try {
+                var h=GetClipboardData(8);if(h==IntPtr.Zero)return false;
+                var data=GlobalLock(h);if(data==IntPtr.Zero)return false;
+                try{return Marshal.ReadInt32(data,4)==width && Math.Abs(Marshal.ReadInt32(data,8))==height;}
+                finally{GlobalUnlock(h);}
+            } finally{CloseClipboard();}
+        });
+    }
+    static string ReadEdit(IntPtr edit) {
+        var s=new StringBuilder(256);
+        SendTextMessage(edit,0x0d,new IntPtr(s.Capacity),s); // WM_GETTEXT marshals across processes.
+        return s.ToString();
+    }
+    [DllImport("user32.dll",EntryPoint="SendMessageW")] static extern IntPtr SendWideMessage(IntPtr hwnd,uint msg,IntPtr w,IntPtr l);
+    static void TypeInto(IntPtr window,int id,string value) {
+        var edit=GetDlgItem(window,id);
+        if(edit==IntPtr.Zero) throw new Exception("Missing edit control "+id);
+        SendWideMessage(edit,0x00b1,IntPtr.Zero,new IntPtr(-1)); // EM_SETSEL selects any old query.
+        foreach(char c in value) SendWideMessage(edit,0x0102,new IntPtr(c),IntPtr.Zero); // WM_CHAR
+        string actual=ReadEdit(edit);
+        if(actual!=value) throw new Exception("Edit "+id+" should contain "+value+", got "+actual);
+    }
+    static void Search(IntPtr history,string query,int expected) {
+        TypeInto(history,41,query);
+        var list=GetDlgItem(history,43);
+        var timer=Stopwatch.StartNew();
+        long actual=-1;
+        while(timer.ElapsedMilliseconds<15000) {
+            actual=SendMessage(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64();
+            if(actual==expected) return;
+            Thread.Sleep(50);
+        }
+        throw new Exception("History filter "+ReadEdit(GetDlgItem(history,41))+" expected "+expected+" rows, got "+actual);
+    }
     static void CheckHistoryAndLongshot(Process app,IntPtr tray,IntPtr fixture,int x,int y) {
         Send(tray,0x312,6,0,0);
         var history=Wait(app,"TapSnap.Rust.History",true);
-        Until("history query control",()=>GetDlgItem(history,41)!=IntPtr.Zero);
-        var list=GetDlgItem(history,43);
-        if(!SetDlgItemText(history,41,"does-not-exist-3892")) throw new Exception("History search failed");
-        Until("empty search results",()=>SendMessage(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64()==0);
-        SetDlgItemText(history,41,"120×80");
-        Until("image dimensions search",()=>SendMessage(list,0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64()==1);
+        Until("visible populated history",()=>IsWindowVisible(history) && GetDlgItem(history,43)!=IntPtr.Zero &&
+            SendMessage(GetDlgItem(history,43),0x18b,IntPtr.Zero,IntPtr.Zero).ToInt64()>=1);
+        Search(history,"does-not-exist-3892",0);
+        Search(history,"120×80",1);
         Send(history,0x111,45,0,0);
         Wait(app,"TapSnap.Rust.History",false);
         VerifyClipboard(fixture);
@@ -82,22 +118,14 @@ public static class DesktopProbe {
         var scroll=Wait(app,"TapSnap.Rust.LongShot",true);
         Send(scroll,0x111,1,0,0);
         Until("longshot crop controls",()=>GetDlgItem(scroll,31)!=IntPtr.Zero && GetDlgItem(scroll,32)!=IntPtr.Zero);
-        SetDlgItemText(scroll,31,"7");
-        SetDlgItemText(scroll,32,"11");
+        TypeInto(scroll,31,"7");
+        TypeInto(scroll,32,"11");
         Until("longshot preview dimensions",()=>{
             var title=new StringBuilder(120);GetWindowText(scroll,title,title.Capacity);return title.ToString().Contains("120 × 62");
         });
         Send(scroll,0x111,3,0,0);
         Wait(app,"TapSnap.Rust.LongShot",false);
-        Until("trimmed longshot clipboard pixels",()=>{
-            if(!OpenClipboard(fixture))return false;
-            try {
-                var h=GetClipboardData(8);if(h==IntPtr.Zero)return false;
-                var data=GlobalLock(h);if(data==IntPtr.Zero)return false;
-                try{return Marshal.ReadInt32(data,4)==120 && Math.Abs(Marshal.ReadInt32(data,8))==62;}
-                finally{GlobalUnlock(h);}
-            } finally{CloseClipboard();}
-        });
+        ExpectSize(fixture,120,62);
     }
     static IntPtr Wait(Process app, string cls, bool open) {
         var timer = Stopwatch.StartNew();
@@ -194,6 +222,11 @@ public static class DesktopProbe {
                     Thread.Sleep(1500);
                     app.Refresh();
                     Console.WriteLine("Idle working set {0} bytes, private bytes {1}", app.WorkingSet64, app.PrivateMemorySize64);
+                    Send(tray,0x312,7,0,0); // Quick capture chooses the window on a click.
+                    IntPtr hover=Wait(app,"TapSnap.Native.Selection",true);
+                    Drag(hover,x+5,y+5,x+5,y+5);
+                    Wait(app,"TapSnap.Native.Selection",false);
+                    ExpectSize(fixture,190,140);
                     Send(tray, 0x312, 1, 0, 0); // WM_HOTKEY capture, same path as Ctrl+1
                     IntPtr selection = Wait(app, "TapSnap.Native.Selection", true);
                     Drag(selection, x, y, x + 120, y + 80);
@@ -226,6 +259,18 @@ public static class DesktopProbe {
                 try {
                     var tray = Wait(restored, "TapSnap.Native.Tray", true);
                     Wait(restored, "TapSnap.Rust.Pin", true);
+                    long first = 0;
+                    for (int i=0; i<12; i++) {
+                        Send(tray, 0x312, 1, 0, 0);
+                        var selection = Wait(restored, "TapSnap.Native.Selection", true);
+                        Send(selection, 0x100, 27, 0, 0);
+                        Wait(restored, "TapSnap.Native.Selection", false);
+                        restored.Refresh();
+                        if(i==2) first = restored.PrivateMemorySize64;
+                    }
+                    long growth = restored.PrivateMemorySize64 - first;
+                    Console.WriteLine("Private bytes after 12 capture/cancel cycles: {0}, growth after warm-up: {1}", restored.PrivateMemorySize64, growth);
+                    if (growth > 32L*1024*1024) throw new Exception("Repeated capture retained more than 32 MiB above the warmed-up process");
                     Send(tray, 0x10, 0, 0, 0);
                     if (!restored.WaitForExit(5000) || restored.ExitCode != 0)
                         throw new Exception("Restored TapSnap session did not close");

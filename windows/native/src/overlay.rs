@@ -22,6 +22,8 @@ use super::{annotation_style::Style, report, wide};
 use crate::capture::{copy_image, save_image, snapshot};
 use crate::pixels::{Frame, Rect};
 
+#[path = "selection_hover.rs"]
+mod selection_hover;
 const CLASS: &str = "TapSnap.Native.Selection";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -92,6 +94,7 @@ enum Action {
     Formula,
     LongShot(bool),
     Record,
+    AiPrivacy(bool),
     Privacy,
     TextAt(i32, i32),
     Cancel,
@@ -165,6 +168,7 @@ struct Mark {
 }
 
 struct Session {
+    assist: selection_hover::Assist,
     screen: Frame,
     // All geometry below is in physical pixels relative to the virtual screen.
     region: Option<RECT>,
@@ -375,6 +379,11 @@ unsafe fn open_with(
         .map(|p| format!("TapSnap 截图 · {}", p.name))
         .unwrap_or_else(|| "TapSnap 截图".into());
     let s = Session {
+        assist: if editing {
+            selection_hover::Assist::default()
+        } else {
+            selection_hover::Assist::capture(&screen, cursor)
+        },
         screen,
         region,
         anchor: None,
@@ -615,6 +624,12 @@ unsafe fn down(s: &mut Session, client: POINT) -> Option<Action> {
     {
         return None;
     }
+    if s.view.is_none() && s.region.is_none() {
+        s.assist.update(&s.screen, p);
+        s.assist.pressed = s.assist.selected();
+    } else {
+        s.assist.pressed = None;
+    }
     s.region = None;
     s.polygon.clear();
     s.hover = None;
@@ -630,6 +645,10 @@ unsafe fn down(s: &mut Session, client: POINT) -> Option<Action> {
 
 fn moved(s: &mut Session, p: POINT) {
     if let Some(anchor) = s.anchor {
+        s.assist.point = Some(p);
+        if (anchor.x - p.x).abs() >= 4 || (anchor.y - p.y).abs() >= 4 {
+            s.assist.pressed = None;
+        }
         let end = POINT {
             x: p.x.clamp(0, s.screen.width as i32),
             y: p.y.clamp(0, s.screen.height as i32),
@@ -685,6 +704,11 @@ fn moved(s: &mut Session, p: POINT) {
 
 unsafe fn up(s: &mut Session, p: POINT) {
     moved(s, p);
+    if s.anchor.is_some() {
+        if let Some(snapped) = s.assist.pressed.take() {
+            s.region = Some(snapped);
+        }
+    }
     if s.anchor.take().is_some() || s.adjusting.take().is_some() {
         if s.region
             .is_some_and(|r| r.right <= r.left || r.bottom <= r.top)
@@ -817,6 +841,8 @@ unsafe fn options(window: HWND) {
         (Action::Barcodes, "二维码 / 条码"),
         (Action::Table, "表格识别（CSV）"),
         (Action::Formula, "公式识别（LaTeX）"),
+        (Action::AiPrivacy(false), "AI 隐私补查（文本）…"),
+        (Action::AiPrivacy(true), "AI 隐私补查（图片）…"),
         (Action::Translation, "截图翻译"),
     ];
     let editing = with_session(window, |s| s.view.is_some()).unwrap_or(false);
@@ -1170,7 +1196,12 @@ unsafe fn paint(dc: HDC, s: &Session) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, 0x00ffffff);
     let previous_font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-    if let Some(r) = s.region {
+    let preview = if s.region.is_none() && s.anchor.is_none() {
+        s.assist.selected()
+    } else {
+        None
+    };
+    if let Some(r) = s.region.or(preview) {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
         for mark in s.marks.iter().chain(s.drawing.iter()) {
@@ -1207,6 +1238,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
         };
         FrameRect(dc, &inner, border);
         DeleteObject(border);
+        s.assist.label(dc, r, s.work_area, s.dpi, preview.is_some());
     } else {
         let area = s.work_area;
         let scale = s.dpi as i32;
@@ -1230,6 +1262,9 @@ unsafe fn paint(dc: HDC, s: &Session) {
             Mode::Privacy => "框选截图范围 · Enter 隐私打码",
         };
         button(dc, tip, hint, false);
+    }
+    if s.region.is_none() || s.anchor.is_some() {
+        s.assist.magnify(dc, screen, s.work_area, s.dpi);
     }
     SelectObject(dc, previous_font);
     RestoreDC(dc, state);
@@ -1433,7 +1468,11 @@ unsafe fn action(window: HWND, selected: Action) {
             // File and OCR dialogs can pump more window messages.
             let hide = matches!(
                 selected,
-                Action::Pin | Action::LongShot(_) | Action::Record | Action::Privacy
+                Action::Pin
+                    | Action::LongShot(_)
+                    | Action::Record
+                    | Action::Privacy
+                    | Action::AiPrivacy(_)
             );
             if hide {
                 ShowWindow(window, SW_HIDE);
@@ -1474,6 +1513,12 @@ unsafe fn action(window: HWND, selected: Action) {
                     }
                     (Action::Copy, Output::Image(frame)) => {
                         copy_image(&frame, window).map(|()| true)
+                    }
+                    (Action::AiPrivacy(image), Output::Image(frame)) => {
+                        match crate::privacy::ai::review(frame, window, image)? {
+                            Some(masked) => crate::pin::show(&masked).map(|()| true),
+                            None => Ok(false),
+                        }
                     }
                     (Action::Privacy, Output::Image(frame)) => {
                         match crate::ocr::redact(frame, window)? {
@@ -1677,6 +1722,10 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             with_session(window, |s| {
                 if let Some(v) = s.view.as_mut() {
                     v.zoom(p, 1.2f64.powf(steps));
+                } else if s.region.is_none() && s.anchor.is_none() {
+                    s.assist.update(&s.screen, p);
+                    s.assist
+                        .wheel((w >> 16) as i16, GetKeyState(VK_CONTROL as i32) < 0);
                 }
             });
             InvalidateRect(window, ptr::null(), 0);
@@ -1720,6 +1769,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             }
         }
         WM_MOUSEMOVE => {
+            let mut dirty = None;
             let changed = with_session(window, |s| {
                 let raw = point();
                 if let Some(v) = s.view.as_mut().filter(|v| v.drag.is_some()) {
@@ -1732,6 +1782,46 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                     return true;
                 }
                 if s.anchor.is_none() && s.adjusting.is_none() && s.drawing.is_none() {
+                    if s.region.is_none() && s.view.is_none() {
+                        let previous = s.assist.selected();
+                        let old_lens = s.assist.lens_bounds(s.work_area, s.dpi);
+                        s.assist.update(&s.screen, p);
+                        s.work_area = monitor_area(
+                            POINT {
+                                x: p.x + s.screen.x,
+                                y: p.y + s.screen.y,
+                            },
+                            s.screen.x,
+                            s.screen.y,
+                            s.screen.width as i32,
+                            s.screen.height as i32,
+                        );
+                        let same = match (previous, s.assist.selected()) {
+                            (Some(a), Some(b)) => {
+                                a.left == b.left
+                                    && a.top == b.top
+                                    && a.right == b.right
+                                    && a.bottom == b.bottom
+                            }
+                            (None, None) => true,
+                            _ => false,
+                        };
+                        if same {
+                            if let (Some(old), Some(new)) =
+                                (old_lens, s.assist.lens_bounds(s.work_area, s.dpi))
+                            {
+                                dirty = Some(RECT {
+                                    left: old.left.min(new.left),
+                                    top: old.top.min(new.top),
+                                    right: old.right.max(new.right),
+                                    bottom: old.bottom.max(new.bottom),
+                                });
+                            } else {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
                     return false;
                 }
                 moved(s, p);
@@ -1739,7 +1829,7 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             })
             .unwrap_or(false);
             if changed {
-                InvalidateRect(window, ptr::null(), 0);
+                InvalidateRect(window, dirty.as_ref().map_or(ptr::null(), |r| r), 0);
             }
         }
         WM_LBUTTONUP => {
@@ -1804,6 +1894,65 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                 InvalidateRect(window, ptr::null(), 0);
                 return 0;
             }
+            if msg == WM_KEYDOWN
+                && l & (1 << 30) == 0
+                && w == 9
+                && GetKeyState(VK_CONTROL as i32) >= 0
+                && GetKeyState(VK_SHIFT as i32) >= 0
+            {
+                let changed = with_session(window, |s| {
+                    if s.anchor.is_some() || s.view.is_some() || matches!(s.mode, Mode::Translation)
+                    {
+                        return None;
+                    }
+                    let r = s.assist.tab(&s.screen, s.work_area, s.region)?;
+                    s.region = Some(r);
+                    Some(
+                        matches!(s.mode, Mode::QuickCapture | Mode::QuickOcr)
+                            .then(|| s.mode.confirm()),
+                    )
+                })
+                .flatten();
+                if let Some(quick) = changed {
+                    if let Some(a) = quick {
+                        action(window, a);
+                    } else {
+                        InvalidateRect(window, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+            }
+            if msg == WM_KEYDOWN
+                && l & (1 << 30) == 0
+                && GetKeyState(VK_CONTROL as i32) >= 0
+                && (w == VK_SHIFT as usize || w == 0x43)
+            {
+                let picker = with_session(window, |s| {
+                    if s.region.is_some() || s.anchor.is_some() || s.view.is_some() {
+                        return None;
+                    }
+                    if w == VK_SHIFT as usize {
+                        s.assist.cycle_color();
+                        Some(None)
+                    } else {
+                        s.assist.color(&s.screen).map(Some)
+                    }
+                })
+                .flatten();
+                if let Some(color) = picker {
+                    if let Some(value) = color {
+                        match crate::capture::copy_unicode(&value, window) {
+                            Ok(()) => {
+                                DestroyWindow(window);
+                            }
+                            Err(e) => report(window, &e),
+                        }
+                    } else {
+                        InvalidateRect(window, ptr::null(), 0);
+                    }
+                    return 0;
+                }
+            }
             let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let a = match msg {
@@ -1857,6 +2006,7 @@ mod tests {
 
     fn selection() -> Session {
         Session {
+            assist: selection_hover::Assist::default(),
             screen: Frame {
                 x: -100,
                 y: -8,
@@ -1895,6 +2045,18 @@ mod tests {
             from_desktop: true,
             view: None,
         }
+    }
+
+    #[test]
+    fn click_uses_snap_while_a_drag_preserves_the_users_rectangle(){
+        let r=RECT{left:0,top:0,right:8,bottom:5};
+        let p=POINT{x:2,y:1};
+        let mut s=selection();s.region=None;s.assist.pressed=Some(r);s.anchor=Some(p);
+        unsafe{up(&mut s,p);}
+        let clicked=s.region.unwrap();assert_eq!((clicked.right,clicked.bottom),(8,5));
+        s.region=None;s.assist.pressed=Some(r);s.anchor=Some(p);
+        unsafe{up(&mut s,POINT{x:6,y:3});}
+        let dragged=s.region.unwrap();assert_eq!((dragged.left,dragged.top,dragged.right,dragged.bottom),(2,1,6,3));
     }
 
     #[test]

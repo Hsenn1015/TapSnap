@@ -34,6 +34,11 @@ pub enum Kind {
     Outline,
     Underline,
     Highlight,
+    Arrow,
+    Ellipse,
+    Line,
+    Text,
+    Pen,
 }
 
 impl Kind {
@@ -43,6 +48,11 @@ impl Kind {
             Self::Outline => "红色矩形",
             Self::Underline => "下划线",
             Self::Highlight => "黄色高亮",
+            Self::Arrow => "箭头",
+            Self::Ellipse => "椭圆",
+            Self::Line => "直线",
+            Self::Text => "文字",
+            Self::Pen => "自由画笔",
         }
     }
     pub fn next(self) -> Self {
@@ -50,7 +60,22 @@ impl Kind {
             Self::Redact => Self::Outline,
             Self::Outline => Self::Underline,
             Self::Underline => Self::Highlight,
-            Self::Highlight => Self::Redact,
+            Self::Highlight => Self::Arrow,
+            Self::Arrow => Self::Ellipse,
+            Self::Ellipse => Self::Line,
+            Self::Line => Self::Text,
+            Self::Text => Self::Pen,
+            Self::Pen => Self::Redact,
+        }
+    }
+    pub fn ink_tool(self) -> Option<&'static str> {
+        match self {
+            Self::Arrow => Some("Arrow"),
+            Self::Ellipse => Some("Ellipse"),
+            Self::Line => Some("Line"),
+            Self::Text => Some("Text"),
+            Self::Pen => Some("Pen"),
+            _ => None,
         }
     }
     pub fn rgba(self) -> [u8; 4] {
@@ -119,8 +144,9 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Mark {
+    pub ink: Option<std::sync::Arc<Frame>>,
     pub rect: Rect,
     pub kind: Kind,
     pub start: f64,
@@ -128,8 +154,36 @@ pub struct Mark {
 }
 
 impl Mark {
+    pub fn paint(&self, rect: Rect, pixels: &mut [u8], w: u32, h: u32, bgra: bool) {
+        let Some(ink) = &self.ink else {
+            self.kind.paint(rect, pixels, w, h, bgra);
+            return;
+        };
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        for y in rect.top.max(0)..rect.bottom.min(h as i32) {
+            let sy = i64::from(y - rect.top) * i64::from(ink.height) / i64::from(height);
+            for x in rect.left.max(0)..rect.right.min(w as i32) {
+                let sx = i64::from(x - rect.left) * i64::from(ink.width) / i64::from(width);
+                let i = (sy as usize * ink.width as usize + sx as usize) * 4;
+                let alpha = u32::from(ink.bgra[i + 3]);
+                if alpha == 0 {
+                    continue;
+                }
+                let o = (y as usize * w as usize + x as usize) * 4;
+                for c in 0..3 {
+                    let src = u32::from(ink.bgra[i + if bgra { c } else { 2 - c }]);
+                    pixels[o + c] = ((src * alpha + u32::from(pixels[o + c]) * (255 - alpha) + 127)
+                        / 255) as u8;
+                }
+                pixels[o + 3] = 255;
+            }
+        }
+    }
     // GIF uses hundredths. Expand a privacy mask outwards to cover partial ticks.
-    pub(super) fn gif_span(self) -> [u64; 2] {
+    pub(super) fn gif_span(&self) -> [u64; 2] {
         if self.kind == Kind::Redact {
             [
                 (self.start * 100.0 + 1e-8).floor() as u64,
@@ -146,11 +200,26 @@ impl Mark {
 
 #[derive(Clone, Debug)]
 pub struct Edit {
+    pub style: super::studio::Style,
     pub start: f64,
     pub end: f64,
     pub marks: Vec<Mark>,
 }
 impl Edit {
+    pub fn gif_delay(&self, start: u64, end: u64, origin: u64) -> u64 {
+        let delay = self.style.gif_delay(start, end, origin);
+        if delay == 0
+            && self.marks.iter().any(|m| {
+                let [a, b] = m.gif_span();
+                m.kind == Kind::Redact && a <= start && start < b
+            })
+        {
+            1
+        } else {
+            delay
+        }
+    }
+
     pub fn validate(&self, duration: f64) -> Result<(), String> {
         let valid = |start: f64, end: f64| {
             start.is_finite()
@@ -159,8 +228,18 @@ impl Edit {
                 && end > start
                 && end <= duration + 0.001
         };
+        if !(0.25..=4.0).contains(&self.style.speed) {
+            return Err("成片倍速应在 0.25 到 4 之间。".into());
+        }
         if !valid(self.start, self.end) {
             return Err("请填写范围内的裁剪起止时间，结束时间应大于开始时间。".into());
+        }
+        if self.marks.iter().any(|mark| {
+            mark.kind.ink_tool().is_some() != mark.ink.is_some()
+                || mark.rect.left >= mark.rect.right
+                || mark.rect.top >= mark.rect.bottom
+        }) {
+            return Err("标注图形不完整。".into());
         }
         if self.marks.iter().any(|mark| !valid(mark.start, mark.end)) {
             return Err("请填写范围内的标注起止时间。".into());
@@ -352,7 +431,22 @@ pub fn thumbnail(path: &Path, gif: bool, sec: f64, info: Info) -> Result<Frame, 
 
 pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Result<(), String> {
     edit.validate(info.seconds)?;
-    if edit.marks.is_empty() && edit.start == 0.0 && (edit.end - info.seconds).abs() < 0.001 {
+    if !gif && edit.style.edited() {
+        let raw = tempfile::Builder::new()
+            .suffix(".mp4")
+            .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
+            .map_err(|e| e.to_string())?
+            .into_temp_path();
+        let mut unstyled = edit.clone();
+        unstyled.style = Default::default();
+        export(src, &raw, false, info, &unstyled)?;
+        return super::studio::transcode(&raw, dest, edit.style, info.fps);
+    }
+    if !edit.style.edited()
+        && edit.marks.is_empty()
+        && edit.start == 0.0
+        && (edit.end - info.seconds).abs() < 0.001
+    {
         return fs::copy(src, dest).map(drop).map_err(|e| e.to_string());
     }
     if gif {
@@ -364,6 +458,7 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
         clip.SetTrimTimeFromEnd(ticks((info.seconds - edit.end).max(0.0)))?;
         let composition = MediaComposition::new()?;
         composition.Clips()?.Append(&clip)?;
+        let mut ink_files = Vec::new();
         for mark in &edit.marks {
             let first = mark.start.max(edit.start);
             let last = mark.end.min(edit.end);
@@ -371,16 +466,41 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: &Edit) -> Re
                 continue;
             }
             let [r, g, b, a] = mark.kind.rgba();
-            for strip in mark.kind.strips(mark.rect) {
-                let solid = MediaClip::CreateFromColor(
-                    windows::UI::Color {
-                        A: 255,
-                        R: r,
-                        G: g,
-                        B: b,
-                    },
-                    ticks(last - first),
-                )?;
+            let strips = if mark.ink.is_some() {
+                vec![mark.rect]
+            } else {
+                mark.kind.strips(mark.rect)
+            };
+            for strip in strips {
+                let solid = if let Some(ink) = &mark.ink {
+                    let file = tempfile::Builder::new()
+                        .suffix(".png")
+                        .tempfile()
+                        .map_err(|e| Error::new(E_FAIL, e.to_string()))?
+                        .into_temp_path();
+                    std::fs::write(
+                        &file,
+                        crate::capture::encode_png(ink).map_err(|e| Error::new(E_FAIL, e))?,
+                    )
+                    .map_err(|e| Error::new(E_FAIL, e.to_string()))?;
+                    let clip = MediaClip::CreateFromImageFileAsync(
+                        &system_file(&file)?,
+                        ticks(last - first),
+                    )?
+                    .get()?;
+                    ink_files.push(file);
+                    clip
+                } else {
+                    MediaClip::CreateFromColor(
+                        windows::UI::Color {
+                            A: 255,
+                            R: r,
+                            G: g,
+                            B: b,
+                        },
+                        ticks(last - first),
+                    )?
+                };
                 let overlay = MediaOverlay::CreateWithPositionAndOpacity(
                     &solid,
                     windows::Foundation::Rect {
@@ -474,7 +594,7 @@ fn export_gif(src: &Path, dest: &Path, edit: &Edit) -> Result<(), String> {
                 if span[0] < from || span[0] >= to {
                     continue;
                 }
-                mark.kind.paint(
+                mark.paint(
                     mark.rect,
                     &mut pixels,
                     u32::from(frame.width),
@@ -482,10 +602,21 @@ fn export_gif(src: &Path, dest: &Path, edit: &Edit) -> Result<(), String> {
                     false,
                 );
             }
+            super::studio::backdrop(
+                &mut pixels,
+                u32::from(frame.width),
+                u32::from(frame.height),
+                edit.style.backdrop,
+                false,
+            );
             let mut result =
                 gif::Frame::from_rgba_speed(frame.width, frame.height, &mut pixels, 15);
-            result.delay = (span[1] - span[0]) as u16;
-            output.write_frame(&result).map_err(|e| e.to_string())?;
+            let mut duration = edit.gif_delay(span[0], span[1], clip_start);
+            while duration > 0 {
+                result.delay = duration.min(u64::from(u16::MAX)) as u16;
+                output.write_frame(&result).map_err(|e| e.to_string())?;
+                duration -= u64::from(result.delay);
+            }
         }
     }
     use std::io::Write;
@@ -543,16 +674,19 @@ mod tests {
             bottom: 20,
         };
         let edit = Edit {
+            style: Default::default(),
             start: 0.05,
             end: 0.25,
             marks: vec![
                 Mark {
+                    ink: None,
                     rect: region,
                     kind: Kind::Redact,
                     start: 0.08,
                     end: 0.17,
                 },
                 Mark {
+                    ink: None,
                     rect: Rect {
                         left: 34,
                         top: 34,
@@ -585,9 +719,11 @@ mod tests {
         source(&src, false);
         File::create(&dst).unwrap();
         let edit = Edit {
+            style: Default::default(),
             start: 0.1,
             end: 0.7,
             marks: vec![Mark {
+                ink: None,
                 rect: Rect {
                     left: 8,
                     top: 8,

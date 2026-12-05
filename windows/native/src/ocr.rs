@@ -274,6 +274,10 @@ pub(crate) fn preferences() -> Result<serde_json::Value, String> {
     }
 }
 
+pub(crate) fn privacy_document(frame:&Frame)->Result<Vec<crate::privacy::document::Source>,String>{
+    Ok(read_lines(frame)?.into_iter().map(|l|crate::privacy::document::Source{text:l.text,bounds:l.bounds,words:l.words,word_bounds:l.word_bounds}).collect())
+}
+
 pub(crate) fn privacy_candidates(frame:&Frame, settings:&serde_json::Value,cancel:&std::sync::atomic::AtomicBool)->Result<Vec<crate::privacy::Candidate>,String>{
     let mut candidates=Vec::new();
     if crate::privacy::needs_text(settings){

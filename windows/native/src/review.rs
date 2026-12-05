@@ -286,6 +286,25 @@ pub fn review(
     owner: HWND,
     explicit: bool,
 ) -> Result<Option<Frame>, String> {
+    show(frame, owner, explicit, move |f, token| {
+        crate::ocr::privacy_candidates(f, &settings, token)
+    })
+}
+
+pub(crate) fn known(
+    frame: Frame,
+    candidates: Vec<Candidate>,
+    owner: HWND,
+) -> Result<Option<Frame>, String> {
+    show(frame, owner, true, move |_, _| Ok(candidates))
+}
+
+fn show(
+    frame: Frame,
+    owner: HWND,
+    explicit: bool,
+    scan: impl FnOnce(&Frame, &AtomicBool) -> Result<Vec<Candidate>, String> + Send + 'static,
+) -> Result<Option<Frame>, String> {
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let token = cancel.clone();
@@ -377,7 +396,7 @@ pub fn review(
         if let Err(e) = std::thread::Builder::new()
             .name("TapSnap privacy".into())
             .spawn(move || {
-                let result = crate::ocr::privacy_candidates(&frame, &settings, &token);
+                let result = scan(&frame, &token);
                 let _ = tx.send((frame, result));
             })
         {

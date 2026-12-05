@@ -13,6 +13,7 @@ use windows_sys::w;
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::EM_SETLIMITTEXT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -31,6 +32,9 @@ const GIF_SAVE: usize = 109;
 const GIF_COPY: usize = 110;
 const ADD_MARK: usize = 111;
 const KIND: usize = 112;
+const TEXT_ID: usize = 203;
+const TEXT_CHANGED: usize = 113;
+const THEME: usize = 114;
 const MASK_FROM: usize = 201;
 const MASK_TO: usize = 202;
 
@@ -40,6 +44,8 @@ struct Review {
     anchor: Option<(i32, i32)>,
     mask: Option<Rect>,
     mask_time: (f64, f64),
+    points: Vec<(i32, i32)>,
+    text: String,
     displayed: f64,
     kind: trim::Kind,
     marks: Vec<trim::Mark>,
@@ -48,13 +54,46 @@ struct Review {
 }
 
 impl Review {
-    fn draft(&self) -> Option<trim::Mark> {
-        self.mask.map(|rect| trim::Mark {
+    fn draft(&self) -> Result<Option<trim::Mark>, String> {
+        let Some(mut rect) = self.mask else {
+            return Ok(None);
+        };
+        let ink = if let Some(tool) = self.kind.ink_tool() {
+            // Keep line caps and glyph bearings at the edges inside the cached bitmap.
+            rect.left = (rect.left - 16).max(0);
+            rect.top = (rect.top - 16).max(0);
+            rect.right = (rect.right + 16).min(self.info.width as i32);
+            rect.bottom = (rect.bottom + 16).min(self.info.height as i32);
+            if self.kind == trim::Kind::Text {
+                if self.text.trim().is_empty() {
+                    return Err("请输入标注文字。".into());
+                }
+                let (x, y) = self.points[0];
+                rect.right = rect
+                    .right
+                    .max(x.saturating_add(192 * self.text.chars().count().min(4096) as i32))
+                    .min(self.info.width as i32);
+                rect.bottom = rect
+                    .bottom
+                    .max(y.saturating_add(220))
+                    .min(self.info.height as i32);
+            }
+            Some(std::sync::Arc::new(super::ink::raster(
+                tool,
+                rect,
+                &self.points,
+                &self.text,
+            )?))
+        } else {
+            None
+        };
+        Ok(Some(trim::Mark {
             rect,
             kind: self.kind,
             start: self.mask_time.0,
             end: self.mask_time.1,
-        })
+            ink,
+        }))
     }
     fn viewport(&self) -> Rect {
         let scale =
@@ -86,12 +125,34 @@ impl Review {
     fn drag(&mut self, x: i32, y: i32) {
         if let Some((x0, y0)) = self.anchor {
             let (x, y) = self.image_point(x, y);
-            let rect = Rect {
-                left: x0.min(x),
-                top: y0.min(y),
-                right: x0.max(x),
-                bottom: y0.max(y),
+            let point = (
+                x.min(self.info.width as i32 - 1),
+                y.min(self.info.height as i32 - 1),
+            );
+            if self.kind == trim::Kind::Pen {
+                if self.points.last() != Some(&point) {
+                    self.points.push(point);
+                }
+            } else {
+                self.points.truncate(1);
+                self.points.push(point);
+            }
+            let mut rect = Rect {
+                left: x0,
+                top: y0,
+                right: x0,
+                bottom: y0,
             };
+            for &(px, py) in &self.points {
+                rect.left = rect.left.min(px);
+                rect.right = rect.right.max(px);
+                rect.top = rect.top.min(py);
+                rect.bottom = rect.bottom.max(py);
+            }
+            if self.kind.ink_tool().is_some() {
+                rect.right = (rect.right + 1).min(self.info.width as i32);
+                rect.bottom = (rect.bottom + 1).min(self.info.height as i32);
+            }
             self.mask = (rect.right > rect.left && rect.bottom > rect.top).then_some(rect);
         }
     }
@@ -122,9 +183,13 @@ impl Review {
         SetStretchBltMode(dc, HALFTONE);
         let mut composed = std::borrow::Cow::Borrowed(&self.frame.bgra);
         if !self.rendered {
-            for mark in self.marks.iter().copied().chain(self.draft()) {
+            for mark in self
+                .marks
+                .iter()
+                .chain(self.draft().ok().flatten().as_ref())
+            {
                 if !(mark.start <= self.displayed && self.displayed < mark.end)
-                    && !(self.anchor.is_some() && self.mask == Some(mark.rect))
+                    && !(self.anchor.is_some() && self.kind == mark.kind)
                 {
                     continue;
                 }
@@ -138,7 +203,7 @@ impl Review {
                     top: project(r.top, self.frame.height, self.info.height),
                     bottom: project(r.bottom, self.frame.height, self.info.height),
                 };
-                mark.kind.paint(
+                mark.paint(
                     rect,
                     composed.to_mut(),
                     self.frame.width,
@@ -185,7 +250,11 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         WM_LBUTTONDOWN => {
             let r = state.viewport();
             if r.left <= x && x < r.right && r.top <= y && y < r.bottom {
-                state.anchor = Some(state.image_point(x, y));
+                let point = state.image_point(x, y);
+                state.anchor = Some(point);
+                state.points.clear();
+                state.points.push(point);
+                state.mask = None;
                 SetCapture(window);
             }
             0
@@ -214,6 +283,10 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             if wp >> 16 == EN_CHANGE as usize && matches!(wp & 0xffff, MASK_FROM | MASK_TO) =>
         {
             state.command = REFRESH_MASK;
+            0
+        }
+        WM_COMMAND if wp >> 16 == EN_CHANGE as usize && wp & 0xffff == TEXT_ID => {
+            state.command = TEXT_CHANGED;
             0
         }
         WM_CLOSE => {
@@ -342,6 +415,8 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         anchor: None,
         mask: None,
         mask_time: (0.0, info.seconds),
+        points: Vec::new(),
+        text: "标注".into(),
         displayed: 0.0,
         command: 0,
         kind: trim::Kind::Redact,
@@ -369,7 +444,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             738,
-            if gif { 516 } else { 556 },
+            if gif { 550 } else { 590 },
             null_mut(),
             null_mut(),
             registration.hInstance,
@@ -411,8 +486,20 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         button("撤销一条", 607, 347, 99, RESET)?;
         let kind_button = button("实心打码 ▾", 8, 379, 120, KIND)?;
         button("添加到时间轴", 134, 379, 148, ADD_MARK)?;
-        let count = label("已添加 0 条，拖动预览图框选。", 289, 382, 415)?;
+        let count = label("已添加 0 条", 289, 382, 123)?;
 
+        label("标注文字", 418, 382, 80)?;
+        let content = child(
+            window,
+            w!("EDIT"),
+            "标注",
+            504,
+            379,
+            199,
+            TEXT_ID,
+            WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        )?;
+        SendMessageW(content, EM_SETLIMITTEXT, 512, 0);
         let gif_options = if gif {
             None
         } else {
@@ -424,7 +511,12 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             button("复制 GIF", 576, 412, 128, GIF_COPY)?;
             Some((fps, edge))
         };
-        let bottom = if gif { 422 } else { 456 };
+        let studio_row = if gif { 416 } else { 448 };
+        label("成片倍速", 8, studio_row + 3, 88)?;
+        let speed = edit("1", 93, studio_row, 0)?;
+        button("无背景", 180, studio_row, 142, THEME)?;
+        let mut backdrop = super::studio::Backdrop::None;
+        let bottom = studio_row + 33;
         let status = label("", 8, bottom + 3, 350)?;
         button("保存", 371, bottom, 96, SAVE)?;
         button("保存并复制", 473, bottom, 121, COPY)?;
@@ -432,7 +524,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         ShowWindow(window, SW_SHOWNORMAL);
         let mut preview_path = None::<tempfile::TempPath>;
         let mut play = None::<Playback>;
-        let mut gif_play = None::<(Instant, trim::GifPlayback, f64, f64)>;
+        let mut gif_play = None::<(Instant, trim::GifPlayback, f64, f64, f64)>;
         let mut frame_times = None::<Vec<f64>>;
         SetTimer(window, 1, 70, None);
         loop {
@@ -448,7 +540,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             let cmd = std::mem::take(&mut state.command);
             let action = (|| -> Result<bool, String> {
                 if state.rendered
-                    && (matches!(cmd, ADD_MARK | KIND | RESET | REFRESH_MASK)
+                    && (matches!(cmd, ADD_MARK | KIND | RESET | REFRESH_MASK | TEXT_CHANGED)
                         || message.message == WM_LBUTTONDOWN && message.hwnd == window)
                 {
                     gif_play.take();
@@ -464,9 +556,59 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         );
                         InvalidateRect(window, null(), 0);
                     }
+                    THEME => {
+                        backdrop = backdrop.next();
+                        SetWindowTextW(
+                            GetDlgItem(window, THEME as i32),
+                            wide(backdrop.label()).as_ptr(),
+                        );
+                    }
+                    TEXT_CHANGED => {
+                        let len = GetWindowTextLengthW(content).max(0);
+                        let mut buffer = vec![0u16; len as usize + 1];
+                        let used = GetWindowTextW(content, buffer.as_mut_ptr(), len + 1);
+                        state.text = String::from_utf16_lossy(&buffer[..used as usize]);
+                        InvalidateRect(window, null(), 0);
+                    }
                     KIND | RESET | ADD_MARK => {
                         if cmd == KIND {
-                            state.kind = state.kind.next();
+                            let mut menu_point: POINT = std::mem::zeroed();
+                            let mut r = std::mem::zeroed();
+                            GetWindowRect(kind_button, &mut r);
+                            menu_point.x = r.left;
+                            menu_point.y = r.bottom;
+                            let menu = CreatePopupMenu();
+                            if menu.is_null() {
+                                return Err(std::io::Error::last_os_error().to_string());
+                            }
+                            let mut kinds = vec![trim::Kind::Redact];
+                            while kinds.last().unwrap().next() != trim::Kind::Redact {
+                                kinds.push(kinds.last().unwrap().next());
+                            }
+                            for (i, k) in kinds.iter().enumerate() {
+                                AppendMenuW(
+                                    menu,
+                                    MF_STRING | if *k == state.kind { MF_CHECKED } else { 0 },
+                                    i + 1,
+                                    wide(k.label()).as_ptr(),
+                                );
+                            }
+                            let selected = TrackPopupMenu(
+                                menu,
+                                TPM_RETURNCMD | TPM_LEFTALIGN,
+                                menu_point.x,
+                                menu_point.y,
+                                0,
+                                window,
+                                null(),
+                            );
+                            DestroyMenu(menu);
+                            let Some(kind) =
+                                selected.checked_sub(1).and_then(|n| kinds.get(n as usize))
+                            else {
+                                return Ok(false);
+                            };
+                            state.kind = *kind;
                             SetWindowTextW(
                                 kind_button,
                                 wide(&format!("{} ▾", state.kind.label())).as_ptr(),
@@ -476,13 +618,14 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                                 state.marks.pop();
                             }
                         } else {
-                            let mut mark = state.draft().ok_or("请先在预览图中拖动框选。")?;
+                            let mut mark = state.draft()?.ok_or("请先在预览图中拖动框选。")?;
                             mark.start = number(mask_from)?;
                             mark.end = number(mask_to)?;
                             trim::Edit {
+                                style: Default::default(),
                                 start: 0.0,
                                 end: info.seconds,
-                                marks: vec![mark],
+                                marks: vec![mark.clone()],
                             }
                             .validate(info.seconds)?;
                             state.marks.push(mark);
@@ -490,11 +633,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         }
                         SetWindowTextW(
                             count,
-                            wide(&format!(
-                                "已添加 {} 条，拖动预览图框选。",
-                                state.marks.len()
-                            ))
-                            .as_ptr(),
+                            wide(&format!("已添加 {} 条", state.marks.len())).as_ptr(),
                         );
                         InvalidateRect(window, null(), 0);
                     }
@@ -503,11 +642,15 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                     }
                     SAVE | COPY | PLAY | GIF_SAVE | GIF_COPY => {
                         let choice = trim::Edit {
+                            style: super::studio::Style {
+                                speed: number(speed)?,
+                                backdrop,
+                            },
                             start: number(from)?,
                             end: number(to)?,
                             marks: {
                                 let mut marks = state.marks.clone();
-                                if let Some(mut draft) = state.draft() {
+                                if let Some(mut draft) = state.draft()? {
                                     draft.start = number(mask_from)?;
                                     draft.end = number(mask_to)?;
                                     marks.push(draft);
@@ -585,7 +728,8 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                                     Instant::now(),
                                     trim::GifPlayback::new(&output)?,
                                     choice.start,
-                                    choice.end - choice.start,
+                                    (choice.end - choice.start) / choice.style.speed,
+                                    choice.style.speed,
                                 ));
                             } else {
                                 play = Some(Playback::open(&output, window)?);
@@ -636,14 +780,15 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         InvalidateRect(window, null(), 0);
                     }
                     0 if message.message == WM_TIMER && gif_play.is_some() => {
-                        let (started, playback, offset, duration) = gif_play.as_mut().unwrap();
+                        let (started, playback, offset, duration, speed) =
+                            gif_play.as_mut().unwrap();
                         let sec = started.elapsed().as_secs_f64();
                         if sec >= *duration {
                             gif_play = None;
                         } else if let Some(frame) = playback.advance_to(sec)? {
                             state.rendered = true;
                             state.frame = frame;
-                            state.displayed = sec + *offset;
+                            state.displayed = sec * *speed + *offset;
                             SetWindowTextW(seek, wide(&format!("{:.3}", state.displayed)).as_ptr());
                             InvalidateRect(window, null(), 0);
                         }

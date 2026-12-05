@@ -197,7 +197,7 @@ impl Mp4 {
     }
 }
 
-unsafe fn video_type(
+pub(super) unsafe fn video_type(
     format: &GUID,
     width: u32,
     height: u32,
@@ -219,7 +219,7 @@ unsafe fn video_type(
 
 // NV12 uses one chroma sample per 2x2 luma block. Extend the right and bottom
 // edges by one pixel when an odd-sized selection needs an even H.264 frame.
-fn bgra_to_nv12(frame: &Frame, dest: &mut [u8]) {
+pub(super) fn bgra_to_nv12(frame: &Frame, dest: &mut [u8]) {
     let width = frame.width as usize;
     let height = frame.height as usize;
     let stride = width.next_multiple_of(2);

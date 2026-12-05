@@ -232,7 +232,10 @@ unsafe extern "system" fn proc(hwnd:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT{
         UPDATED=>refresh(hwnd,&view),
         WM_COMMAND=>{
             let cmd=w&0xffff;let notification=w>>16;
-            if (cmd==QUERY && notification==EN_CHANGE as usize)||(cmd==FILTER && notification==CBN_SELCHANGE as usize){refresh(hwnd,&view)}
+            if (cmd==QUERY && notification==EN_CHANGE as usize)||(cmd==FILTER && notification==CBN_SELCHANGE as usize){
+                // Read standard controls once their synchronous change notifications have returned.
+                PostMessageW(hwnd,UPDATED,0,0);Ok(())
+            }
             else if cmd==LIST && notification==LBN_SELCHANGE as usize {preview(hwnd,&view)}
             else if cmd==LIST && notification==LBN_DBLCLK as usize {action(hwnd,&view,COPY)}
             else if notification==BN_CLICKED as usize {action(hwnd,&view,cmd)}

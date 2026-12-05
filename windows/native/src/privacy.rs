@@ -3,6 +3,11 @@ use fancy_regex::Regex;
 use serde_json::Value;
 use std::{net::IpAddr, ops::Range};
 
+#[cfg(windows)]
+#[path = "privacy_ai.rs"]
+pub(crate) mod ai;
+#[path = "privacy_ai_document.rs"]
+pub(crate) mod document;
 #[path = "privacy_patterns.rs"]
 mod patterns;
 #[cfg(windows)]
@@ -334,7 +339,11 @@ pub fn needs_text(settings: &Value) -> bool {
             .any(|r| Mode::read(&r["Mode"], Mode::Automatic) != Mode::Off)
 }
 
-fn text_matches(lines: &[TextLine], settings: &Value) -> Result<Vec<Candidate>, String> {
+fn text_matches(
+    lines: &[TextLine],
+    settings: &Value,
+    mut matched: impl FnMut(usize, &str, Range<usize>),
+) -> Result<Vec<Candidate>, String> {
     let custom = custom_rules(settings)?;
     let domains: Vec<_> = settings["InternalDomains"]
         .as_str()
@@ -368,6 +377,7 @@ fn text_matches(lines: &[TextLine], settings: &Value) -> Result<Vec<Candidate>, 
         let mut add = |kind: Kind, r: Range<usize>, strong: bool| {
             let mode = kind.mode(settings);
             if mode != Mode::Off && !r.is_empty() {
+                matched(i, text, r.clone());
                 output.push(Candidate {
                     label: kind.label().into(),
                     bounds: line.bounds_for(text, r),
@@ -633,6 +643,7 @@ fn text_matches(lines: &[TextLine], settings: &Value) -> Result<Vec<Candidate>, 
             for m in rule.regex.find_iter(line.text) {
                 let m = m.map_err(regex_error)?;
                 if !m.range().is_empty() {
+                    matched(i, line.text, m.range());
                     output.push(Candidate {
                         label: rule.label.clone(),
                         bounds: line.bounds_for(line.text, m.range()),
@@ -650,7 +661,7 @@ fn regex_error(_: fancy_regex::Error) -> String {
 }
 
 pub fn scan_text(lines: &[TextLine], settings: &Value) -> Result<Vec<Candidate>, String> {
-    text_matches(lines, settings)
+    text_matches(lines, settings, |_, _, _| {})
 }
 pub fn prepare(mut candidates: Vec<Candidate>, width: u32, height: u32) -> Vec<Candidate> {
     for c in &mut candidates {

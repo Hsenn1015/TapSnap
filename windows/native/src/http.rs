@@ -31,7 +31,7 @@ fn check(ok: i32) -> Result<(), String> {
     }
 }
 
-pub(super) fn loopback(url: &Url) -> bool {
+pub(crate) fn loopback(url: &Url) -> bool {
     match url.host() {
         Some(url::Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
@@ -40,7 +40,7 @@ pub(super) fn loopback(url: &Url) -> bool {
     }
 }
 
-pub(super) fn endpoint(value: &str) -> Result<Url, String> {
+pub(crate) fn endpoint(value: &str) -> Result<Url, String> {
     let url = Url::parse(value.trim()).map_err(|_| "翻译服务地址无效。")?;
     if url.host().is_none()
         || !url.username().is_empty()
@@ -53,7 +53,7 @@ pub(super) fn endpoint(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-pub(super) fn request(
+pub(crate) fn request(
     url: &Url,
     method: &str,
     headers: &[(String, String)],
