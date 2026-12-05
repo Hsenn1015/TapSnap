@@ -13,6 +13,10 @@ mod ocr;
 #[cfg(windows)]
 mod pin;
 #[cfg(windows)]
+mod rapid;
+#[cfg(windows)]
+mod recognition_process;
+#[cfg(windows)]
 mod recording;
 #[cfg(windows)]
 mod review;

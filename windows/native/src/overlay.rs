@@ -1025,7 +1025,7 @@ unsafe fn draw_mark(dc: HDC, mark: &Mark) {
         None
     };
     let (width, color) = if highlighting {
-        (mark.style.width * 4, 0x0020faff)
+        (mark.style.width * 4, mark.style.color)
     } else {
         (mark.style.width, mark.style.color)
     };

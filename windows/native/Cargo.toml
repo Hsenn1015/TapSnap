@@ -9,6 +9,7 @@ name = "TapSnap"
 path = "src/main.rs"
 
 [dependencies]
+fancy-regex = "0.14"
 regex = "1"
 serde_json = "1"
 tempfile = "3"
@@ -52,6 +53,7 @@ windows = { version = "0.58", features = [
     "Globalization",
     "Graphics_Imaging",
     "Media_Editing",
+    "Media_FaceAnalysis",
     "Media_MediaProperties",
     "Media_Ocr",
     "Media_Transcoding",

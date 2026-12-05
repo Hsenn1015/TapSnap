@@ -95,8 +95,8 @@ impl Stitcher {
         Progress::Added
     }
 
-    pub fn image(&self) -> Frame {
-        if self.horizontal { transpose(&self.image) } else { self.image.clone() }
+    pub fn into_image(self) -> Frame {
+        if self.horizontal { transpose(&self.image) } else { self.image }
     }
 }
 
@@ -165,7 +165,7 @@ mod tests {
             assert_eq!(stitcher.append(view(12)), Progress::Reversed);
             assert_eq!(stitcher.append(view(48)), Progress::Added);
             let (w, h) = if horizontal { (128, 80) } else { (80, 128) };
-            assert_eq!(stitcher.image().bgra, page.crop(Rect { left: 0, top: 0, right: w, bottom: h }).unwrap().bgra);
+            assert_eq!(stitcher.into_image().bgra, page.crop(Rect { left: 0, top: 0, right: w, bottom: h }).unwrap().bgra);
         }
     }
 
@@ -180,7 +180,7 @@ mod tests {
         };
         let mut stitcher = Stitcher::new(&view(0), false).unwrap();
         assert_eq!(stitcher.append(view(20)), Progress::Added);
-        let image = stitcher.image();
+        let image = stitcher.into_image();
         let mut expected = page.crop(Rect { left: 0, top: 0, right: 80, bottom: 100 }).unwrap();
         expected.bgra[..8 * 80 * 4].fill(30);
         expected.bgra[92 * 80 * 4..].fill(210);

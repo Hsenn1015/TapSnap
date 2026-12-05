@@ -1,5 +1,7 @@
 # TapSnap for Windows
 
+Windows 原生 Rust 预览版的安装包、可选 OCR 组件和构建方法见 [Rust 版说明](native/README.md)。
+
 Windows 版和 macOS 版同仓库维护。Windows 使用独立的 C# / WPF 解决方案 `TapSnap.Windows.slnx`。Windows x64 原生回归覆盖框选后选择标注工具、录屏裁剪，以及 GIF 和 MP4 的剪贴板输出。
 
 设置、截图工具条、编辑器及浮动面板沿用 macOS 版的布局和配色。「设置 → 通用 → 深色界面」可以切换主题；新安装默认深色，已有设置会保留。

@@ -11,6 +11,11 @@ try {
     Copy-Item -LiteralPath $exe -Destination (Join-Path $payload.FullName 'TapSnap.exe')
     $recognition = [IO.Directory]::CreateDirectory((Join-Path $payload.FullName 'Recognition')).FullName
     Copy-Item -LiteralPath "$PSScriptRoot/../TapSnap.Windows/Recognition/Install-Formula.ps1","$PSScriptRoot/../../Resources/formula-models.json" -Destination $recognition
+    $target = @{'x64'='x86_64-pc-windows-msvc';'arm64'='aarch64-pc-windows-msvc'}[$Architecture]
+    $metadata = cargo +stable metadata --locked --format-version 1 --manifest-path "$PSScriptRoot/Cargo.toml" --filter-platform $target | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'Could not read dependency licenses.' }
+    $licenses = [IO.Directory]::CreateDirectory((Join-Path $payload.FullName 'Licenses')).FullName
+    & "$PSScriptRoot/package-licenses.ps1" -Metadata $metadata -Destination $licenses
     $label = "TapSnap-Rust-windows-$Architecture"
     $zip = Join-Path $outputDir "$label.zip"
     $setup = Join-Path $outputDir "$label-Setup.exe"

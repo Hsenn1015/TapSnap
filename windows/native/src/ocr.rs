@@ -6,7 +6,9 @@ use windows::Security::Cryptography::CryptographicBuffer;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows_sys::Win32::Foundation::HWND;
 
-use crate::{capture::copy_unicode, pixels::{Frame, Rect}};
+use crate::{
+    pixels::{Frame, Rect},
+};
 
 struct Apartment;
 
@@ -20,12 +22,20 @@ struct Line {
     text: String,
     bounds: Rect,
     words: Vec<(i32, i32, String)>,
+    word_bounds: Vec<Rect>,
 }
 
-fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
-    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| format!("初始化 Windows 文字识别失败：{e}"))?;
+fn recognize(frame: &Frame, language: &str) -> Result<Vec<Line>, String> {
+    unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
+        .map_err(|e| format!("初始化 Windows 文字识别失败：{e}"))?;
     let _apartment = Apartment;
-    let engine = OcrEngine::TryCreateFromUserProfileLanguages().map_err(|e| {
+    let engine = if language.is_empty() {
+        OcrEngine::TryCreateFromUserProfileLanguages()
+    } else {
+        windows::Globalization::Language::CreateLanguage(&language.into())
+            .and_then(|lang| OcrEngine::TryCreateFromLanguage(&lang))
+    }
+    .map_err(|e| {
         format!("Windows 无法启动系统 OCR。请检查已安装的 Windows 识别语言及系统支持情况。\n{e}")
     })?;
     let limit = OcrEngine::MaxImageDimension().map_err(|e| e.to_string())?;
@@ -38,31 +48,67 @@ fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
             let coordinate = |origin: i32, offset: u32| {
                 i32::try_from(i64::from(origin) + i64::from(offset)).map_err(|_| "选区坐标越界。")
             };
-            let tile = frame.crop(Rect {
-                left: coordinate(frame.x, left)?,
-                top: coordinate(frame.y, top)?,
-                right: coordinate(frame.x, min(frame.width, left.saturating_add(limit)))?,
-                bottom: coordinate(frame.y, min(frame.height, top.saturating_add(limit)))?,
-            }).ok_or("无法读取选区像素。")?;
-            let buffer = CryptographicBuffer::CreateFromByteArray(&tile.bgra).map_err(|e| e.to_string())?;
-            let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(&buffer, BitmapPixelFormat::Bgra8,
-                tile.width as i32, tile.height as i32, BitmapAlphaMode::Ignore).map_err(|e| e.to_string())?;
-            let result = engine.RecognizeAsync(&bitmap).and_then(|operation| operation.get()).map_err(|e| e.to_string())?;
+            let tile = frame
+                .crop(Rect {
+                    left: coordinate(frame.x, left)?,
+                    top: coordinate(frame.y, top)?,
+                    right: coordinate(frame.x, min(frame.width, left.saturating_add(limit)))?,
+                    bottom: coordinate(frame.y, min(frame.height, top.saturating_add(limit)))?,
+                })
+                .ok_or("无法读取选区像素。")?;
+            let buffer =
+                CryptographicBuffer::CreateFromByteArray(&tile.bgra).map_err(|e| e.to_string())?;
+            let bitmap = SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
+                &buffer,
+                BitmapPixelFormat::Bgra8,
+                tile.width as i32,
+                tile.height as i32,
+                BitmapAlphaMode::Ignore,
+            )
+            .map_err(|e| e.to_string())?;
+            let result = engine
+                .RecognizeAsync(&bitmap)
+                .and_then(|operation| operation.get())
+                .map_err(|e| e.to_string())?;
             for line in result.Lines().map_err(|e| e.to_string())? {
                 let text = line.Text().map_err(|e| e.to_string())?.to_string();
-                let mut bounds = Rect { left: i32::MAX, top: i32::MAX, right: 0, bottom: 0 };
+                let mut bounds = Rect {
+                    left: i32::MAX,
+                    top: i32::MAX,
+                    right: 0,
+                    bottom: 0,
+                };
                 let mut words = Vec::new();
+                let mut word_bounds = Vec::new();
                 for word in line.Words().map_err(|e| e.to_string())? {
                     let area = word.BoundingRect().map_err(|e| e.to_string())?;
-                    words.push((left as i32 + (area.X + area.Width/2.0) as i32,
-                        top as i32 + (area.Y + area.Height/2.0) as i32, word.Text().map_err(|e| e.to_string())?.to_string()));
-                    bounds.left = bounds.left.min(left as i32 + area.X.floor() as i32);
-                    bounds.top = bounds.top.min(top as i32 + area.Y.floor() as i32);
-                    bounds.right = bounds.right.max(left as i32 + (area.X + area.Width).ceil() as i32);
-                    bounds.bottom = bounds.bottom.max(top as i32 + (area.Y + area.Height).ceil() as i32);
+                    words.push((
+                        left as i32 + (area.X + area.Width / 2.0) as i32,
+                        top as i32 + (area.Y + area.Height / 2.0) as i32,
+                        word.Text().map_err(|e| e.to_string())?.to_string(),
+                    ));
+                    let rect = Rect {
+                        left: left as i32 + area.X.floor() as i32,
+                        top: top as i32 + area.Y.floor() as i32,
+                        right: left as i32 + (area.X + area.Width).ceil() as i32,
+                        bottom: top as i32 + (area.Y + area.Height).ceil() as i32,
+                    };
+                    bounds.left = bounds.left.min(rect.left);
+                    bounds.top = bounds.top.min(rect.top);
+                    bounds.right = bounds.right.max(rect.right);
+                    bounds.bottom = bounds.bottom.max(rect.bottom);
+                    word_bounds.push(rect);
                 }
-                if !text.trim().is_empty() && bounds.right > bounds.left && bounds.bottom > bounds.top {
-                    lines.push(Line { text, bounds, words });
+                if !text.trim().is_empty()
+                    && bounds.right > bounds.left
+                    && bounds.bottom > bounds.top
+                {
+                    lines.push(Line {
+                        text,
+                        bounds,
+                        words,
+                        word_bounds,
+                    });
                 }
             }
         }
@@ -71,71 +117,123 @@ fn recognize(frame: &Frame) -> Result<Vec<Line>, String> {
 }
 
 fn read_lines(frame: &Frame) -> Result<Vec<Line>, String> {
-    // Blocking a WinRT async operation is supported in a multithreaded apartment.
-    std::thread::scope(|scope| scope.spawn(|| recognize(frame)).join())
-        .map_err(|_| "文字识别线程已退出。")?
+    let settings = preferences()?;
+    let mode = settings["OcrEngine"].as_u64().unwrap_or(0);
+    let language = settings["OcrLanguages"].as_str().unwrap_or("").trim();
+    if mode <= 1 {
+        match crate::rapid::recognize(frame) {
+            Ok(Some(lines)) => {
+                return Ok(lines
+                    .into_iter()
+                    .map(|(text, bounds)| {
+                        let words = vec![(
+                            bounds.left + (bounds.right - bounds.left) / 2,
+                            bounds.top + (bounds.bottom - bounds.top) / 2,
+                            text.clone(),
+                        )];
+                        Line {
+                            text,
+                            bounds,
+                            words,
+                            word_bounds: Vec::new(),
+                        }
+                    })
+                    .collect())
+            }
+            Ok(None) if mode == 1 => {
+                return Err("请先安装与本机架构一致的 TapSnap 高精度 OCR 可选组件。".into())
+            }
+            Err(e) if mode == 1 => return Err(e),
+            _ => {}
+        }
+    }
+    if mode != 3 {
+        // WinRT async operations can block safely in this worker's MTA.
+        let system = std::thread::scope(|scope| scope.spawn(|| recognize(frame, language)).join())
+            .map_err(|_| "Windows OCR 线程已退出。")?;
+        match system {
+            Ok(lines) => return Ok(lines),
+            Err(err) => {
+                return tesseract::recognize(frame, language).map_err(|e| format!("{err}\n{e}"))
+            }
+        }
+    }
+    tesseract::recognize(frame, language)
 }
 
+#[path = "tesseract.rs"]
+mod tesseract;
+
 pub fn read_text(frame: &Frame) -> Result<String, String> {
-    let text = read_lines(frame)?.into_iter().map(|line| line.text).collect::<Vec<_>>().join("\r\n");
-    if text.is_empty() { return Err("选区内没有识别到文字。".into()); }
+    let text = read_lines(frame)?
+        .into_iter()
+        .map(|line| line.text)
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    if text.is_empty() {
+        return Err("选区内没有识别到文字。".into());
+    }
     Ok(text)
 }
 
 pub fn table_csv(frame: &Frame) -> Result<String, String> {
     let grid = crate::table::Grid::detect(frame).ok_or("没有检测到表格线，试试框选得更紧一些。")?;
     let lines = read_lines(frame)?;
-    if lines.is_empty() { return Err("表格中没有识别到文字。".into()); }
+    if lines.is_empty() {
+        return Err("表格中没有识别到文字。".into());
+    }
     Ok(grid.csv(lines.into_iter().flat_map(|line| line.words)))
 }
 
 pub fn barcode_text(frame: &Frame) -> Result<String, String> {
-    let codes = rxing::helpers::detect_multiple_in_luma(crate::table::luminance(frame), frame.width, frame.height)
-        .map_err(|_| "选区内没有识别到二维码或条形码。")?;
-    if codes.is_empty() { return Err("选区内没有识别到二维码或条形码。".into()); }
-    Ok(codes.iter().map(|c| c.getText()).collect::<Vec<_>>().join("\r\n"))
+    let codes = rxing::helpers::detect_multiple_in_luma(
+        crate::table::luminance(frame),
+        frame.width,
+        frame.height,
+    )
+    .map_err(|_| "选区内没有识别到二维码或条形码。")?;
+    if codes.is_empty() {
+        return Err("选区内没有识别到二维码或条形码。".into());
+    }
+    Ok(codes
+        .iter()
+        .map(|c| c.getText())
+        .collect::<Vec<_>>()
+        .join("\r\n"))
 }
 
 pub fn formula(frame: &Frame) -> Result<String, String> {
-    use std::{io::{Read, Write}, os::windows::process::CommandExt, path::PathBuf, process::{Command, Stdio}, time::{Duration,Instant}};
+    use std::{path::PathBuf, process::Command, time::Duration};
     let settings = preferences()?;
-    let python = match settings["FormulaPython"].as_str().filter(|s| !s.trim().is_empty()) {
+    let python = match settings["FormulaPython"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
         Some(path) => PathBuf::from(path),
-        None => crate::settings::directory().map_err(|e| e.to_string())?.join("formula-runtime/Scripts/python.exe"),
+        None => crate::settings::directory()
+            .map_err(|e| e.to_string())?
+            .join("formula-runtime/Scripts/python.exe"),
     };
-    if !python.is_absolute() || !python.is_file() { return Err("请先运行 Recognition 目录中的 Install-Formula.ps1，安装本机公式模型。".into()); }
+    if !python.is_absolute() || !python.is_file() {
+        return Err("请先运行 Recognition 目录中的 Install-Formula.ps1，安装本机公式模型。".into());
+    }
     let bytes = crate::capture::encode_png(frame)?;
-    let mut child = Command::new(python)
-        .args(["-c", include_str!("../../TapSnap.Windows/Recognition/formula_recognize.py")])
-        .env("PYTHONUTF8","1").creation_flags(0x08000000)
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|e| format!("无法启动本机公式模型：{e}"))?;
-    let mut input = child.stdin.take().ok_or("无法连接公式模型。")?;
-    let output = child.stdout.take().ok_or("无法读取公式结果。")?;
-    let start = Instant::now();
-    std::thread::scope(|scope| {
-        let write = scope.spawn(move || input.write_all(&bytes));
-        let read = scope.spawn(move || {
-            let mut json = String::new();
-            output.take(1024*1024).read_to_string(&mut json).map(|_| json)
-        });
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(40)),
-                other => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(other.err().map_or_else(|| "公式识别超时。".into(), |e| e.to_string()));
-                }
-            }
-        };
-        if !status.success() { return Err("本机公式模型未返回结果，请检查模型安装。".into()); }
-        write.join().map_err(|_| "输入公式图片失败。")?.map_err(|e| e.to_string())?;
-        let json = read.join().map_err(|_| "读取公式结果失败。")?.map_err(|e| e.to_string())?;
-        let value: serde_json::Value = serde_json::from_str(&json).map_err(|e| e.to_string())?;
-        value["latex"].as_str().filter(|s| !s.is_empty()).map(str::to_owned).ok_or_else(|| "公式模型未返回 LaTeX。".into())
-    })
+    let mut command = Command::new(python);
+    command
+        .args([
+            "-c",
+            include_str!("../../TapSnap.Windows/Recognition/formula_recognize.py"),
+        ])
+        .env("PYTHONUTF8", "1");
+    let bytes =
+        crate::recognition_process::run(&mut command, bytes, "公式模型", Duration::from_secs(120))?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|_| "公式模型未返回有效数据。")?;
+    value["latex"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "公式模型未返回 LaTeX。".into())
 }
 
 #[cfg(test)]
@@ -144,23 +242,31 @@ mod tests {
     use rxing::{BarcodeFormat, MultiFormatWriter, Writer};
     #[test]
     fn reads_qr_on_a_nonsquare_screenshot() {
-        let qr = MultiFormatWriter.encode("TapSnap-123", &BarcodeFormat::QR_CODE, 120, 120).unwrap();
-        let mut frame = Frame{x:0,y:0,width:180,height:140,bgra:Vec::new()};
-        for y in 0..140 { for x in 0..180 {
-            let black = (20..140).contains(&x) && (10..130).contains(&y) && qr.get(x-20,y-10);
-            let v = if black {0} else {255};
-            frame.bgra.extend([v,v,v,255]);
-        }}
+        let qr = MultiFormatWriter
+            .encode("TapSnap-123", &BarcodeFormat::QR_CODE, 120, 120)
+            .unwrap();
+        let mut frame = Frame {
+            x: 0,
+            y: 0,
+            width: 180,
+            height: 140,
+            bgra: Vec::new(),
+        };
+        for y in 0..140 {
+            for x in 0..180 {
+                let black =
+                    (20..140).contains(&x) && (10..130).contains(&y) && qr.get(x - 20, y - 10);
+                let v = if black { 0 } else { 255 };
+                frame.bgra.extend([v, v, v, 255]);
+            }
+        }
         assert_eq!(barcode_text(&frame).unwrap(), "TapSnap-123");
     }
 }
 
-pub fn copy_text(frame: &Frame, owner: HWND) -> Result<(), String> {
-    copy_unicode(&read_text(frame)?, owner)
-}
-
-fn preferences() -> Result<serde_json::Value, String> {
-    let settings = crate::settings::directory().and_then(|dir| crate::settings::read_json(&dir.join("recognition.json")));
+pub(crate) fn preferences() -> Result<serde_json::Value, String> {
+    let settings = crate::settings::directory()
+        .and_then(|dir| crate::settings::read_json(&dir.join("recognition.json")));
     match settings {
         Ok(settings) => Ok(settings),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Value::Null),
@@ -170,7 +276,10 @@ fn preferences() -> Result<serde_json::Value, String> {
 
 fn mask_lines(frame: &mut Frame, lines: Vec<Line>, settings: &serde_json::Value) -> bool {
     let mut matched = false;
-    for line in lines.into_iter().filter(|line| crate::privacy::should_mask(&line.text, settings)) {
+    for line in lines
+        .into_iter()
+        .filter(|line| crate::privacy::should_mask(&line.text, settings))
+    {
         matched = true;
         // Cover the entire OCR line so punctuation and partially segmented words are included.
         let left = (line.bounds.left - 2).clamp(0, frame.width as i32) as usize;
@@ -198,7 +307,9 @@ pub fn redact(frame: &Frame) -> Result<Frame, String> {
 
 pub fn review_before_output(mut frame: Frame, owner: HWND) -> Result<Option<Frame>, String> {
     let settings = preferences()?;
-    if settings["ScanAutomatically"] != true { return Ok(Some(frame)); }
+    if settings["ScanAutomatically"] != true {
+        return Ok(Some(frame));
+    }
     let lines = read_lines(&frame)?;
     mask_lines(&mut frame, lines, &settings);
     Ok(crate::review::confirm(&frame, owner)?.then_some(frame))

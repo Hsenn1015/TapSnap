@@ -28,6 +28,9 @@ fn swap_red_blue(rgb: u32) -> u32 {
 impl Style {
     pub fn load(tool: &str) -> Self {
         let mut style = Self::default();
+        if tool == "Highlight" {
+            style.color = 0x0020faff;
+        }
         let Ok(config) = crate::settings::directory()
             .and_then(|dir| crate::settings::read_json(&dir.join("settings.json")))
         else {

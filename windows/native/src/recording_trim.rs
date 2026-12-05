@@ -25,6 +25,7 @@ pub struct Info {
     pub width: u32,
     pub height: u32,
     pub seconds: f64,
+    pub fps: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -89,12 +90,21 @@ pub fn info(path: &Path, gif: bool) -> Result<Info, String> {
             width,
             height,
             seconds: ticks as f64 / 100.0,
+            fps: 0,
         });
     }
     crate::capture::imaging_worker(|| {
         let clip = mp4_clip(path)?;
         let video = clip.GetVideoEncodingProperties()?;
+        let fps = video
+            .FrameRate()
+            .and_then(|rate| Ok((rate.Numerator()?, rate.Denominator()?)))
+            .ok()
+            .and_then(|(n, d)| n.checked_div(d))
+            .filter(|n| (1..=120).contains(n))
+            .unwrap_or(super::video::DEFAULT_FPS);
         Ok(Info {
+            fps,
             width: video.Width()?,
             height: video.Height()?,
             seconds: clip.OriginalDuration()?.Duration as f64 / TICKS,
@@ -274,7 +284,7 @@ pub fn export(src: &Path, dest: &Path, gif: bool, info: Info, edit: Edit) -> Res
         video.SetWidth(info.width)?;
         video.SetHeight(info.height)?;
         video.SetBitrate(super::video::bitrate(info.width, info.height))?;
-        video.FrameRate()?.SetNumerator(super::video::FPS)?;
+        video.FrameRate()?.SetNumerator(info.fps)?;
         video.FrameRate()?.SetDenominator(1)?;
         if clip.EmbeddedAudioTracks()?.Size()? == 0 {
             profile.SetAudio(None)?;
@@ -388,7 +398,7 @@ mod tests {
         } else {
             Mode::SilentAudioTrack
         };
-        let mut encoder = Encoder::new(path, 64, 64, gif, mode).unwrap();
+        let mut encoder = Encoder::new(path, 64, 64, gif, mode, 10).unwrap();
         for i in 0..10 {
             encoder
                 .push(

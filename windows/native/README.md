@@ -1,0 +1,34 @@
+# TapSnap Windows Rust 预览版
+
+独立的 Windows 桌面程序，使用 Win32、Windows Imaging Component 和 Media Foundation。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
+
+## 安装和试用
+
+打开独立分支的 [Windows Rust 构建记录](https://github.com/Hsenn1015/TapSnap/actions/workflows/windows-native.yml?query=branch%3Acodex%2Fwindows-rust-native)，选择通过的运行，在 Artifacts 下载对应架构的 `TapSnap-Rust-windows-*`。解开 GitHub 的外层 ZIP 后，可以运行其中的 Setup.exe，或解压里面的便携 ZIP 并运行 TapSnap.exe。
+
+开始菜单和卸载列表中的名称是 **TapSnap Rust Preview**。先退出正在运行的 TapSnap，再启动预览版，以免两个程序争用全局快捷键。预览版读取当前 Windows 用户的 TapSnap 设置、历史和贴图，修改后会写回同一数据目录。
+
+默认按 **Ctrl+1** 框选截图，按 **A** 画箭头，按 **Enter** 确认，按 **Esc** 取消。从系统托盘右键菜单可打开图片编辑器、管理贴图、录屏、修改快捷键以及识别和翻译设置。屏幕上与选区有关的坐标使用物理像素。
+
+## 可选识别组件
+
+基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR 的模型和 ONNX Runtime 单独下载。
+
+从同一次构建下载 `TapSnap-Rust-OCR-windows-*`，选择与应用相同的架构。解开外层和内层 ZIP，将内层的 `Components` 文件夹放在 `TapSnap.exe` 同级，或放入 `%LOCALAPPDATA%\TapSnap\`。在托盘「识别与隐私设置」中选「高精度 OCR」。自动模式也会优先使用已安装的高精度组件。模型在本机进程中识别，详见 [组件说明](rapid-ocr/README.md)。
+
+公式识别沿用本机 pix2tex 模型。装好 Python 3.12 后运行基础包里的 `Recognition/Install-Formula.ps1` 可以准备模型。选择 Tesseract 时，从 PATH 或环境变量 `TAPSNAP_TESSERACT` 指定的绝对路径查找可执行文件。
+
+## 在 Windows 构建和验证
+
+安装 Rust 的 stable MSVC 工具链、Visual Studio C++ 构建工具和 Windows SDK。制作安装包还需要 NSIS。在本目录使用 PowerShell 执行以下命令。ARM64 主机把目标改为 `aarch64-pc-windows-msvc`，打包参数改为 `arm64`。
+
+```powershell
+$target = 'x86_64-pc-windows-msvc'
+cargo +stable test --locked --target $target -- --test-threads=1
+cargo +stable build --locked --release --target $target
+$exe = (Resolve-Path "target/$target/release/TapSnap.exe").Path
+./verify-desktop.ps1 -Executable $exe
+./package.ps1 -Executable $exe -Architecture x64 -Output ./dist
+```
+
+桌面回归会显示测试窗口并使用系统剪贴板，适合在独立的测试用户会话中运行。CI 在两个原生架构上分别测试截图导出、录屏裁剪、可选模型和安装卸载。混合 DPI 双显示器、真实麦克风与系统声音仍需要在相应硬件上验收。

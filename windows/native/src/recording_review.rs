@@ -1,5 +1,5 @@
-use super::{trim, video};
-use crate::capture::copy_file;
+use super::{gif_export, trim, video};
+use crate::capture::{choose_output, copy_file};
 use crate::pixels::{Frame, Rect};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
@@ -27,6 +27,8 @@ const SAVE: usize = 105;
 const COPY: usize = 106;
 const CANCEL: usize = 107;
 const REFRESH_MASK: usize = 108;
+const GIF_SAVE: usize = 109;
+const GIF_COPY: usize = 110;
 const MASK_FROM: usize = 201;
 const MASK_TO: usize = 202;
 
@@ -339,7 +341,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             738,
-            495,
+            if gif { 495 } else { 525 },
             null_mut(),
             null_mut(),
             registration.hInstance,
@@ -370,7 +372,7 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         button("查看", 163, 316, 65, SEEK)?;
         button("上一帧", 232, 316, 76, PREV)?;
         button("下一帧", 312, 316, 76, NEXT)?;
-        button("播放原片", 392, 316, 98, PLAY)?;
+        button("播放成片", 392, 316, 98, PLAY)?;
         label(&format!("共 {:.3} 秒", info.seconds), 506, 320, 155)?;
         label("保留时间（秒）", 8, 351, 130)?;
         let from = edit("0", 145, 347, 0)?;
@@ -380,12 +382,26 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
         let mask_to = edit(&format!("{:.3}", info.seconds), 528, 347, MASK_TO)?;
         button("清除打码", 607, 347, 99, RESET)?;
         label("拖动框选打码区域，重新框选可替换。", 8, 386, 340)?;
-        button("保存", 371, 397, 96, SAVE)?;
-        button("保存并复制", 473, 397, 121, COPY)?;
-        button("取消", 600, 397, 104, CANCEL)?;
+        let gif_options = if gif {
+            None
+        } else {
+            label("GIF 帧率", 8, 416, 82)?;
+            let fps = edit("15", 93, 412, 0)?;
+            label("最长边（0 为原尺寸）", 173, 416, 185)?;
+            let edge = edit("1280", 365, 412, 0)?;
+            button("另存 GIF", 447, 412, 122, GIF_SAVE)?;
+            button("复制 GIF", 576, 412, 128, GIF_COPY)?;
+            Some((fps, edge))
+        };
+        let bottom = if gif { 397 } else { 448 };
+        let status = label("", 8, bottom + 3, 350)?;
+        button("保存", 371, bottom, 96, SAVE)?;
+        button("保存并复制", 473, bottom, 121, COPY)?;
+        button("取消", 600, bottom, 104, CANCEL)?;
         ShowWindow(window, SW_SHOWNORMAL);
+        let mut preview_path = None::<tempfile::TempPath>;
         let mut play = None::<Playback>;
-        let mut gif_play = None::<(Instant, trim::GifPlayback)>;
+        let mut gif_play = None::<(Instant, trim::GifPlayback, f64, f64)>;
         let mut frame_times = None::<Vec<f64>>;
         SetTimer(window, 1, 70, None);
         loop {
@@ -413,7 +429,10 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         state.mask = None;
                         InvalidateRect(window, null(), 0);
                     }
-                    SAVE | COPY => {
+                    PLAY if gif_play.is_some() => {
+                        gif_play = None;
+                    }
+                    SAVE | COPY | PLAY | GIF_SAVE | GIF_COPY => {
                         let choice = trim::Edit {
                             start: number(from)?,
                             end: number(to)?,
@@ -422,29 +441,64 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                             mask_end: number(mask_to)?,
                         };
                         choice.validate(info.seconds)?;
+                        let gif_output = if matches!(cmd, GIF_SAVE | GIF_COPY) {
+                            let (fps, edge) = gif_options.ok_or("请打开 MP4 录屏以转换 GIF。")?;
+                            let (fps, edge) = (number(fps)?, number(edge)?);
+                            if !(1.0..=60.0).contains(&fps) || fps.fract() != 0.0 ||
+                               !(0.0..=65535.0).contains(&edge) || edge.fract() != 0.0 {
+                                return Err("GIF 帧率应为 1–60 的整数，最长边应为 0–65535 的整数。".into());
+                            }
+                            let path = if cmd == GIF_SAVE {
+                                let Some(path) = choose_output(window, "TapSnap-录屏", "GIF 动图\0*.gif\0\0", "gif")? else {
+                                    return Ok(false);
+                                };
+                                Some(path)
+                            } else { None };
+                            Some((fps as u32, edge as u32, path))
+                        } else { None };
                         play.take();
+                        gif_play.take();
+                        preview_path.take();
                         let output = tempfile::Builder::new()
                             .suffix(if gif { ".gif" } else { ".mp4" })
                             .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
                             .map_err(|e| e.to_string())?
                             .into_temp_path();
+                        // Playback and delivery use the same rendered result, including every redacted frame.
                         trim::export(src, &output, gif, info, choice)?;
-                        output.persist(dest).map_err(|e| e.to_string())?;
-                        if cmd == COPY {
-                            copy_file(dest, window)?;
-                        }
-                        return Ok(true);
-                    }
-                    PLAY if gif => {
-                        gif_play = if gif_play.is_some() {
-                            None
+                        if let Some((fps, edge, target)) = gif_output {
+                            let directory = target.as_deref().and_then(Path::parent).map(Path::to_owned)
+                                .unwrap_or_else(std::env::temp_dir);
+                            let animation = tempfile::Builder::new().prefix("TapSnap-").suffix(".gif")
+                                .tempfile_in(directory).map_err(|e| e.to_string())?.into_temp_path();
+                            gif_export::convert(&output, &animation, fps, edge)?;
+                            if let Some(target) = target {
+                                animation.persist(target).map_err(|e| e.to_string())?;
+                                SetWindowTextW(status, w!("GIF 已保存"));
+                            } else {
+                                copy_file(&animation, window)?;
+                                animation.keep().map_err(|e| e.to_string())?;
+                                SetWindowTextW(status, w!("GIF 已复制"));
+                            }
+                        } else if cmd == PLAY {
+                            if gif {
+                                gif_play = Some((
+                                    Instant::now(),
+                                    trim::GifPlayback::new(&output)?,
+                                    choice.start,
+                                    choice.end - choice.start,
+                                ));
+                            } else {
+                                play = Some(Playback::open(&output, window)?);
+                            }
+                            preview_path = Some(output);
                         } else {
-                            Some((Instant::now(), trim::GifPlayback::new(src)?))
-                        };
-                    }
-                    PLAY => {
-                        play.take();
-                        play = Some(Playback::open(src, window)?);
+                            output.persist(dest).map_err(|e| e.to_string())?;
+                            if cmd == COPY {
+                                copy_file(dest, window)?;
+                            }
+                            return Ok(true);
+                        }
                     }
                     PREV | NEXT | SEEK => {
                         gif_play = None;
@@ -482,14 +536,14 @@ pub fn show(src: &Path, dest: &Path, gif: bool) -> Result<(), String> {
                         InvalidateRect(window, null(), 0);
                     }
                     0 if message.message == WM_TIMER && gif_play.is_some() => {
-                        let (started, playback) = gif_play.as_mut().unwrap();
+                        let (started, playback, offset, duration) = gif_play.as_mut().unwrap();
                         let sec = started.elapsed().as_secs_f64();
-                        if sec >= info.seconds {
+                        if sec >= *duration {
                             gif_play = None;
                         } else if let Some(frame) = playback.advance_to(sec)? {
                             state.frame = frame;
-                            state.displayed = sec;
-                            SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
+                            state.displayed = sec + *offset;
+                            SetWindowTextW(seek, wide(&format!("{:.3}", state.displayed)).as_ptr());
                             InvalidateRect(window, null(), 0);
                         }
                     }

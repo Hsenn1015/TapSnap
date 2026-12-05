@@ -25,7 +25,7 @@ mod group_editor;
 pub fn groups(owner: HWND) -> Result<(), String> { group_editor::show(owner) }
 
 struct Pin {
-    frame: Frame,
+    frame: RefCell<Rc<Frame>>,
     id: String,
     source_text: Option<String>,
     double_click_close: bool,
@@ -88,7 +88,7 @@ fn dismiss(id: &str) {
 fn open_saved(frame: Frame, row: &Value, data: &Value) -> Result<HWND,String> {
     let id = row["Id"].as_str().ok_or("无效的贴图编号")?.to_owned();
     let frame = oriented(frame, row);
-    let pin = Pin { frame, id, source_text:row["SourceText"].as_str().map(str::to_owned),
+    let pin = Pin { frame: RefCell::new(Rc::new(frame)), id, source_text:row["SourceText"].as_str().map(str::to_owned),
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false };
     let hwnd = create(pin, row, true, false)?;
     if !store::hidden(data,row) { unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE); } }
@@ -100,8 +100,12 @@ pub fn show(frame: &Frame) -> Result<(), String> {
 }
 
 pub fn from_clipboard(owner: HWND) -> Result<(), String> {
-    use crate::history::{current, Content};
-    match current(owner)? {
+    show_content(crate::history::current(owner)?)
+}
+
+pub(crate) fn show_content(content: crate::history::Content) -> Result<(), String> {
+    use crate::history::Content;
+    match content {
         Content::Image(mut frame) => {
             let mut point: POINT = unsafe { zeroed() };
             unsafe { GetCursorPos(&mut point); }
@@ -129,7 +133,7 @@ fn show_new(frame: &Frame, source_text: Option<String>, at_selection: bool) -> R
         "Topmost":data["Preferences"]["DefaultTopmost"] != false,
         "Opacity":data["Preferences"]["DefaultOpacity"].as_f64().unwrap_or(1.0),
         "ClickThrough":false, "ContentBytes":frame.bgra.len(), "SourceText":source_text});
-    let pin = Pin { frame:frame.clone(), id:id.clone(), source_text, double_click_close:data["Preferences"]["DoubleClickToClose"] != false };
+    let pin = Pin { frame:RefCell::new(Rc::new(frame.clone())), id:id.clone(), source_text, double_click_close:data["Preferences"]["DoubleClickToClose"] != false };
     let hwnd = create(pin, &row, false, at_selection)?;
     unsafe { remember_bounds(hwnd, &mut row); }
     let path = store::image_path(&id)?;
@@ -166,10 +170,11 @@ fn create(pin: Pin, row: &Value, restoring: bool, at_selection: bool) -> Result<
         let mut ex = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
         if row["Topmost"] != false { ex |= WS_EX_TOPMOST; }
         if row["ClickThrough"] == true { ex |= WS_EX_TRANSPARENT; }
+        let frame = Rc::clone(&pin.frame.borrow());
         let (x,y) = (row["X"].as_i64().unwrap_or(0) as i32, row["Y"].as_i64().unwrap_or(0) as i32);
         let hwnd = CreateWindowExW(
             ex, class.as_ptr(), wide("TapSnap 贴图").as_ptr(),
-            WS_POPUP, x, y, pin.frame.width as i32, pin.frame.height as i32,
+            WS_POPUP, x, y, frame.width as i32, frame.height as i32,
             null_mut(), null_mut(), instance, null(),
         );
         if hwnd.is_null() {
@@ -181,17 +186,17 @@ fn create(pin: Pin, row: &Value, restoring: bool, at_selection: bool) -> Result<
         let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let fits_desktop = x >= left && y >= top
-            && i64::from(x) + i64::from(pin.frame.width) <= i64::from(left) + i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN))
-            && i64::from(y) + i64::from(pin.frame.height) <= i64::from(top) + i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN));
+            && i64::from(x) + i64::from(frame.width) <= i64::from(left) + i64::from(GetSystemMetrics(SM_CXVIRTUALSCREEN))
+            && i64::from(y) + i64::from(frame.height) <= i64::from(top) + i64::from(GetSystemMetrics(SM_CYVIRTUALSCREEN));
         if !(at_selection && fits_desktop) && GetMonitorInfoW(monitor,&mut screen) != 0 {
             let area = screen.rcWork;
             let (w,h) = if restoring {
-                ((row["Width"].as_f64().unwrap_or(pin.frame.width as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32,
-                 (row["Height"].as_f64().unwrap_or(pin.frame.height as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32)
+                ((row["Width"].as_f64().unwrap_or(frame.width as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32,
+                 (row["Height"].as_f64().unwrap_or(frame.height as f64 / scale) * scale).round().clamp(1.0,32767.0) as i32)
             } else {
-                let fit = (f64::from(area.right-area.left)/pin.frame.width as f64)
-                    .min(f64::from(area.bottom-area.top)/pin.frame.height as f64).min(1.0);
-                ((pin.frame.width as f64 * fit).round().max(1.0) as i32,(pin.frame.height as f64 * fit).round().max(1.0) as i32)
+                let fit = (f64::from(area.right-area.left)/frame.width as f64)
+                    .min(f64::from(area.bottom-area.top)/frame.height as f64).min(1.0);
+                ((frame.width as f64 * fit).round().max(1.0) as i32,(frame.height as f64 * fit).round().max(1.0) as i32)
             };
             let (px,py) = if restoring && !MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONULL).is_null() { (x,y) }
                 else { (x.clamp(area.left,(area.right-w).max(area.left)), y.clamp(area.top,(area.bottom-h).max(area.top))) };
@@ -228,14 +233,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     // Menus and file dialogs run nested message loops that can close this pin.
     Rc::increment_strong_count(raw);
     let pin = Rc::from_raw(raw);
+    let frame = Rc::clone(&pin.frame.borrow());
     match msg {
-        WM_PAINT => paint(hwnd, &pin.frame),
+        WM_PAINT => paint(hwnd, &frame),
         WM_ERASEBKGND => return 1,
         WM_NCHITTEST => return HTCAPTION as LRESULT,
         WM_NCRBUTTONUP | WM_CONTEXTMENU => menu(hwnd, l, &pin),
         WM_NCLBUTTONDBLCLK if pin.double_click_close => { SendMessageW(hwnd,WM_CLOSE,0,0); }
         WM_MOUSEWHEEL => {
-            zoom(hwnd, ((w >> 16) as i16) as f64, &pin.frame);
+            let delta = ((w >> 16) as i16) as f64;
+            if GetKeyState(VK_CONTROL as i32) < 0 {
+                let mut alpha = 255;
+                if GetLayeredWindowAttributes(hwnd,null_mut(),&mut alpha,null_mut()) != 0 {
+                    let next = (f64::from(alpha) / 255.0 + 0.08 * delta / 120.0).clamp(0.15,1.0);
+                    SetLayeredWindowAttributes(hwnd,0,(255.0*next).round() as u8,LWA_ALPHA);
+                }
+            } else { zoom(hwnd, delta, &frame); }
             SetTimer(hwnd,1,200,None);
         }
         WM_EXITSIZEMOVE | WM_TIMER => {
@@ -269,7 +282,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         }
         WM_KEYDOWN if w == b'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
             if let Some(text) = pin.source_text.as_deref() { report(hwnd,copy_unicode(text,hwnd)); }
-            else { report(hwnd, copy_image(&pin.frame, hwnd)); }
+            else { report(hwnd, copy_image(&frame, hwnd)); }
         }
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
@@ -282,6 +295,10 @@ unsafe fn remember_bounds(hwnd: HWND, row: &mut Value) {
     let mut r:RECT = zeroed();
     if GetWindowRect(hwnd,&mut r) == 0 { return; }
     let scale=dpi(hwnd);
+    let mut alpha=255;
+    if GetLayeredWindowAttributes(hwnd,null_mut(),&mut alpha,null_mut())!=0 {
+        row["Opacity"]=json!(f64::from(alpha)/255.0);
+    }
     row["X"]=json!(r.left); row["Y"]=json!(r.top);
     row["Width"]=json!((r.right-r.left) as f64/scale); row["Height"]=json!((r.bottom-r.top) as f64/scale);
 }
@@ -334,6 +351,10 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
     }
     if pin.source_text.is_some() { AppendMenuW(menu, MF_STRING, 4, wide("复制文字").as_ptr()); }
     AppendMenuW(menu, MF_STRING, 5, wide("编辑标注").as_ptr());
+    for (id,label) in [(6,"向右旋转"),(7,"向左旋转"),(8,"水平翻转"),(9,"垂直翻转"),(10,"置顶 / 取消置顶")] {
+        AppendMenuW(menu,MF_STRING,id,wide(label).as_ptr());
+    }
+    if pin.source_text.is_none() { AppendMenuW(menu,MF_STRING,11,wide("识别文字").as_ptr()); }
     let groups = store::read().map(|data| group_editor::names(&data)).unwrap_or_default();
     if !groups.is_empty() {
         let submenu = CreatePopupMenu();
@@ -354,18 +375,57 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
     let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, hwnd, null());
     DestroyMenu(menu);
     if IsWindow(hwnd) != 0 {
+        let frame = Rc::clone(&pin.frame.borrow());
         match command {
-            1 => report(hwnd, copy_image(&pin.frame, hwnd)),
-            2 => report(hwnd, save_image(&pin.frame, hwnd).map(|_| ())),
+            1 => report(hwnd, copy_image(&frame, hwnd)),
+            2 => report(hwnd, save_image(&frame, hwnd).map(|_| ())),
             3 => { SendMessageW(hwnd,WM_CLOSE,0,0); }
             4 => { if let Some(s)=pin.source_text.as_deref() { report(hwnd,copy_unicode(s,hwnd)); } }
-            5 => report(hwnd,crate::desktop::edit_image(pin.frame.clone())),
+            5 => report(hwnd,crate::desktop::edit_image((*frame).clone())),
+            6..=10 => report(hwnd, change_view(hwnd,pin,command)),
+            11 => report(hwnd,crate::desktop::read_image_text((*frame).clone())),
             i if i >= 100 => {
                 if let Some(group)=groups.get((i-100) as usize){report(hwnd,group_editor::move_pin(&pin.id,group));}
             }
             _ => {}
         }
     }
+}
+
+unsafe fn change_view(hwnd:HWND,pin:&Pin,command:i32)->Result<(),String> {
+    let mut data=store::read()?;
+    let row=data["Open"].as_array_mut().unwrap().iter_mut().find(|r|r["Id"]==pin.id).ok_or("贴图已关闭")?;
+    remember_bounds(hwnd,row);
+    if command==10 {
+        let topmost=row["Topmost"]==false;
+        row["Topmost"]=json!(topmost);
+        store::commit(&mut data)?;
+        SetWindowPos(hwnd,if topmost {HWND_TOPMOST}else{HWND_NOTOPMOST},0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
+        return Ok(());
+    }
+    let rotate=matches!(command,6|7);
+    if rotate {
+        let direction=if command==6{1}else{-1};
+        row["QuarterTurns"]=json!((row["QuarterTurns"].as_i64().unwrap_or(0).rem_euclid(4)+direction).rem_euclid(4));
+        let flip_x=row["FlipHorizontal"]==true;
+        row["FlipHorizontal"]=json!(row["FlipVertical"]==true);
+        row["FlipVertical"]=json!(flip_x);
+        let width=row["Width"].clone();row["Width"]=row["Height"].clone();row["Height"]=width;
+    } else {
+        let key=if command==8{"FlipHorizontal"}else{"FlipVertical"};
+        row[key]=json!(row[key]!=true);
+    }
+    let image=oriented(read_image(&store::image_path(&pin.id)?)?,row);
+    store::commit(&mut data)?;
+    *pin.frame.borrow_mut()=Rc::new(image);
+    if rotate {
+        let mut r:RECT=zeroed();
+        if GetWindowRect(hwnd,&mut r)!=0 {
+            SetWindowPos(hwnd,null_mut(),0,0,r.bottom-r.top,r.right-r.left,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE);
+        }
+    }
+    InvalidateRect(hwnd,null(),0);
+    Ok(())
 }
 
 fn oriented(frame: Frame,row: &Value) -> Frame {

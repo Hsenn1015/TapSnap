@@ -8,7 +8,7 @@ use windows::core::{GUID, PCWSTR};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-pub(super) const FPS: u32 = 15;
+pub(super) const DEFAULT_FPS: u32 = 30;
 
 pub(super) fn bitrate(width: u32, height: u32) -> u32 {
     (u64::from(width) * u64::from(height) * 4).clamp(500_000, 40_000_000) as u32
@@ -26,6 +26,7 @@ impl Encoder {
         height: u32,
         gif_format: bool,
         audio: Mode,
+        fps: u32,
     ) -> Result<Self, String> {
         if gif_format {
             let width = u16::try_from(width).map_err(|_| "GIF 宽度超限。")?;
@@ -36,7 +37,7 @@ impl Encoder {
                 .map_err(|e| e.to_string())?;
             Ok(Self::Gif(gif))
         } else {
-            Mp4::new(path, width, height, audio)
+            Mp4::new(path, width, height, audio, fps)
                 .map(Self::Mp4)
                 .map_err(|e| format!("创建 MP4 录制流失败：{e}"))
         }
@@ -128,17 +129,23 @@ pub(super) struct Mp4 {
 }
 
 impl Mp4 {
-    fn new(path: &Path, width: u32, height: u32, audio: Mode) -> windows::core::Result<Self> {
+    fn new(
+        path: &Path,
+        width: u32,
+        height: u32,
+        audio: Mode,
+        fps: u32,
+    ) -> windows::core::Result<Self> {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let width = width.next_multiple_of(2);
         let height = height.next_multiple_of(2);
         unsafe {
             let foundation = Foundation::start()?;
             let writer = MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None)?;
-            let output = video_type(&MFVideoFormat_H264, width, height)?;
+            let output = video_type(&MFVideoFormat_H264, width, height, fps)?;
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate(width, height))?;
             let stream = writer.AddStream(&output)?;
-            let input = video_type(&MFVideoFormat_NV12, width, height)?;
+            let input = video_type(&MFVideoFormat_NV12, width, height, fps)?;
             input.SetUINT32(&MF_MT_DEFAULT_STRIDE, width)?;
             writer.SetInputMediaType(stream, &input, None)?;
             let mut audio = Track::add(&writer, audio)?;
@@ -194,6 +201,7 @@ unsafe fn video_type(
     format: &GUID,
     width: u32,
     height: u32,
+    fps: u32,
 ) -> windows::core::Result<IMFMediaType> {
     let media = MFCreateMediaType()?;
     media.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
@@ -202,7 +210,7 @@ unsafe fn video_type(
         &MF_MT_FRAME_SIZE,
         (u64::from(width) << 32) | u64::from(height),
     )?;
-    media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(FPS) << 32) | 1)?;
+    media.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(fps) << 32) | 1)?;
     media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1)?;
     media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
     media.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT601.0 as u32)?;
@@ -269,7 +277,7 @@ mod tests {
             height: 2,
             bgra: [0, 0, 255, 255].repeat(4),
         };
-        let mut encoder = Encoder::new(&path, 2, 2, true, Mode::Silent).unwrap();
+        let mut encoder = Encoder::new(&path, 2, 2, true, Mode::Silent, 10).unwrap();
         let interval = Duration::from_millis(100);
         encoder.push(&frame, Duration::ZERO, interval).unwrap();
         encoder.push(&frame, interval, interval).unwrap();
@@ -294,7 +302,7 @@ mod tests {
             height: 63,
             bgra: [10, 80, 220, 255].repeat(63 * 63),
         };
-        let mut encoder = Encoder::new(&path, 63, 63, false, Mode::Silent).unwrap();
+        let mut encoder = Encoder::new(&path, 63, 63, false, Mode::Silent, 10).unwrap();
         for i in 0..5 {
             encoder
                 .push(

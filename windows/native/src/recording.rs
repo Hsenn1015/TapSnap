@@ -1,4 +1,4 @@
-use crate::capture::{choose_output_type, copy_file, snapshot_region};
+use crate::capture::{choose_output_type, copy_file, snapshot_recording};
 use crate::pixels::Rect;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -11,6 +11,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 #[path = "recording_audio.rs"]
 mod audio;
+#[path = "recording_gif.rs"]
+mod gif_export;
 #[path = "recording_review.rs"]
 mod review;
 #[path = "recording_trim.rs"]
@@ -38,6 +40,32 @@ pub fn stop_if_active() -> bool {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Preferences {
+    cursor: bool,
+    fps: u32,
+    audio_filter: u32,
+}
+
+impl Preferences {
+    fn load() -> Self {
+        let data = crate::settings::directory()
+            .and_then(|dir| crate::settings::read_json(&dir.join("settings.json")))
+            .unwrap_or_default();
+        let system = data["RecordSystemAudio"].as_bool().unwrap_or(false);
+        let mic = data["RecordMicrophone"].as_bool().unwrap_or(false);
+        Self {
+            cursor: data["RecordCursor"].as_bool().unwrap_or(true),
+            fps: if data["RecordFrameRate"].as_u64().unwrap_or(30) >= 60 {
+                60
+            } else {
+                30
+            },
+            audio_filter: 1 + u32::from(system) + 2 * u32::from(mic),
+        }
+    }
+}
+
 pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {
     if rect.right <= rect.left || rect.bottom <= rect.top {
         return Err("录屏区域为空。".into());
@@ -45,8 +73,11 @@ pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {
     if is_active() {
         return Err("请先结束当前录屏。".into());
     }
+    let prefs = Preferences::load();
     let filter = "MP4 视频（无声）\0*.mp4\0MP4 视频（系统声音）\0*.mp4\0MP4 视频（麦克风）\0*.mp4\0MP4 视频（系统声音与麦克风）\0*.mp4\0GIF 动图\0*.gif\0\0";
-    let Some((path, choice)) = choose_output_type(owner, "TapSnap-录屏", filter, "mp4")? else {
+    let Some((path, choice)) =
+        choose_output_type(owner, "TapSnap-录屏", filter, "mp4", prefs.audio_filter)?
+    else {
         return Ok(false);
     };
     let gif = match path.extension().and_then(|ext| ext.to_str()) {
@@ -68,7 +99,7 @@ pub fn start(rect: Rect, owner: HWND) -> Result<bool, String> {
     if let Err(error) = std::thread::Builder::new()
         .name("tapsnap-recorder".into())
         .spawn(move || {
-            let result = record(rect, &path, gif, audio, overlay as HWND);
+            let result = record(rect, &path, gif, audio, prefs, overlay as HWND);
             STATE.store(IDLE, Ordering::Release);
             if let Err(error) = result {
                 let message: Vec<u16> = error.encode_utf16().chain([0]).collect();
@@ -94,6 +125,7 @@ fn record(
     path: &Path,
     gif: bool,
     audio: audio::Mode,
+    prefs: Preferences,
     overlay: HWND,
 ) -> Result<(), String> {
     let timeout = Instant::now() + Duration::from_secs(2);
@@ -112,7 +144,8 @@ fn record(
     let controls = Controls::new(rect)?;
     let width = rect.right.abs_diff(rect.left);
     let height = rect.bottom.abs_diff(rect.top);
-    let mut encoder = match video::Encoder::new(&staging, width, height, gif, audio) {
+    let fps = if gif { 15 } else { prefs.fps };
+    let mut encoder = match video::Encoder::new(&staging, width, height, gif, audio, fps) {
         Err(error) if audio != audio::Mode::Silent => {
             let message: Vec<u16> =
                 format!("{error}\n请检查音频设备和麦克风权限。是否改为无声录制？")
@@ -130,14 +163,14 @@ fn record(
             {
                 return Ok(());
             }
-            video::Encoder::new(&staging, width, height, false, audio::Mode::Silent)?
+            video::Encoder::new(&staging, width, height, false, audio::Mode::Silent, fps)?
         }
         result => result?,
     };
     let start = Instant::now();
-    let mut last = snapshot_region(rect)?;
+    let mut last = snapshot_recording(rect, prefs.cursor)?;
     let mut last_time = Duration::ZERO;
-    let interval = Duration::from_secs_f64(1.0 / video::FPS as f64);
+    let interval = Duration::from_secs_f64(1.0 / fps as f64);
     let mut next = start + interval;
     let mut shown_seconds = u64::MAX;
     let mut paused_at = None::<Instant>;
@@ -170,7 +203,7 @@ fn record(
             if let Some(since) = paused_at.take() {
                 paused_total += now - since;
                 encoder.set_paused(false, last_time)?;
-                last = snapshot_region(rect)?;
+                last = snapshot_recording(rect, prefs.cursor)?;
                 next = now + interval;
                 shown_seconds = u64::MAX;
             }
@@ -197,7 +230,7 @@ fn record(
             );
             continue;
         }
-        let current = snapshot_region(rect)?;
+        let current = snapshot_recording(rect, prefs.cursor)?;
         let stamp = start.elapsed().saturating_sub(paused_total);
         encoder.push(&last, last_time, stamp - last_time)?;
         last_time = stamp;

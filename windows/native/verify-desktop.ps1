@@ -122,6 +122,9 @@ public static class DesktopProbe {
             using (var app = Process.Start(start)) {
                 try {
                     IntPtr tray = Wait(app, "TapSnap.Native.Tray", true);
+                    Thread.Sleep(1500);
+                    app.Refresh();
+                    Console.WriteLine("Idle working set {0} bytes, private bytes {1}", app.WorkingSet64, app.PrivateMemorySize64);
                     Send(tray, 0x312, 1, 0, 0); // WM_HOTKEY capture, same path as Ctrl+1
                     IntPtr selection = Wait(app, "TapSnap.Native.Selection", true);
                     Drag(selection, x, y, x + 120, y + 80);

@@ -4,7 +4,7 @@ use windows_sys::Win32::{
     Foundation::{GetLastError, ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::{GetStockObject, COLOR_WINDOW, DEFAULT_GUI_FONT},
     System::LibraryLoader::GetModuleHandleW,
-    UI::WindowsAndMessaging::*,
+    UI::{Input::KeyboardAndMouse::EnableWindow, WindowsAndMessaging::*},
 };
 
 const NAMES: &[&str] = &[
@@ -121,9 +121,25 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
     }
     control("BUTTON", "保存", STORE, 350, 270, 86, 30, WS_TABSTOP);
     control("BUTTON", "关闭", CLOSE, 447, 270, 86, 30, WS_TABSTOP);
+    enable_fields(window, NAMES[selected]);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     Ok(())
+}
+
+unsafe fn enable_fields(window: HWND, provider: &str) {
+    let model = matches!(provider, "DeepSeek" | "Qwen" | "Local" | "Custom");
+    for (id, on) in [
+        (MODEL, model),
+        (
+            ENDPOINT,
+            model || matches!(provider, "Azure" | "Google" | "DeepL"),
+        ),
+        (APP_ID, matches!(provider, "Baidu" | "Tencent" | "Youdao")),
+        (REGION, matches!(provider, "Azure" | "Tencent")),
+    ] {
+        EnableWindow(GetDlgItem(window, id), i32::from(on));
+    }
 }
 
 unsafe fn get(window: HWND, id: i32) -> String {
@@ -142,9 +158,28 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         DestroyWindow(window);
     }
     if id == PROVIDER && w >> 16 == CBN_SELCHANGE as usize {
-        // A different provider must never receive the previous provider's endpoint or credential draft.
-        for id in [ENDPOINT, MODEL, KEY, APP_ID, REGION] {
-            SetDlgItemTextW(window, id, wide("").as_ptr());
+        let selected = SendDlgItemMessageW(window, PROVIDER, CB_GETCURSEL, 0, 0);
+        let Some(provider) = NAMES.get(selected as usize) else {
+            return 0;
+        };
+        SetDlgItemTextW(window, KEY, wide("").as_ptr());
+        match crate::translation::read_provider_options(provider) {
+            Ok(profile) => {
+                for (id, text) in [
+                    (ENDPOINT, profile.endpoint),
+                    (MODEL, profile.model),
+                    (APP_ID, profile.app_id),
+                    (REGION, profile.region),
+                ] {
+                    SetDlgItemTextW(window, id, wide(&text).as_ptr());
+                }
+                enable_fields(window, provider);
+                EnableWindow(GetDlgItem(window, STORE), 1);
+            }
+            Err(e) => {
+                EnableWindow(GetDlgItem(window, STORE), 0);
+                report(window, &e);
+            }
         }
     }
     if id == STORE {

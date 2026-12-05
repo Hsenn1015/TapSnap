@@ -18,9 +18,12 @@ const SAVE: usize = 4;
 const PIN: usize = 5;
 const AUTO: usize = 6;
 const TIMER: usize = 1;
+#[path = "longshot_review.rs"]
+mod review;
 
 struct Session {
-    stitcher: RefCell<Stitcher>,
+    stitcher: RefCell<Option<Stitcher>>,
+    review: RefCell<Option<review::Review>>,
     rect: Rect,
     horizontal: bool,
     finished: Cell<bool>,
@@ -61,7 +64,7 @@ pub fn start(first: &Frame, horizontal: bool) -> Result<(), String> {
         if hwnd.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
         SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let session = Rc::new(Session {
-            stitcher: RefCell::new(stitcher), rect, horizontal,
+            stitcher: RefCell::new(Some(stitcher)), review:RefCell::new(None), rect, horizontal,
             finished: Cell::new(false), was_mismatch: Cell::new(false),
             automatic: Cell::new(false), target: Cell::new(null_mut()), stationary: Cell::new(0),
         });
@@ -181,9 +184,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 for id in [FINISH, CANCEL, COPY, SAVE, PIN, AUTO] {
                     ShowWindow(GetDlgItem(hwnd, id as i32), if id <= CANCEL || id == AUTO { SW_HIDE } else { SW_SHOW });
                 }
-                let length = session.stitcher.borrow().length();
-                let suffix = if session.was_mismatch.get() { "（已保留成功匹配的部分）" } else { "" };
-                title(hwnd, &format!("完成 · {length} 像素{suffix}"));
+                let Some(stitcher)=session.stitcher.borrow_mut().take() else {return 0;};
+                let result=review::Review::new(stitcher.into_image(),session.horizontal);
+                *session.review.borrow_mut()=Some(result);
+                if let Err(error)=review::show(hwnd,session.horizontal) {crate::desktop::report(hwnd,&error);}
+                review::refresh(hwnd,&session);
+                if session.was_mismatch.get() {crate::desktop::report(hwnd,"已保留成功匹配的部分。");}
                 ShowWindow(hwnd, SW_SHOW);
                 SetForegroundWindow(hwnd);
             }
@@ -192,12 +198,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 if session.automatic.get() { pause(hwnd,&session,"自动滚动已暂停"); }
                 else { start_auto(hwnd,&session); }
             }
-            action @ (COPY | SAVE | PIN) if session.finished.get() => {
-                let image = session.stitcher.borrow().image();
+            action @ (COPY | SAVE | PIN | review::EDIT) if session.finished.get() => {
+                let image=match session.review.borrow().as_ref().unwrap().output(){
+                    Ok(image)=>image,Err(e)=>{crate::desktop::report(hwnd,&e);return 0;}
+                };
                 let result = match action {
                     COPY => copy_image(&image, hwnd).map(|_| true),
                     SAVE => save_image(&image, hwnd),
-                    _ => crate::pin::show(&image).map(|_| true),
+                    PIN => crate::pin::show(&image).map(|_| true),
+                    _ => crate::desktop::edit_image((*image).clone()).map(|_|true),
                 };
                 match result {
                     Ok(true) => { DestroyWindow(hwnd); }
@@ -205,8 +214,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                     Err(error) => { MessageBoxW(hwnd, wide(&error).as_ptr(), wide("TapSnap").as_ptr(), MB_OK | MB_ICONERROR); }
                 }
             }
+            id if session.finished.get() => {review::command(hwnd,&session,id,w>>16);}
             _ => {}
         },
+        WM_PAINT if session.finished.get() => review::paint(hwnd,&session),
+        WM_MOUSEWHEEL if session.finished.get() => review::scroll(hwnd,&session,(w>>16) as i16),
+        WM_KEYDOWN if w==VK_ESCAPE as usize=>{DestroyWindow(hwnd);}
         WM_DESTROY => {
             KillTimer(hwnd, TIMER);
             UnregisterHotKey(hwnd, FINISH as i32);
@@ -228,7 +241,7 @@ unsafe fn sample(hwnd: HWND, session: &Session) {
         return;
     }
     let progress = match snapshot_region(rect) {
-        Ok(next) => session.stitcher.borrow_mut().append(next),
+        Ok(next) => match session.stitcher.borrow_mut().as_mut(){Some(s)=>s.append(next),None=>return},
         Err(error) => {
             session.was_mismatch.set(true);
             pause(hwnd, session, &error);
@@ -244,7 +257,7 @@ unsafe fn sample(hwnd: HWND, session: &Session) {
         Progress::Added => {
             session.was_mismatch.set(false);
             session.stationary.set(0);
-            let length = session.stitcher.borrow().length();
+            let length = session.stitcher.borrow().as_ref().unwrap().length();
             let direction = if session.horizontal { "向右" } else { "向下" };
             title(hwnd, &format!("{length} 像素 · 继续{direction}滚动"));
         }

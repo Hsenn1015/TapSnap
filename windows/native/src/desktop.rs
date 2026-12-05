@@ -33,6 +33,8 @@ mod floating;
 mod overlay;
 #[path = "presets.rs"]
 mod presets;
+#[path = "recognition_menu.rs"]
+mod recognition_menu;
 #[path = "shortcut_window.rs"]
 mod shortcut_window;
 #[path = "text_reader.rs"]
@@ -278,6 +280,7 @@ unsafe fn choose_tray_action(window: HWND) {
         TRANSLATION_SETTINGS,
         wide("翻译设置…").as_ptr(),
     );
+    recognition_menu::append(menu);
     AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
     AppendMenuW(menu, MF_STRING, QUIT, wide("退出 TapSnap").as_ptr());
     let mut at: POINT = mem::zeroed();
@@ -295,6 +298,14 @@ unsafe fn choose_tray_action(window: HWND) {
     DestroyMenu(menu);
     PostMessageW(window, WM_NULL, 0, 0);
     dispatch(window, command as usize, foreground);
+}
+
+pub(crate) fn read_image_text(frame:crate::pixels::Frame)->Result<(),String>{
+    let owner=unsafe{GetForegroundWindow()};
+    if let Some(frame)=crate::ocr::review_before_output(frame,owner)?{
+        unsafe{text_reader::start(text_reader::Task::Text,frame)}?;
+    }
+    Ok(())
 }
 
 pub(crate) fn edit_image(frame: crate::pixels::Frame) -> Result<(), String> {
@@ -351,6 +362,9 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             if let Err(e) = crate::pin::toggle_all() {
                 report(window, &e);
             }
+        }
+        recognition_menu::FIRST..=recognition_menu::LAST => {
+            if let Err(e)=recognition_menu::apply(id) { report(window,&e); }
         }
         SETTINGS => shortcut_window::show(window),
         TRANSLATION_SETTINGS => {

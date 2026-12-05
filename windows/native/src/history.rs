@@ -306,7 +306,7 @@ unsafe fn choose(window: HWND) -> Result<(), String> {
                 ids.push(row["Id"].as_str().unwrap().to_owned());
                 AppendMenuW(group, MF_STRING, id, wide("复制").as_ptr());
                 AppendMenuW(group, MF_STRING, id+1, wide(if pinned {"取消固定"} else {"固定这条记录"}).as_ptr());
-                if images { AppendMenuW(group, MF_STRING, id+2, wide("贴到桌面").as_ptr()); }
+                AppendMenuW(group, MF_STRING, id+2, wide("贴到桌面").as_ptr());
                 if images { AppendMenuW(group, MF_STRING, id+4, wide("编辑标注").as_ptr()); }
                 AppendMenuW(group, MF_STRING, id+3, wide("删除").as_ptr());
                 let label = if let Some(text) = row["Text"].as_str() {
@@ -351,7 +351,9 @@ unsafe fn choose(window: HWND) -> Result<(), String> {
             persist(&folder, rows, &[]).map_err(|e| e.to_string())?;
         }
         2 => {
-            if let Some(name) = image_name(row) { crate::pin::show(&read_image(&folder.join(name))?)?; }
+            let content = if let Some(name)=image_name(row) { Content::Image(read_image(&folder.join(name))?) }
+                else { Content::Text(row["Text"].as_str().ok_or("历史记录缺少文字")?.to_owned()) };
+            crate::pin::show_content(content)?;
         }
         4 => {
             if let Some(name)=image_name(row){crate::desktop::edit_image(read_image(&folder.join(name))?)?;}

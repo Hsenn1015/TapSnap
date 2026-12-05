@@ -4,6 +4,8 @@
 
 组件包含简繁中文和英文截图识别所需的 PP-OCRv5 模型、Rust 识别程序和 CPU 版 ONNX Runtime。每次识别在本机运行，完成后子进程退出并释放模型。模型使用现有的 RapidOCR SHA-256 清单校验。组件的 `Licenses` 目录随包提供依赖许可和通知。[模型清单](../../TapSnap.Windows/Recognition/ocr-models.json) · [paddle-ocr-rs](https://github.com/mg-chao/paddle-ocr-rs) · [ONNX Runtime](https://github.com/microsoft/onnxruntime)
 
+如果打开组件时提示缺少 MSVCP140 或 VCRUNTIME140，请安装与组件架构一致的 Visual C++ v14 运行库。[微软官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+
 以下命令在 x64 Windows 上构建并验收 x64 组件。
 
 ```powershell

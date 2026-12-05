@@ -324,6 +324,20 @@ unsafe fn poll(window: HWND) {
     clear(window);
     let quick = matches!(job, Job::Recognize(Task::QuickText));
     if let Ok(text) = &result {
+        if matches!(job, Job::Recognize(Task::Text)) && seq == GetClipboardSequenceNumber() {
+            if let Ok(cfg) = crate::ocr::preferences() {
+                if cfg["OcrAutoCopy"].as_bool().unwrap_or(true) {
+                    let collapsed;
+                    let output = if cfg["OcrCollapseNewlines"] == true {
+                        collapsed = text.lines().collect::<Vec<_>>().join(" ");
+                        &collapsed
+                    } else {
+                        text
+                    };
+                    let _ = crate::capture::copy_unicode(output, window);
+                }
+            }
+        }
         if quick
             && seq == GetClipboardSequenceNumber()
             && crate::capture::copy_unicode(text, window).is_ok()

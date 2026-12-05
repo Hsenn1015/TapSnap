@@ -19,15 +19,7 @@ try {
     $exe = Join-Path $component 'tapsnap-rapid-ocr.exe'
     Copy-Item -LiteralPath "$($metadata.target_directory)/$target/release/tapsnap-rapid-ocr.exe" -Destination $exe
     $licenses = [IO.Directory]::CreateDirectory((Join-Path $component 'Licenses')).FullName
-    $metadata.packages | Select-Object name,version,license,repository | ConvertTo-Json | Set-Content -Encoding utf8 "$licenses/Rust-packages.json"
-    foreach ($package in $metadata.packages) {
-        $notices = Get-ChildItem -File -LiteralPath (Split-Path $package.manifest_path) |
-            Where-Object { $_.Name -match '^(LICENSE|LICENCE|NOTICE|COPYING)([. _-]|$)' }
-        if ($notices) {
-            $dest = [IO.Directory]::CreateDirectory("$licenses/$($package.name)-$($package.version)").FullName
-            $notices | Copy-Item -Destination $dest
-        }
-    }
+    & "$PSScriptRoot/../package-licenses.ps1" -Metadata $metadata -Destination $licenses
     if (!$NugetPackage) {
         $NugetPackage = Join-Path $temp.FullName 'onnxruntime.nupkg'
         Invoke-WebRequest 'https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime/1.29.0/microsoft.ml.onnxruntime.1.29.0.nupkg' -OutFile $NugetPackage
@@ -75,7 +67,7 @@ try {
         $read = $child.StandardOutput.ReadToEndAsync()
         if (!$child.WaitForExit(120000)) { $child.Kill(); throw 'OCR verification timed out.' }
         if ($child.ExitCode) { throw "OCR process failed ($($child.ExitCode))." }
-        $lines = ConvertFrom-Json -InputObject $read.GetAwaiter().GetResult() -NoEnumerate
+        $lines = ConvertFrom-Json -InputObject ($read.GetAwaiter().GetResult()) -NoEnumerate
         $text = ($lines | ForEach-Object { $_[0] }) -join ''
         if ($text.Replace(' ','') -notmatch '截图工具' -or $text.Replace(' ','') -notmatch 'TapSnap2026') {
             throw "Unexpected recognition: $text"

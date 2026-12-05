@@ -19,8 +19,9 @@ use windows_sys::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
 use windows_sys::Win32::UI::Controls::Dialogs::*;
 use windows_sys::Win32::UI::Shell::DROPFILES;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    DrawIconEx, GetCursorInfo, GetIconInfo, GetSystemMetrics, CURSORINFO, CURSOR_SHOWING,
+    DI_NORMAL, ICONINFO, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 fn last_error(action: &str) -> String {
@@ -86,14 +87,34 @@ pub fn snapshot_recording(rect: Rect, cursor: bool) -> Result<Frame, String> {
 }
 
 unsafe fn draw_cursor(dc: HDC, x: i32, y: i32) {
-    let mut cursor = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..zeroed() };
-    if GetCursorInfo(&mut cursor) == 0 || cursor.flags & CURSOR_SHOWING == 0 { return; }
+    let mut cursor = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..zeroed()
+    };
+    if GetCursorInfo(&mut cursor) == 0 || cursor.flags & CURSOR_SHOWING == 0 {
+        return;
+    }
     let mut icon: ICONINFO = zeroed();
-    if GetIconInfo(cursor.hCursor, &mut icon) == 0 { return; }
-    DrawIconEx(dc, cursor.ptScreenPos.x - x - icon.xHotspot as i32,
-        cursor.ptScreenPos.y - y - icon.yHotspot as i32, cursor.hCursor, 0, 0, 0, null_mut(), DI_NORMAL);
-    if !icon.hbmMask.is_null() { DeleteObject(icon.hbmMask); }
-    if !icon.hbmColor.is_null() { DeleteObject(icon.hbmColor); }
+    if GetIconInfo(cursor.hCursor, &mut icon) == 0 {
+        return;
+    }
+    DrawIconEx(
+        dc,
+        cursor.ptScreenPos.x - x - icon.xHotspot as i32,
+        cursor.ptScreenPos.y - y - icon.yHotspot as i32,
+        cursor.hCursor,
+        0,
+        0,
+        0,
+        null_mut(),
+        DI_NORMAL,
+    );
+    if !icon.hbmMask.is_null() {
+        DeleteObject(icon.hbmMask);
+    }
+    if !icon.hbmColor.is_null() {
+        DeleteObject(icon.hbmColor);
+    }
 }
 
 fn capture_at(x: i32, y: i32, width: i32, height: i32, cursor: bool) -> Result<Frame, String> {
@@ -147,11 +168,16 @@ fn capture_at(x: i32, y: i32, width: i32, height: i32, cursor: bool) -> Result<F
             x,
             y,
             SRCCOPY | CAPTUREBLT,
-        ) == 0 {
+        ) == 0
+        {
             return Err(last_error("读取屏幕像素失败"));
         }
-        if cursor { draw_cursor(surface.memory, x, y); }
-        if GdiFlush() == 0 { return Err(last_error("刷新截图像素失败")); }
+        if cursor {
+            draw_cursor(surface.memory, x, y);
+        }
+        if GdiFlush() == 0 {
+            return Err(last_error("刷新截图像素失败"));
+        }
         let mut bgra = std::slice::from_raw_parts(data.cast::<u8>(), len).to_vec();
         // BI_RGB defines the fourth byte as reserved. Normalise it before PNG or clipboard export.
         for pixel in bgra.chunks_exact_mut(4) {
@@ -328,6 +354,12 @@ pub(crate) fn copy_unicode(text: &str, owner: HWND) -> Result<(), String> {
 }
 
 pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
+    let gif = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gif")) {
+        let data = fs::read(path).map_err(|e| e.to_string())?;
+        let format = unsafe { RegisterClipboardFormatW(windows_sys::w!("GIF")) };
+        if format == 0 { return Err(last_error("注册 GIF 剪贴板格式失败")); }
+        Some((format, ClipboardMemory::from_bytes(&data)?))
+    } else { None };
     let header = DROPFILES {
         pFiles: size_of::<DROPFILES>() as u32,
         fWide: 1,
@@ -348,7 +380,9 @@ pub(crate) fn copy_file(path: &Path, owner: HWND) -> Result<(), String> {
     );
     let memory = ClipboardMemory::from_bytes(&bytes)?;
     let _clipboard = Clipboard::open_for_write(owner)?;
-    memory.publish(CF_HDROP.into())
+    memory.publish(CF_HDROP.into())?;
+    if let Some((format, content)) = gif { content.publish(format)?; }
+    Ok(())
 }
 
 pub(crate) fn choose_output(
@@ -357,7 +391,7 @@ pub(crate) fn choose_output(
     filter: &str,
     extension: &str,
 ) -> Result<Option<PathBuf>, String> {
-    Ok(choose_output_type(owner, basename, filter, extension)?.map(|(path, _)| path))
+    Ok(choose_output_type(owner, basename, filter, extension, 1)?.map(|(path, _)| path))
 }
 
 pub(crate) fn choose_output_type(
@@ -365,6 +399,7 @@ pub(crate) fn choose_output_type(
     basename: &str,
     filter: &str,
     extension: &str,
+    default_filter: u32,
 ) -> Result<Option<(PathBuf, u32)>, String> {
     let mut name = vec![0u16; 32_768];
     for (slot, value) in name.iter_mut().zip(basename.encode_utf16()) {
@@ -376,7 +411,7 @@ pub(crate) fn choose_output_type(
     dialog.lStructSize = size_of::<OPENFILENAMEW>() as u32;
     dialog.hwndOwner = owner;
     dialog.lpstrFilter = filter.as_ptr();
-    dialog.nFilterIndex = 1;
+    dialog.nFilterIndex = default_filter;
     dialog.lpstrFile = name.as_mut_ptr();
     dialog.nMaxFile = name.len() as u32;
     dialog.lpstrDefExt = extension.as_ptr();
