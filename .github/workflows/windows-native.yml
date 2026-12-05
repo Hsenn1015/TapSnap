@@ -1,0 +1,59 @@
+name: Windows Rust
+
+on:
+  push:
+    branches: [codex/windows-rust-native]
+    paths: ['windows/native/**', '.github/workflows/windows-native.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-native-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows/native
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable ${{ matrix.target }}
+      - name: Test native components on Windows
+        run: cargo +stable test --target ${{ matrix.target }} -- --test-threads=1
+      - name: Build portable Windows executable
+        run: cargo +stable build --release --target ${{ matrix.target }}
+      - name: Verify desktop workflow and package
+        run: |
+          $exe = (Resolve-Path "target/${{ matrix.target }}/release/TapSnap.exe").Path
+          ./verify-desktop.ps1 -Executable $exe
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4)
+          $expected = @{'x64'=0x8664; 'arm64'=0xAA64}['${{ matrix.arch }}']
+          if ($machine -ne $expected) { throw "Unexpected PE machine: $machine" }
+          Compress-Archive -LiteralPath $exe -DestinationPath "TapSnap-Rust-windows-${{ matrix.arch }}.zip"
+          $size = (Get-Item "TapSnap-Rust-windows-${{ matrix.arch }}.zip").Length
+          "Windows ${{ matrix.arch }}: EXE $($bytes.Length) bytes, portable ZIP $size bytes" >> $env:GITHUB_STEP_SUMMARY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: TapSnap-Rust-windows-${{ matrix.arch }}
+          path: windows/native/TapSnap-Rust-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error

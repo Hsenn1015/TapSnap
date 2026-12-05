@@ -1,0 +1,223 @@
+use std::{mem, ptr};
+
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, WPARAM},
+    System::{DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener}, LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+    UI::{
+        HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
+        Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT},
+        Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW},
+        WindowsAndMessaging::*,
+    },
+};
+
+#[path = "overlay.rs"]
+mod overlay;
+#[path = "shortcut_window.rs"]
+mod shortcut_window;
+use overlay::Mode;
+
+const TRAY_EVENT: u32 = WM_APP + 1;
+const CAPTURE: usize = 1;
+const HISTORY: usize = 6;
+const PRIVACY: usize = 9;
+const QUIT: usize = 16;
+const SETTINGS: usize = 17;
+const SHIFT_CONTROL: u32 = MOD_SHIFT | MOD_CONTROL;
+
+struct Command {
+    key: &'static str,
+    label: &'static str,
+    default: (u32, u32),
+    mode: Option<Mode>,
+}
+
+const COMMANDS: &[Command] = &[
+    Command {key:"capture", label:"截图", default:(MOD_CONTROL,0x31), mode:Some(Mode::Capture)},
+    Command {key:"capturePin", label:"截图并贴图", default:(SHIFT_CONTROL,0x32), mode:Some(Mode::Pin)},
+    Command {key:"longShot", label:"长截图", default:(SHIFT_CONTROL,0x4c), mode:Some(Mode::LongShot)},
+    Command {key:"record", label:"屏幕录制", default:(SHIFT_CONTROL,0x52), mode:Some(Mode::Record)},
+    Command {key:"ocr", label:"文字识别", default:(SHIFT_CONTROL,0x4f), mode:Some(Mode::Ocr)},
+    Command {key:"history", label:"剪贴板历史", default:(SHIFT_CONTROL,0x48), mode:None},
+    Command {key:"quickCapture", label:"极速截图", default:(0,0), mode:Some(Mode::QuickCapture)},
+    Command {key:"quickOcr", label:"极速取字", default:(0,0), mode:Some(Mode::Ocr)},
+];
+
+fn shortcut_label(mods: u32, vk: u32) -> String {
+    if vk == 0 { return "未设置".into(); }
+    let mut parts: Vec<String> = [(2,"Ctrl"), (1,"Alt"), (4,"Shift"), (8,"Win")].into_iter()
+        .filter(|&(flag,_)| mods & flag != 0).map(|(_,name)| name.to_owned()).collect();
+    let name = unsafe {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC_EX};
+        let scan = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX);
+        let mut buffer = [0u16;64];
+        let extended = if scan & 0xff00 != 0 { 1 << 24 } else { 0 };
+        let count = GetKeyNameTextW((((scan & 255) << 16) | extended) as i32, buffer.as_mut_ptr(), buffer.len() as i32);
+        if count > 0 { String::from_utf16_lossy(&buffer[..count as usize]) } else { format!("VK {vk:02X}") }
+    };
+    parts.push(name);
+    parts.join("+")
+}
+
+pub(super) fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+pub(super) fn report(window: HWND, message: &str) {
+    unsafe {
+        MessageBoxW(window, wide(message).as_ptr(), wide("TapSnap").as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+}
+
+unsafe fn tray(window: HWND, operation: u32) -> bool {
+    let mut data: NOTIFYICONDATAW = mem::zeroed();
+    data.cbSize = mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = window;
+    data.uID = 1;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = TRAY_EVENT;
+    data.hIcon = LoadIconW(GetModuleHandleW(ptr::null()), 1usize as *const u16);
+    if data.hIcon.is_null() {
+        data.hIcon = LoadIconW(ptr::null_mut(), IDI_APPLICATION);
+    }
+    let tip = wide("TapSnap · 双击截图，右键打开菜单");
+    // Use a local buffer, as NOTIFYICONDATAW is packed on x86.
+    let mut text = [0; 128];
+    text[..tip.len()].copy_from_slice(&tip);
+    data.szTip = text;
+    Shell_NotifyIconW(operation, &data) != 0
+}
+
+unsafe fn choose_tray_action(window: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() { return; }
+    for (i, cmd) in COMMANDS.iter().enumerate() {
+        let (mods,key) = crate::settings::shortcut(cmd.key,cmd.default);
+        let label = if key == 0 { cmd.label.into() } else { format!("{}\t{}",cmd.label,shortcut_label(mods,key)) };
+        AppendMenuW(menu, MF_STRING, i+1, wide(&label).as_ptr());
+    }
+    AppendMenuW(menu, MF_STRING, PRIVACY, wide("手机/邮箱打码").as_ptr());
+    AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+    AppendMenuW(menu, MF_STRING, SETTINGS, wide("快捷键设置").as_ptr());
+    AppendMenuW(menu, MF_STRING, QUIT, wide("退出 TapSnap").as_ptr());
+    let mut at: POINT = mem::zeroed();
+    GetCursorPos(&mut at);
+    SetForegroundWindow(window);
+    let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, at.x, at.y, 0, window, ptr::null());
+    DestroyMenu(menu);
+    PostMessageW(window, WM_NULL, 0, 0);
+    dispatch(window, command as usize);
+}
+
+unsafe fn dispatch(window: HWND, id: usize) {
+    match id {
+        HISTORY => crate::history::show(window),
+        SETTINGS => shortcut_window::show(window),
+        QUIT => {
+            if crate::recording::stop_if_active() {
+                report(window, "录屏正在保存。保存完成后可退出 TapSnap。");
+            } else {
+                DestroyWindow(window);
+            }
+        }
+        _ => {
+            let mode = if id == PRIVACY {
+                Some(Mode::Privacy)
+            } else {
+                id.checked_sub(1).and_then(|i| COMMANDS.get(i)).and_then(|cmd| cmd.mode)
+            };
+            if let Some(mode) = mode {
+                if matches!(mode,Mode::Record) && crate::recording::stop_if_active() { return; }
+                if let Err(error) = overlay::open(mode) { report(window,&error); }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn tray_proc(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match message {
+        WM_HOTKEY => dispatch(window,w),
+        WM_CLIPBOARDUPDATE => crate::history::changed(window),
+        TRAY_EVENT if l as u32 == WM_LBUTTONDBLCLK => dispatch(window,CAPTURE),
+        TRAY_EVENT if l as u32 == WM_RBUTTONUP => choose_tray_action(window),
+        WM_DESTROY => {
+            tray(window, NIM_DELETE);
+            RemoveClipboardFormatListener(window);
+            for i in 1..=COMMANDS.len() { UnregisterHotKey(window,i as i32); }
+            PostQuitMessage(0);
+        }
+        _ => {
+            // Explorer broadcasts this when it rebuilds the notification area.
+            if message >= 0xc000 && message == RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) {
+                tray(window, NIM_ADD);
+                return 0;
+            }
+            return DefWindowProcW(window, message, w, l);
+        }
+    }
+    0
+}
+
+pub fn run() -> Result<(), String> {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mutex = CreateMutexW(ptr::null(), 0, wide("Local\\TapSnap.Windows").as_ptr());
+        if mutex.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(mutex);
+            return Err("TapSnap 已在运行。".into());
+        }
+        let result = message_loop();
+        CloseHandle(mutex);
+        result
+    }
+}
+
+unsafe fn message_loop() -> Result<(), String> {
+    let instance = GetModuleHandleW(ptr::null());
+    let class = wide("TapSnap.Native.Tray");
+    let info = WNDCLASSW {
+        lpfnWndProc: Some(tray_proc),
+        hInstance: instance,
+        lpszClassName: class.as_ptr(),
+        ..mem::zeroed()
+    };
+    if RegisterClassW(&info) == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    overlay::register()?;
+    let window = CreateWindowExW(0, class.as_ptr(), wide("TapSnap").as_ptr(), 0,
+        0, 0, 0, 0, ptr::null_mut(), ptr::null_mut(), instance, ptr::null());
+    if window.is_null() {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    if !tray(window, NIM_ADD) {
+        DestroyWindow(window);
+        return Err("无法添加 TapSnap 通知区域图标。".into());
+    }
+    AddClipboardFormatListener(window);
+    let mut conflicts = Vec::new();
+    for (i, cmd) in COMMANDS.iter().enumerate() {
+        let (mods,key) = crate::settings::shortcut(cmd.key,cmd.default);
+        if key != 0 && RegisterHotKey(window,(i+1) as i32, mods | MOD_NOREPEAT, key) == 0 {
+            conflicts.push(format!("{} ({})",cmd.label,shortcut_label(mods,key)));
+        }
+    }
+    if !conflicts.is_empty() {
+        report(window,&format!("快捷键已被占用：{}。可在通知区域菜单中更改快捷键。", conflicts.join("、")));
+    }
+    let mut message: MSG = mem::zeroed();
+    loop {
+        match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
+            -1 => return Err(std::io::Error::last_os_error().to_string()),
+            0 => return Ok(()),
+            _ => {
+                if shortcut_window::intercept(&message) || overlay::edit_key(&message) { continue; }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
