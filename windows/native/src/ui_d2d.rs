@@ -1,4 +1,4 @@
-use std::{cell::RefCell, f32::consts::PI};
+use std::{cell::RefCell, f32::consts::PI, mem, ptr};
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
@@ -31,7 +31,11 @@ use windows::{
     },
 };
 use windows_sys::Win32::Foundation::{POINT as SysPoint, RECT as SysRect};
-use windows_sys::Win32::Graphics::Gdi::HDC as SysHdc;
+use windows_sys::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiAlphaBlend, GdiFlush,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS, HDC as SysHdc, SRCCOPY,
+};
 
 struct D2DContext {
     factory: ID2D1Factory,
@@ -129,8 +133,23 @@ fn expand_rect(r: SysRect, pad: i32) -> SysRect {
     }
 }
 
-fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1RenderTarget) -> R) -> Option<R> {
-    if clip.right <= clip.left || clip.bottom <= clip.top {
+fn with_d2d<R>(
+    dc: SysHdc,
+    clip: SysRect,
+    draw: impl FnOnce(&D2DContext, &ID2D1RenderTarget) -> R,
+) -> Option<R> {
+    with_d2d_mode(dc, clip, false, draw)
+}
+
+fn with_d2d_mode<R>(
+    dc: SysHdc,
+    clip: SysRect,
+    opaque: bool,
+    draw: impl FnOnce(&D2DContext, &ID2D1RenderTarget) -> R,
+) -> Option<R> {
+    let w = clip.right.saturating_sub(clip.left);
+    let h = clip.bottom.saturating_sub(clip.top);
+    if w <= 0 || h <= 0 {
         return None;
     }
     CTX.with(|slot| {
@@ -139,39 +158,105 @@ fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1R
             *guard = D2DContext::new();
         }
         let ctx = guard.as_ref()?;
-        let win_rect = RECT {
-            left: clip.left,
-            top: clip.top,
-            right: clip.right,
-            bottom: clip.bottom,
-        };
         unsafe {
-            ctx.dc_target.BindDC(HDC(dc), &win_rect).ok()?;
-            let rt: ID2D1RenderTarget = ctx.dc_target.cast().ok()?;
-            rt.BeginDraw();
-            rt.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
-            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            let shift = windows::Foundation::Numerics::Matrix3x2 {
-                M11: 1.0,
-                M12: 0.0,
-                M21: 0.0,
-                M22: 1.0,
-                M31: -(clip.left as f32),
-                M32: -(clip.top as f32),
-            };
-            rt.SetTransform(&shift);
-            let out = draw(ctx, &rt);
-            if rt.EndDraw(None, None).is_err() {
-                drop(rt);
-                *guard = None;
+            // Render Direct2D into a tight 32-bpp PARGB scratch DIBSection, then composite
+            // onto the caller's GDI DC with GdiAlphaBlend (or BitBlt for opaque frames).
+            // Binding ID2D1DCRenderTarget directly to a GDI DC overwrites existing GDI pixels
+            // with SRCCOPY on EndDraw instead of alpha-blending over them.
+            let scratch_dc = CreateCompatibleDC(dc);
+            if scratch_dc.is_null() {
                 return None;
             }
-            Some(out)
+            let mut info: BITMAPINFO = mem::zeroed();
+            info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = w;
+            info.bmiHeader.biHeight = -h;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut bits = ptr::null_mut();
+            let scratch_bmp =
+                CreateDIBSection(scratch_dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            if scratch_bmp.is_null() || bits.is_null() {
+                if !scratch_bmp.is_null() {
+                    DeleteObject(scratch_bmp);
+                }
+                DeleteDC(scratch_dc);
+                return None;
+            }
+            let old_bmp = SelectObject(scratch_dc, scratch_bmp);
+            if old_bmp.is_null() {
+                DeleteObject(scratch_bmp);
+                DeleteDC(scratch_dc);
+                return None;
+            }
+            ptr::write_bytes(bits.cast::<u8>(), 0, (w as usize) * (h as usize) * 4);
+
+            let local_rect = RECT {
+                left: 0,
+                top: 0,
+                right: w,
+                bottom: h,
+            };
+            let result = (|| -> Option<R> {
+                ctx.dc_target.BindDC(HDC(scratch_dc), &local_rect).ok()?;
+                let rt: ID2D1RenderTarget = ctx.dc_target.cast().ok()?;
+                rt.BeginDraw();
+                rt.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+                rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                let shift = windows::Foundation::Numerics::Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: -(clip.left as f32),
+                    M32: -(clip.top as f32),
+                };
+                rt.SetTransform(&shift);
+                let out = draw(ctx, &rt);
+                if rt.EndDraw(None, None).is_err() {
+                    drop(rt);
+                    return None;
+                }
+                GdiFlush();
+                let blitted = if opaque {
+                    BitBlt(dc, clip.left, clip.top, w, h, scratch_dc, 0, 0, SRCCOPY) != 0
+                } else {
+                    let blend = BLENDFUNCTION {
+                        BlendOp: AC_SRC_OVER as u8,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: 255,
+                        AlphaFormat: AC_SRC_ALPHA as u8,
+                    };
+                    GdiAlphaBlend(
+                        dc,
+                        clip.left,
+                        clip.top,
+                        w,
+                        h,
+                        scratch_dc,
+                        0,
+                        0,
+                        w,
+                        h,
+                        blend,
+                    ) != 0
+                };
+                blitted.then_some(out)
+            })();
+
+            SelectObject(scratch_dc, old_bmp);
+            DeleteObject(scratch_bmp);
+            DeleteDC(scratch_dc);
+            if result.is_none() {
+                *guard = None;
+            }
+            result
         }
     })
 }
@@ -838,7 +923,7 @@ pub unsafe fn draw_bgra_frame(
     if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
         return false;
     }
-    with_d2d(dc, dst, |_ctx, rt| -> bool {
+    with_d2d_mode(dc, dst, true, |_ctx, rt| -> bool {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -872,4 +957,54 @@ pub unsafe fn draw_bgra_frame(
 #[allow(dead_code)]
 fn _unused_pt_helper(p: SysPoint) -> D2D_POINT_2F {
     pt(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draw_bgra_frame_renders_at_non_zero_destination_offset() {
+        unsafe {
+            let dc = CreateCompatibleDC(ptr::null_mut());
+            assert!(!dc.is_null());
+            let mut info: BITMAPINFO = mem::zeroed();
+            info.bmiHeader.biSize = mem::size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = 120;
+            info.bmiHeader.biHeight = -80;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            let mut bits = ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, ptr::null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            let old = SelectObject(dc, bmp);
+            let dst_buf = std::slice::from_raw_parts_mut(bits.cast::<u8>(), 120 * 80 * 4);
+            for px in dst_buf.chunks_exact_mut(4) {
+                px.copy_from_slice(&[240, 240, 240, 255]);
+            }
+            // Solid red BGRA frame (B=0, G=0, R=255, A=255)
+            let src = vec![0u8, 0, 255, 255].repeat(40 * 30);
+            let dst = SysRect {
+                left: 30,
+                top: 20,
+                right: 70,
+                bottom: 50,
+            };
+            assert!(draw_bgra_frame(dc, dst, 40, 30, &src));
+            GdiFlush();
+            let out = std::slice::from_raw_parts(bits.cast::<u8>(), 120 * 80 * 4);
+            let corner = (4 * 120 + 4) * 4;
+            assert_eq!(&out[corner..corner + 3], &[240, 240, 240]);
+            let inside = (35 * 120 + 50) * 4;
+            assert!(
+                out[inside + 2] > out[inside].saturating_add(200),
+                "expected red pixel inside offset dst rect, got {:?}",
+                &out[inside..inside + 4]
+            );
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
 }
