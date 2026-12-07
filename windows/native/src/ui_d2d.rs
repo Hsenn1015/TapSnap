@@ -1015,5 +1015,6 @@ mod tests {
             DeleteObject(bmp);
             DeleteDC(dc);
         }
+        shutdown();
     }
 }

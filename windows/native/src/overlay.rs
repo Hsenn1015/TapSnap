@@ -2545,5 +2545,6 @@ mod tests {
             }
         }
         assert!(red, "expected red arrow shaft near center of exported frame");
+        crate::ui_d2d::shutdown();
     }
 }
