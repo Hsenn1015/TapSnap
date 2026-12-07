@@ -6,7 +6,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F,
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
                     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
                     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
                 },
@@ -51,7 +51,7 @@ impl D2DContext {
                 r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,
@@ -111,7 +111,28 @@ thread_local! {
     static CTX: RefCell<Option<D2DContext>> = const { RefCell::new(None) };
 }
 
+fn intersect_rect(a: SysRect, b: SysRect) -> SysRect {
+    SysRect {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+fn expand_rect(r: SysRect, pad: i32) -> SysRect {
+    SysRect {
+        left: r.left.saturating_sub(pad),
+        top: r.top.saturating_sub(pad),
+        right: r.right.saturating_add(pad),
+        bottom: r.bottom.saturating_add(pad),
+    }
+}
+
 fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1RenderTarget) -> R) -> Option<R> {
+    if clip.right <= clip.left || clip.bottom <= clip.top {
+        return None;
+    }
     CTX.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {
@@ -128,6 +149,12 @@ fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1R
             ctx.dc_target.BindDC(HDC(dc), &win_rect).ok()?;
             let rt: ID2D1RenderTarget = ctx.dc_target.cast().ok()?;
             rt.BeginDraw();
+            rt.Clear(Some(&D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }));
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             let shift = windows::Foundation::Numerics::Matrix3x2 {
                 M11: 1.0,
@@ -486,8 +513,8 @@ pub unsafe fn draw_vector_mark(
                         M12: sin,
                         M21: -sin,
                         M22: cos,
-                        M31: start.x - start.x * cos + start.y * sin,
-                        M32: start.y - start.x * sin - start.y * cos,
+                        M31: start.x - start.x * cos + start.y * sin + prev.M31,
+                        M32: start.y - start.x * sin - start.y * cos + prev.M32,
                     };
                     rt.SetTransform(&rot);
                     let area = rect_f(start.x, start.y, start.x + 2000.0, start.y + font_size as f32 * 2.0);
@@ -539,7 +566,9 @@ pub unsafe fn draw_selection_border(
     show_handles: bool,
 ) -> bool {
     let scale = dpi.max(96) as f32 / 96.0;
-    with_d2d(dc, canvas, |_ctx, rt| {
+    let pad = (10.0 * scale).ceil() as i32;
+    let clip = intersect_rect(canvas, expand_rect(r, pad));
+    with_d2d(dc, clip, |_ctx, rt| {
         let rf = rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
         // Subtle dark outer halo for contrast on bright white pages.
         if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.38), None) {
@@ -592,7 +621,9 @@ pub unsafe fn draw_pill(
     accent: bool,
 ) -> bool {
     let scale = dpi.max(96) as f32 / 96.0;
-    with_d2d(dc, canvas, |ctx, rt| {
+    let pad = (6.0 * scale).ceil() as i32;
+    let clip = intersect_rect(canvas, expand_rect(bounds, pad));
+    with_d2d(dc, clip, |ctx, rt| {
         let rf = rect_f(
             bounds.left as f32,
             bounds.top as f32,
@@ -665,7 +696,20 @@ pub unsafe fn draw_capsule_toolbar(
         max_b = max_b.max(b.bottom);
     }
 
-    with_d2d(dc, canvas, |ctx, rt| {
+    let pad = (12.0 * scale).ceil() as i32;
+    let clip = intersect_rect(
+        canvas,
+        expand_rect(
+            SysRect {
+                left: min_l,
+                top: min_t,
+                right: max_r,
+                bottom: max_b,
+            },
+            pad,
+        ),
+    );
+    with_d2d(dc, clip, |ctx, rt| {
         let pad_x = 4.0 * scale;
         let pad_y = 3.0 * scale;
         let container = rect_f(

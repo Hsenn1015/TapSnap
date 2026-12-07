@@ -2509,4 +2509,41 @@ mod tests {
         let raw = unsafe { export(&s, false) }.unwrap();
         assert!(raw.bgra.iter().all(|&v| v == 255));
     }
+
+    #[test]
+    fn arrow_export_preserves_untouched_pixels_and_draws_red_shaft() {
+        let mut s = selection();
+        s.screen = Rc::new(Frame {
+            x: 0,
+            y: 0,
+            width: 120,
+            height: 80,
+            bgra: vec![240, 240, 240, 255].repeat(120 * 80),
+        });
+        s.region = Some(RECT {
+            left: 0,
+            top: 0,
+            right: 120,
+            bottom: 80,
+        });
+        s.marks.push(Mark {
+            tool: Tool::Arrow,
+            points: vec![POINT { x: 10, y: 10 }, POINT { x: 110, y: 70 }],
+            text: String::new(),
+            style: Style::default(),
+        });
+        let output = unsafe { export(&s, true) }.unwrap();
+        let corner = (4 * 120 + 4) * 4;
+        assert_eq!(&output.bgra[corner..corner + 4], &[240, 240, 240, 255]);
+        let mut red = false;
+        for y in 37..=43 {
+            for x in 56..=64 {
+                let idx = (y * 120 + x) * 4;
+                if output.bgra[idx + 2] > output.bgra[idx].saturating_add(60) {
+                    red = true;
+                }
+            }
+        }
+        assert!(red, "expected red arrow shaft near center of exported frame");
+    }
 }
