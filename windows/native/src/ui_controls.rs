@@ -7,7 +7,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F,
                     D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
                 },
                 D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
@@ -490,7 +490,7 @@ impl<'a> UiCanvas<'a> {
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
             },
             dpiX: 96.0,
             dpiY: 96.0,
@@ -576,6 +576,15 @@ pub unsafe fn paint_d2d(
         };
         rt.BeginDraw();
         rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        let identity = windows::Foundation::Numerics::Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        };
+        rt.SetTransform(&identity);
         let canvas = UiCanvas {
             rt: &rt,
             dwrite: &surf.dwrite,

@@ -6,7 +6,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F,
                     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
                     D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
                 },
@@ -129,17 +129,15 @@ fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1R
             let rt: ID2D1RenderTarget = ctx.dc_target.cast().ok()?;
             rt.BeginDraw();
             rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            if clip.left != 0 || clip.top != 0 {
-                let shift = windows::Foundation::Numerics::Matrix3x2 {
-                    M11: 1.0,
-                    M12: 0.0,
-                    M21: 0.0,
-                    M22: 1.0,
-                    M31: -(clip.left as f32),
-                    M32: -(clip.top as f32),
-                };
-                rt.SetTransform(&shift);
-            }
+            let shift = windows::Foundation::Numerics::Matrix3x2 {
+                M11: 1.0,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.0,
+                M31: -(clip.left as f32),
+                M32: -(clip.top as f32),
+            };
+            rt.SetTransform(&shift);
             let out = draw(ctx, &rt);
             if rt.EndDraw(None, None).is_err() {
                 drop(rt);
@@ -199,7 +197,6 @@ pub enum VectorMarkKind {
     Number,
     Text,
     Watermark,
-    Blackout,
     PathTag,
 }
 
@@ -237,18 +234,6 @@ pub unsafe fn draw_vector_mark(
         let stroke_w = (width.max(1)) as f32;
 
         match kind {
-            VectorMarkKind::Blackout => {
-                let Ok(brush) = rt.CreateSolidColorBrush(&rgba(16, 18, 24, 1.0), None) else {
-                    return false;
-                };
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: rect_f(left, top, right + 1.0, bottom + 1.0),
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                };
-                rt.FillRoundedRectangle(&rr, &brush);
-                true
-            }
             VectorMarkKind::Box => {
                 let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
                 else {
@@ -813,7 +798,7 @@ pub unsafe fn draw_bgra_frame(
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
             },
             dpiX: 96.0,
             dpiY: 96.0,
@@ -823,10 +808,10 @@ pub unsafe fn draw_bgra_frame(
             return false;
         };
         let target = rect_f(
-            0.0,
-            0.0,
-            (dst.right - dst.left) as f32,
-            (dst.bottom - dst.top) as f32,
+            dst.left as f32,
+            dst.top as f32,
+            dst.right as f32,
+            dst.bottom as f32,
         );
         rt.DrawBitmap(
             &bitmap,

@@ -1180,9 +1180,13 @@ fn vector_kind(tool: Tool) -> Option<crate::ui_d2d::VectorMarkKind> {
         Tool::Number => Some(VectorMarkKind::Number),
         Tool::Text => Some(VectorMarkKind::Text),
         Tool::Watermark => Some(VectorMarkKind::Watermark),
-        Tool::Blackout => Some(VectorMarkKind::Blackout),
         Tool::PathTag => Some(VectorMarkKind::PathTag),
-        Tool::Select | Tool::Mosaic | Tool::Eraser | Tool::Spotlight | Tool::Magnifier => None,
+        Tool::Blackout
+        | Tool::Select
+        | Tool::Mosaic
+        | Tool::Eraser
+        | Tool::Spotlight
+        | Tool::Magnifier => None,
     }
 }
 
@@ -1447,7 +1451,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
         IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
         for mark in s.marks.iter().chain(s.drawing.iter()) {
             if s.view.is_none() {
-                draw_mark_with_d2d(dc, canvas_rect, 0.0, 0.0, mark);
+                draw_mark_with_d2d(dc, r, 0.0, 0.0, mark);
             } else {
                 draw_mark(dc, mark);
             }
@@ -1602,7 +1606,6 @@ unsafe fn export(s: &Session, annotated: bool) -> Result<Frame, String> {
     {
         dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
     }
-    SetViewportOrgEx(dc, -r.left, -r.top, ptr::null_mut());
     let export_canvas = RECT {
         left: 0,
         top: 0,
@@ -1610,7 +1613,25 @@ unsafe fn export(s: &Session, annotated: bool) -> Result<Frame, String> {
         bottom: frame.height as i32,
     };
     for mark in &s.marks {
-        draw_mark_with_d2d(dc, export_canvas, r.left as f32, r.top as f32, mark);
+        let drawn_d2d = vector_kind(mark.tool).is_some_and(|kind| {
+            crate::ui_d2d::draw_vector_mark(
+                dc,
+                export_canvas,
+                r.left as f32,
+                r.top as f32,
+                kind,
+                &mark.points,
+                &mark.text,
+                mark.style.color,
+                mark.style.width,
+                mark.style.font_size,
+            )
+        });
+        if !drawn_d2d {
+            SetViewportOrgEx(dc, -r.left, -r.top, ptr::null_mut());
+            draw_mark(dc, mark);
+            SetViewportOrgEx(dc, 0, 0, ptr::null_mut());
+        }
     }
     GdiFlush();
     let rendered = std::slice::from_raw_parts(bits.cast::<u8>(), frame.bgra.len());
