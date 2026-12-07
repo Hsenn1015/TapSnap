@@ -512,9 +512,9 @@ impl<'a> UiCanvas<'a> {
 }
 
 struct SharedSurface {
-    _factory: ID2D1Factory,
-    dwrite: IDWriteFactory,
     target: ID2D1DCRenderTarget,
+    dwrite: IDWriteFactory,
+    _factory: ID2D1Factory,
 }
 
 impl SharedSurface {
@@ -544,6 +544,19 @@ impl SharedSurface {
     }
 }
 
+thread_local! {
+    static SURFACE: RefCell<Option<SharedSurface>> = const { RefCell::new(None) };
+}
+
+/// Releases thread-local Direct2D/DirectWrite COM interfaces cleanly before process exit.
+pub fn shutdown() {
+    let _ = SURFACE.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
+}
+
 /// Runs a Direct2D immediate-mode paint closure bound to `(dc, client)` with adaptive theme & DPI.
 pub unsafe fn paint_d2d(
     dc: SysHdc,
@@ -551,9 +564,6 @@ pub unsafe fn paint_d2d(
     dpi: u32,
     draw: impl FnOnce(&UiCanvas<'_>),
 ) -> bool {
-    thread_local! {
-        static SURFACE: RefCell<Option<SharedSurface>> = const { RefCell::new(None) };
-    }
     SURFACE.with(|slot| {
         let mut guard = slot.borrow_mut();
         if guard.is_none() {

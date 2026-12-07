@@ -38,10 +38,10 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 
 struct D2DContext {
-    factory: ID2D1Factory,
-    dwrite: IDWriteFactory,
-    dc_target: ID2D1DCRenderTarget,
     round_stroke: ID2D1StrokeStyle,
+    dc_target: ID2D1DCRenderTarget,
+    dwrite: IDWriteFactory,
+    factory: ID2D1Factory,
 }
 
 impl D2DContext {
@@ -113,6 +113,15 @@ impl D2DContext {
 
 thread_local! {
     static CTX: RefCell<Option<D2DContext>> = const { RefCell::new(None) };
+}
+
+/// Releases thread-local Direct2D/DirectWrite COM interfaces cleanly before process exit.
+pub fn shutdown() {
+    let _ = CTX.try_with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            *guard = None;
+        }
+    });
 }
 
 fn intersect_rect(a: SysRect, b: SysRect) -> SysRect {

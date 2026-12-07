@@ -607,8 +607,16 @@ unsafe fn message_loop() -> Result<(), String> {
     let mut message: MSG = mem::zeroed();
     loop {
         match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
-            -1 => return Err(std::io::Error::last_os_error().to_string()),
-            0 => return Ok(()),
+            -1 => {
+                crate::ui_d2d::shutdown();
+                crate::ui_controls::shutdown();
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            0 => {
+                crate::ui_d2d::shutdown();
+                crate::ui_controls::shutdown();
+                return Ok(());
+            }
             _ => {
                 if shortcut_window::intercept(&message)
                     || crate::history::intercept(&message)
