@@ -1,0 +1,846 @@
+use std::{cell::RefCell, f32::consts::PI};
+use windows::{
+    core::{Interface, HSTRING},
+    Win32::{
+        Foundation::RECT,
+        Graphics::{
+            Direct2D::{
+                Common::{
+                    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED,
+                    D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+                },
+                D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+                ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE,
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
+                D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+            },
+            DirectWrite::{
+                DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+                DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+                DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_WORD_WRAPPING_NO_WRAP,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::HDC,
+        },
+    },
+};
+use windows_sys::Win32::Foundation::{POINT as SysPoint, RECT as SysRect};
+use windows_sys::Win32::Graphics::Gdi::HDC as SysHdc;
+
+struct D2DContext {
+    factory: ID2D1Factory,
+    dwrite: IDWriteFactory,
+    dc_target: ID2D1DCRenderTarget,
+    round_stroke: ID2D1StrokeStyle,
+}
+
+impl D2DContext {
+    fn new() -> Option<Self> {
+        unsafe {
+            let factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok()?;
+            let dwrite: IDWriteFactory =
+                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok()?;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let dc_target = factory.CreateDCRenderTarget(&props).ok()?;
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 4.0,
+                ..Default::default()
+            };
+            let round_stroke = factory.CreateStrokeStyle(&stroke_props, None).ok()?;
+            Some(Self {
+                factory,
+                dwrite,
+                dc_target,
+                round_stroke,
+            })
+        }
+    }
+
+    fn text_format(&self, size: f32, bold: bool, centered: bool) -> Option<IDWriteTextFormat> {
+        unsafe {
+            let weight = if bold {
+                DWRITE_FONT_WEIGHT_SEMI_BOLD
+            } else {
+                DWRITE_FONT_WEIGHT_NORMAL
+            };
+            let fmt = self
+                .dwrite
+                .CreateTextFormat(
+                    &HSTRING::from("Microsoft YaHei UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size.max(10.0),
+                    &HSTRING::from("zh-CN"),
+                )
+                .ok()?;
+            let _ = fmt.SetTextAlignment(if centered {
+                DWRITE_TEXT_ALIGNMENT_CENTER
+            } else {
+                DWRITE_TEXT_ALIGNMENT_LEADING
+            });
+            let _ = fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            Some(fmt)
+        }
+    }
+}
+
+thread_local! {
+    static CTX: RefCell<Option<D2DContext>> = const { RefCell::new(None) };
+}
+
+fn with_d2d<R>(dc: SysHdc, clip: SysRect, draw: impl FnOnce(&D2DContext, &ID2D1RenderTarget) -> R) -> Option<R> {
+    CTX.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = D2DContext::new();
+        }
+        let ctx = guard.as_ref()?;
+        let win_rect = RECT {
+            left: clip.left,
+            top: clip.top,
+            right: clip.right,
+            bottom: clip.bottom,
+        };
+        unsafe {
+            ctx.dc_target.BindDC(HDC(dc), &win_rect).ok()?;
+            let rt: ID2D1RenderTarget = ctx.dc_target.cast().ok()?;
+            rt.BeginDraw();
+            rt.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if clip.left != 0 || clip.top != 0 {
+                let shift = windows::Foundation::Numerics::Matrix3x2 {
+                    M11: 1.0,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: 1.0,
+                    M31: -(clip.left as f32),
+                    M32: -(clip.top as f32),
+                };
+                rt.SetTransform(&shift);
+            }
+            let out = draw(ctx, &rt);
+            if rt.EndDraw(None, None).is_err() {
+                drop(rt);
+                *guard = None;
+                return None;
+            }
+            Some(out)
+        }
+    })
+}
+
+#[inline]
+pub fn color_from_colorref(colorref: u32, alpha: f32) -> D2D1_COLOR_F {
+    let r = (colorref & 0xff) as f32 / 255.0;
+    let g = ((colorref >> 8) & 0xff) as f32 / 255.0;
+    let b = ((colorref >> 16) & 0xff) as f32 / 255.0;
+    D2D1_COLOR_F { r, g, b, a: alpha }
+}
+
+#[inline]
+pub fn rgba(r: u8, g: u8, b: u8, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a,
+    }
+}
+
+#[inline]
+fn pt(p: SysPoint) -> D2D_POINT_2F {
+    D2D_POINT_2F {
+        x: p.x as f32,
+        y: p.y as f32,
+    }
+}
+
+#[inline]
+fn rect_f(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum VectorMarkKind {
+    Arrow,
+    Line,
+    Pen,
+    Highlight,
+    Box,
+    Ellipse,
+    Polygon,
+    Number,
+    Text,
+    Watermark,
+    Blackout,
+    PathTag,
+}
+
+/// Draws a single vector annotation using hardware anti-aliased Direct2D + DirectWrite.
+/// Returns `true` if Direct2D rendered the mark, or `false` to fall back to GDI.
+pub unsafe fn draw_vector_mark(
+    dc: SysHdc,
+    canvas: SysRect,
+    offset_x: f32,
+    offset_y: f32,
+    kind: VectorMarkKind,
+    points: &[SysPoint],
+    text: &str,
+    colorref: u32,
+    width: i32,
+    font_size: i32,
+) -> bool {
+    if points.is_empty() {
+        return false;
+    }
+    let ox = offset_x;
+    let oy = offset_y;
+    let to_pt = |p: SysPoint| D2D_POINT_2F {
+        x: p.x as f32 - ox,
+        y: p.y as f32 - oy,
+    };
+
+    with_d2d(dc, canvas, |ctx, rt| -> bool {
+        let start = to_pt(points[0]);
+        let end = to_pt(*points.last().unwrap_or(&points[0]));
+        let left = start.x.min(end.x);
+        let top = start.y.min(end.y);
+        let right = start.x.max(end.x);
+        let bottom = start.y.max(end.y);
+        let stroke_w = (width.max(1)) as f32;
+
+        match kind {
+            VectorMarkKind::Blackout => {
+                let Ok(brush) = rt.CreateSolidColorBrush(&rgba(16, 18, 24, 1.0), None) else {
+                    return false;
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect_f(left, top, right + 1.0, bottom + 1.0),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                rt.FillRoundedRectangle(&rr, &brush);
+                true
+            }
+            VectorMarkKind::Box => {
+                let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: rect_f(left, top, right, bottom),
+                    radiusX: 3.0,
+                    radiusY: 3.0,
+                };
+                rt.DrawRoundedRectangle(&rr, &brush, stroke_w, &ctx.round_stroke);
+                true
+            }
+            VectorMarkKind::Ellipse => {
+                let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                let ellipse = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: (left + right) * 0.5,
+                        y: (top + bottom) * 0.5,
+                    },
+                    radiusX: ((right - left) * 0.5).max(0.5),
+                    radiusY: ((bottom - top) * 0.5).max(0.5),
+                };
+                rt.DrawEllipse(&ellipse, &brush, stroke_w, &ctx.round_stroke);
+                true
+            }
+            VectorMarkKind::Line => {
+                let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                rt.DrawLine(start, end, &brush, stroke_w, &ctx.round_stroke);
+                true
+            }
+            VectorMarkKind::Pen | VectorMarkKind::Highlight => {
+                let alpha = if matches!(kind, VectorMarkKind::Highlight) {
+                    0.36
+                } else {
+                    1.0
+                };
+                let w = if matches!(kind, VectorMarkKind::Highlight) {
+                    (stroke_w * 4.5).max(12.0)
+                } else {
+                    stroke_w
+                };
+                let Ok(brush) =
+                    rt.CreateSolidColorBrush(&color_from_colorref(colorref, alpha), None)
+                else {
+                    return false;
+                };
+                if points.len() == 1 {
+                    let dot = D2D1_ELLIPSE {
+                        point: start,
+                        radiusX: w * 0.5,
+                        radiusY: w * 0.5,
+                    };
+                    rt.FillEllipse(&dot, &brush);
+                    return true;
+                }
+                let Ok(geo) = ctx.factory.CreatePathGeometry() else {
+                    return false;
+                };
+                let Ok(sink) = geo.Open() else {
+                    return false;
+                };
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                for &p in points.iter().skip(1) {
+                    sink.AddLine(to_pt(p));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                if sink.Close().is_err() {
+                    return false;
+                }
+                rt.DrawGeometry(&geo, &brush, w, &ctx.round_stroke);
+                true
+            }
+            VectorMarkKind::Polygon => {
+                if points.len() < 3 {
+                    return true;
+                }
+                let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                let Ok(geo) = ctx.factory.CreatePathGeometry() else {
+                    return false;
+                };
+                let Ok(sink) = geo.Open() else {
+                    return false;
+                };
+                sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                for &p in points.iter().skip(1) {
+                    sink.AddLine(to_pt(p));
+                }
+                sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                if sink.Close().is_err() {
+                    return false;
+                }
+                rt.DrawGeometry(&geo, &brush, stroke_w, &ctx.round_stroke);
+                true
+            }
+            VectorMarkKind::Arrow | VectorMarkKind::PathTag => {
+                let Ok(brush) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                let prev = points
+                    .get(points.len().saturating_sub(2))
+                    .copied()
+                    .map(to_pt)
+                    .unwrap_or(start);
+                let dx = end.x - prev.x;
+                let dy = end.y - prev.y;
+                let dist = dx.hypot(dy);
+                let head_len = (stroke_w * 3.8).clamp(11.0, 26.0).min(dist * 0.65);
+                let head_half_w = head_len * 0.48;
+                let angle = dy.atan2(dx);
+
+                // Draw shaft stopping cleanly inside the arrowhead base so it never pokes through.
+                if points.len() == 2 && dist > head_len * 0.7 {
+                    let shaft_end = D2D_POINT_2F {
+                        x: end.x - (head_len * 0.72) * angle.cos(),
+                        y: end.y - (head_len * 0.72) * angle.sin(),
+                    };
+                    rt.DrawLine(start, shaft_end, &brush, stroke_w, &ctx.round_stroke);
+                } else if points.len() > 1 {
+                    let Ok(geo) = ctx.factory.CreatePathGeometry() else {
+                        return false;
+                    };
+                    let Ok(sink) = geo.Open() else {
+                        return false;
+                    };
+                    sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+                    for &p in points.iter().skip(1) {
+                        sink.AddLine(to_pt(p));
+                    }
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        rt.DrawGeometry(&geo, &brush, stroke_w, &ctx.round_stroke);
+                    }
+                }
+
+                // Filled tapered vector arrowhead.
+                if dist > 2.0 {
+                    let base = D2D_POINT_2F {
+                        x: end.x - head_len * angle.cos(),
+                        y: end.y - head_len * angle.sin(),
+                    };
+                    let perp_x = -angle.sin();
+                    let perp_y = angle.cos();
+                    let left_wing = D2D_POINT_2F {
+                        x: base.x + perp_x * head_half_w,
+                        y: base.y + perp_y * head_half_w,
+                    };
+                    let right_wing = D2D_POINT_2F {
+                        x: base.x - perp_x * head_half_w,
+                        y: base.y - perp_y * head_half_w,
+                    };
+                    let notch = D2D_POINT_2F {
+                        x: end.x - head_len * 0.78 * angle.cos(),
+                        y: end.y - head_len * 0.78 * angle.sin(),
+                    };
+                    if let Ok(head) = ctx.factory.CreatePathGeometry() {
+                        if let Ok(sink) = head.Open() {
+                            sink.BeginFigure(end, D2D1_FIGURE_BEGIN_FILLED);
+                            sink.AddLine(left_wing);
+                            sink.AddLine(notch);
+                            sink.AddLine(right_wing);
+                            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+                            if sink.Close().is_ok() {
+                                rt.FillGeometry(&head, &brush, None);
+                            }
+                        }
+                    }
+                }
+                true
+            }
+            VectorMarkKind::Number => {
+                let radius = ((font_size / 2 + 5).max(12)) as f32;
+                let shadow = D2D1_ELLIPSE {
+                    point: D2D_POINT_2F {
+                        x: start.x,
+                        y: start.y + 1.5,
+                    },
+                    radiusX: radius + 1.0,
+                    radiusY: radius + 1.0,
+                };
+                if let Ok(sh_brush) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.28), None) {
+                    rt.FillEllipse(&shadow, &sh_brush);
+                }
+                let circle = D2D1_ELLIPSE {
+                    point: start,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                let Ok(fill) = rt.CreateSolidColorBrush(&color_from_colorref(colorref, 1.0), None)
+                else {
+                    return false;
+                };
+                rt.FillEllipse(&circle, &fill);
+                if let Ok(ring) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.92), None) {
+                    rt.DrawEllipse(&circle, &ring, 1.6, None);
+                }
+                if let Some(fmt) = ctx.text_format((radius * 1.1).max(11.0), true, true) {
+                    if let Ok(white) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) {
+                        let u16s: Vec<u16> = text.encode_utf16().collect();
+                        let area = rect_f(
+                            start.x - radius,
+                            start.y - radius,
+                            start.x + radius,
+                            start.y + radius,
+                        );
+                        rt.DrawText(
+                            &u16s,
+                            &fmt,
+                            &area,
+                            &white,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                }
+                true
+            }
+            VectorMarkKind::Text | VectorMarkKind::Watermark => {
+                let is_watermark = matches!(kind, VectorMarkKind::Watermark);
+                let alpha = if is_watermark { 0.42 } else { 1.0 };
+                let Some(fmt) = ctx.text_format(font_size.max(12) as f32, false, false) else {
+                    return false;
+                };
+                let Ok(brush) =
+                    rt.CreateSolidColorBrush(&color_from_colorref(colorref, alpha), None)
+                else {
+                    return false;
+                };
+                let u16s: Vec<u16> = text.encode_utf16().collect();
+                if is_watermark {
+                    let prev = {
+                        let mut m = Default::default();
+                        rt.GetTransform(&mut m);
+                        m
+                    };
+                    let rad = -20.0 * PI / 180.0;
+                    let (sin, cos) = rad.sin_cos();
+                    let rot = windows::Foundation::Numerics::Matrix3x2 {
+                        M11: cos,
+                        M12: sin,
+                        M21: -sin,
+                        M22: cos,
+                        M31: start.x - start.x * cos + start.y * sin,
+                        M32: start.y - start.x * sin - start.y * cos,
+                    };
+                    rt.SetTransform(&rot);
+                    let area = rect_f(start.x, start.y, start.x + 2000.0, start.y + font_size as f32 * 2.0);
+                    rt.DrawText(
+                        &u16s,
+                        &fmt,
+                        &area,
+                        &brush,
+                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    rt.SetTransform(&prev);
+                } else {
+                    // Subtle readability drop shadow behind annotation text.
+                    let area = rect_f(start.x, start.y, start.x + 2000.0, start.y + font_size as f32 * 1.6);
+                    if let Ok(shadow) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.35), None) {
+                        let sh_area = rect_f(area.left + 1.0, area.top + 1.0, area.right + 1.0, area.bottom + 1.0);
+                        rt.DrawText(
+                            &u16s,
+                            &fmt,
+                            &sh_area,
+                            &shadow,
+                            windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            DWRITE_MEASURING_MODE_NATURAL,
+                        );
+                    }
+                    rt.DrawText(
+                        &u16s,
+                        &fmt,
+                        &area,
+                        &brush,
+                        windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                true
+            }
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Draws the polished selection border (electric-blue accent frame + subtle outer shadow + 8 handles).
+pub unsafe fn draw_selection_border(
+    dc: SysHdc,
+    canvas: SysRect,
+    r: SysRect,
+    dpi: u32,
+    show_handles: bool,
+) -> bool {
+    let scale = dpi.max(96) as f32 / 96.0;
+    with_d2d(dc, canvas, |_ctx, rt| {
+        let rf = rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        // Subtle dark outer halo for contrast on bright white pages.
+        if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.38), None) {
+            let outer = rect_f(rf.left - 1.5, rf.top - 1.5, rf.right + 1.5, rf.bottom + 1.5);
+            rt.DrawRectangle(&outer, &halo, 2.0, None);
+        }
+        // Crisp macOS/Win11 accent blue selection border.
+        if let Ok(accent) = rt.CreateSolidColorBrush(&rgba(10, 132, 255, 0.96), None) {
+            let inner = rect_f(rf.left - 0.5, rf.top - 0.5, rf.right + 0.5, rf.bottom + 0.5);
+            rt.DrawRectangle(&inner, &accent, (1.8 * scale).max(1.5), None);
+
+            if show_handles && (r.right - r.left) >= 24 && (r.bottom - r.top) >= 24 {
+                if let Ok(white) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) {
+                    let hr = (3.6 * scale).max(3.0);
+                    let mx = (rf.left + rf.right) * 0.5;
+                    let my = (rf.top + rf.bottom) * 0.5;
+                    for (hx, hy) in [
+                        (rf.left, rf.top),
+                        (mx, rf.top),
+                        (rf.right, rf.top),
+                        (rf.left, my),
+                        (rf.right, my),
+                        (rf.left, rf.bottom),
+                        (mx, rf.bottom),
+                        (rf.right, rf.bottom),
+                    ] {
+                        let e = D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: hx, y: hy },
+                            radiusX: hr,
+                            radiusY: hr,
+                        };
+                        rt.FillEllipse(&e, &white);
+                        rt.DrawEllipse(&e, &accent, 1.5, None);
+                    }
+                }
+            }
+        }
+    })
+    .is_some()
+}
+
+/// Draws a frosted dark rounded pill badge (used for selection size readout, top hint banner,
+/// and magnifier color chip).
+pub unsafe fn draw_pill(
+    dc: SysHdc,
+    canvas: SysRect,
+    bounds: SysRect,
+    label: &str,
+    dpi: u32,
+    accent: bool,
+) -> bool {
+    let scale = dpi.max(96) as f32 / 96.0;
+    with_d2d(dc, canvas, |ctx, rt| {
+        let rf = rect_f(
+            bounds.left as f32,
+            bounds.top as f32,
+            bounds.right as f32,
+            bounds.bottom as f32,
+        );
+        let radius = (8.0 * scale).min((rf.bottom - rf.top) * 0.5);
+        // Drop shadow
+        if let Ok(shadow) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.28), None) {
+            let sh = D2D1_ROUNDED_RECT {
+                rect: rect_f(rf.left, rf.top + 2.0, rf.right, rf.bottom + 2.5),
+                radiusX: radius,
+                radiusY: radius,
+            };
+            rt.FillRoundedRectangle(&sh, &shadow);
+        }
+        let bg_color = if accent {
+            rgba(10, 132, 255, 0.94)
+        } else {
+            rgba(22, 25, 32, 0.90)
+        };
+        if let Ok(bg) = rt.CreateSolidColorBrush(&bg_color, None) {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rf,
+                radiusX: radius,
+                radiusY: radius,
+            };
+            rt.FillRoundedRectangle(&rr, &bg);
+            if let Ok(border) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None) {
+                rt.DrawRoundedRectangle(&rr, &border, 1.0, None);
+            }
+        }
+        if let Some(fmt) = ctx.text_format(12.0 * scale, accent, true) {
+            if let Ok(fg) = rt.CreateSolidColorBrush(&rgba(248, 250, 252, 0.98), None) {
+                let u16s: Vec<u16> = label.encode_utf16().collect();
+                rt.DrawText(
+                    &u16s,
+                    &fmt,
+                    &rf,
+                    &fg,
+                    windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
+    })
+    .is_some()
+}
+
+/// Draws the entire floating selection toolbar as a unified, frosted glass-style capsule
+/// with hover pills, accent active pills, subtle separators, and crisp DirectWrite text.
+pub unsafe fn draw_capsule_toolbar(
+    dc: SysHdc,
+    canvas: SysRect,
+    items: &[(SysRect, &str, bool, bool)], // (bounds, label, active, hovered)
+    dpi: u32,
+) -> bool {
+    if items.is_empty() {
+        return true;
+    }
+    let scale = dpi.max(96) as f32 / 96.0;
+    let mut min_l = i32::MAX;
+    let mut min_t = i32::MAX;
+    let mut max_r = i32::MIN;
+    let mut max_b = i32::MIN;
+    for &(b, _, _, _) in items {
+        min_l = min_l.min(b.left);
+        min_t = min_t.min(b.top);
+        max_r = max_r.max(b.right);
+        max_b = max_b.max(b.bottom);
+    }
+
+    with_d2d(dc, canvas, |ctx, rt| {
+        let pad_x = 4.0 * scale;
+        let pad_y = 3.0 * scale;
+        let container = rect_f(
+            min_l as f32 - pad_x,
+            min_t as f32 - pad_y,
+            max_r as f32 + pad_x,
+            max_b as f32 + pad_y,
+        );
+        let corner = 10.0 * scale;
+
+        // Soft ambient drop shadow
+        if let Ok(shadow) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.34), None) {
+            let sh = D2D1_ROUNDED_RECT {
+                rect: rect_f(
+                    container.left - 1.0,
+                    container.top + 3.0 * scale,
+                    container.right + 1.0,
+                    container.bottom + 4.5 * scale,
+                ),
+                radiusX: corner + 1.0,
+                radiusY: corner + 1.0,
+            };
+            rt.FillRoundedRectangle(&sh, &shadow);
+        }
+
+        // Translucent dark glass capsule body
+        let capsule = D2D1_ROUNDED_RECT {
+            rect: container,
+            radiusX: corner,
+            radiusY: corner,
+        };
+        if let Ok(bg) = rt.CreateSolidColorBrush(&rgba(24, 27, 35, 0.93), None) {
+            rt.FillRoundedRectangle(&capsule, &bg);
+        }
+        if let Ok(rim) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.16), None) {
+            rt.DrawRoundedRectangle(&capsule, &rim, 1.0, None);
+        }
+
+        let Some(fmt) = ctx.text_format(12.0 * scale, false, true) else {
+            return;
+        };
+        let Ok(fg_normal) = rt.CreateSolidColorBrush(&rgba(235, 239, 246, 0.95), None) else {
+            return;
+        };
+        let Ok(fg_active) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) else {
+            return;
+        };
+        let Ok(bg_active) = rt.CreateSolidColorBrush(&rgba(10, 132, 255, 0.96), None) else {
+            return;
+        };
+        let Ok(bg_hover) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.12), None) else {
+            return;
+        };
+        let Ok(fg_cancel) = rt.CreateSolidColorBrush(&rgba(255, 118, 118, 0.95), None) else {
+            return;
+        };
+        let Ok(sep_brush) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 0.10), None) else {
+            return;
+        };
+
+        let inset = 2.0 * scale;
+        let btn_radius = 6.5 * scale;
+        for (idx, &(b, label, active, hovered)) in items.iter().enumerate() {
+            let rf = rect_f(
+                b.left as f32 + inset,
+                b.top as f32 + inset,
+                b.right as f32 - inset,
+                b.bottom as f32 - inset,
+            );
+            if active || hovered {
+                let pill = D2D1_ROUNDED_RECT {
+                    rect: rf,
+                    radiusX: btn_radius,
+                    radiusY: btn_radius,
+                };
+                rt.FillRoundedRectangle(&pill, if active { &bg_active } else { &bg_hover });
+            } else if idx > 0 && items[idx - 1].0.top == b.top {
+                // Subtle hairline divider between toolbar groups
+                let prev_label = items[idx - 1].1;
+                if matches!(prev_label, "更多" | "撤销" | "保存" | "识字" | "录屏") {
+                    let x = b.left as f32;
+                    rt.DrawLine(
+                        D2D_POINT_2F {
+                            x,
+                            y: b.top as f32 + 6.0 * scale,
+                        },
+                        D2D_POINT_2F {
+                            x,
+                            y: b.bottom as f32 - 6.0 * scale,
+                        },
+                        &sep_brush,
+                        1.0,
+                        None,
+                    );
+                }
+            }
+            let fg = if active {
+                &fg_active
+            } else if label == "取消" {
+                &fg_cancel
+            } else {
+                &fg_normal
+            };
+            let u16s: Vec<u16> = label.encode_utf16().collect();
+            rt.DrawText(
+                &u16s,
+                &fmt,
+                &rf,
+                fg,
+                windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    })
+    .is_some()
+}
+
+/// High-quality Direct2D image blit (for razor-sharp zoomed/shrunk Pin windows).
+pub unsafe fn draw_bgra_frame(
+    dc: SysHdc,
+    dst: SysRect,
+    width: u32,
+    height: u32,
+    bgra: &[u8],
+) -> bool {
+    if width == 0 || height == 0 || bgra.len() < (width as usize * height as usize * 4) {
+        return false;
+    }
+    with_d2d(dc, dst, |_ctx, rt| -> bool {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width, height };
+        let Ok(bitmap) = rt.CreateBitmap(size, Some(bgra.as_ptr().cast()), width * 4, &props) else {
+            return false;
+        };
+        let target = rect_f(
+            0.0,
+            0.0,
+            (dst.right - dst.left) as f32,
+            (dst.bottom - dst.top) as f32,
+        );
+        rt.DrawBitmap(
+            &bitmap,
+            Some(&target),
+            1.0,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
+        true
+    })
+    .unwrap_or(false)
+}
+
+#[allow(dead_code)]
+fn _unused_pt_helper(p: SysPoint) -> D2D_POINT_2F {
+    pt(p)
+}

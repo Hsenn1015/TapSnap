@@ -104,6 +104,7 @@ pub(super) unsafe fn show(tray: HWND) {
     control("BUTTON", "清除", WS_TABSTOP, CLEAR, 139, 101, 90, 29);
     control("BUTTON", "恢复默认", WS_TABSTOP, RESTORE, 240, 101, 111, 29);
     refresh(window);
+    crate::ui_theme::modernize_dialog(window);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     SetFocus(pick);

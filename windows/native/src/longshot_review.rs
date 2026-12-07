@@ -164,6 +164,7 @@ pub(super) unsafe fn show(hwnd: HWND, horizontal: bool) -> Result<(), String> {
             SendMessageW(control, 0x00c5, 7, 0);
         } // EM_SETLIMITTEXT
     }
+    crate::ui_theme::modernize_dialog(hwnd);
     Ok(())
 }
 
@@ -280,8 +281,8 @@ pub(super) unsafe fn paint(hwnd: HWND, session: &Session) {
     let mut client: RECT = zeroed();
     GetClientRect(hwnd, &mut client);
     let (available_w, available_h) = (
-        (client.right - 16).max(1) as u32,
-        (client.bottom - 86).max(1) as u32,
+        (client.right - 24).max(1) as u32,
+        (client.bottom - 94).max(1) as u32,
     );
     if let Some(view) = session.review.borrow().as_ref() {
         let f = &view.frame;
@@ -321,7 +322,6 @@ pub(super) unsafe fn paint(hwnd: HWND, session: &Session) {
                     .min(h.saturating_sub((f64::from(nh) / scale).ceil() as u32));
             }
         }
-        // Sample only on-screen pixels, including when a long edge exceeds a GDI bitmap's screen-coordinate range.
         let mut pixels = Vec::with_capacity(nw as usize * nh as usize * 4);
         for row in 0..nh {
             let vy = (y + (f64::from(row) / scale) as u32).min(f.height - 1);
@@ -331,28 +331,94 @@ pub(super) unsafe fn paint(hwnd: HWND, session: &Session) {
                 pixels.extend_from_slice(&f.bgra[at..at + 4]);
             }
         }
-        let mut format: BITMAPINFO = zeroed();
-        format.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        format.bmiHeader.biWidth = nw as i32;
-        format.bmiHeader.biHeight = -(nh as i32);
-        format.bmiHeader.biPlanes = 1;
-        format.bmiHeader.biBitCount = 32;
-        let left = 8 + (available_w - nw) as i32 / 2;
-        let top = 78 + (available_h - nh) as i32 / 2;
-        SetDIBitsToDevice(
-            dc,
-            left,
-            top,
-            nw,
-            nh,
-            0,
-            0,
-            0,
-            nh,
-            pixels.as_ptr().cast(),
-            &format,
-            DIB_RGB_COLORS,
-        );
+        let left = 12 + (available_w - nw) as i32 / 2;
+        let top = 82 + (available_h - nh) as i32 / 2;
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96);
+        let drawn = crate::ui_controls::paint_d2d(dc, client, dpi, |ui| {
+            use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
+            let p = ui.palette;
+            ui.fill_rect(
+                D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: client.right as f32,
+                    bottom: client.bottom as f32,
+                },
+                p.canvas,
+            );
+            let stage = D2D_RECT_F {
+                left: 8.0,
+                top: 76.0,
+                right: (client.right - 8).max(16) as f32,
+                bottom: (client.bottom - 8).max(84) as f32,
+            };
+            ui.draw_card(stage, 10.0);
+            let img_rect = D2D_RECT_F {
+                left: left as f32,
+                top: top as f32,
+                right: (left + nw as i32) as f32,
+                bottom: (top + nh as i32) as f32,
+            };
+            ui.draw_bgra(img_rect, nw, nh, &pixels);
+            ui.stroke_rounded(img_rect, 2.0, p.card_border, 1.0);
+            // Show subtle accent edge indicator when head or tail trim is active.
+            if view.start > 0 {
+                if view.horizontal {
+                    ui.draw_line(
+                        D2D_POINT_2F { x: img_rect.left, y: img_rect.top },
+                        D2D_POINT_2F { x: img_rect.left, y: img_rect.bottom },
+                        p.accent,
+                        2.5,
+                    );
+                } else {
+                    ui.draw_line(
+                        D2D_POINT_2F { x: img_rect.left, y: img_rect.top },
+                        D2D_POINT_2F { x: img_rect.right, y: img_rect.top },
+                        p.accent,
+                        2.5,
+                    );
+                }
+            }
+            if view.end > 0 {
+                if view.horizontal {
+                    ui.draw_line(
+                        D2D_POINT_2F { x: img_rect.right, y: img_rect.top },
+                        D2D_POINT_2F { x: img_rect.right, y: img_rect.bottom },
+                        p.accent,
+                        2.5,
+                    );
+                } else {
+                    ui.draw_line(
+                        D2D_POINT_2F { x: img_rect.left, y: img_rect.bottom },
+                        D2D_POINT_2F { x: img_rect.right, y: img_rect.bottom },
+                        p.accent,
+                        2.5,
+                    );
+                }
+            }
+        });
+        if !drawn {
+            let mut format: BITMAPINFO = zeroed();
+            format.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            format.bmiHeader.biWidth = nw as i32;
+            format.bmiHeader.biHeight = -(nh as i32);
+            format.bmiHeader.biPlanes = 1;
+            format.bmiHeader.biBitCount = 32;
+            SetDIBitsToDevice(
+                dc,
+                left,
+                top,
+                nw,
+                nh,
+                0,
+                0,
+                0,
+                nh,
+                pixels.as_ptr().cast(),
+                &format,
+                DIB_RGB_COLORS,
+            );
+        }
     }
     EndPaint(hwnd, &ps);
 }

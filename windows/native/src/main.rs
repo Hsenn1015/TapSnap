@@ -14,6 +14,8 @@ mod history;
 mod longshot;
 #[cfg(windows)]
 mod ocr;
+#[cfg(windows)]
+mod ocr_installer;
 #[cfg(any(windows, test))]
 mod ocr_views;
 #[cfg(windows)]
@@ -38,6 +40,12 @@ mod stitching;
 mod table;
 #[cfg(windows)]
 mod translation;
+#[cfg(windows)]
+mod ui_controls;
+#[cfg(windows)]
+mod ui_d2d;
+#[cfg(windows)]
+mod ui_theme;
 
 #[cfg(windows)]
 fn main() {

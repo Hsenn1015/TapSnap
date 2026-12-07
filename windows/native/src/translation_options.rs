@@ -122,6 +122,7 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
     control("BUTTON", "保存", STORE, 350, 270, 86, 30, WS_TABSTOP);
     control("BUTTON", "关闭", CLOSE, 447, 270, 86, 30, WS_TABSTOP);
     enable_fields(window, NAMES[selected]);
+    crate::ui_theme::modernize_dialog(window);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     Ok(())

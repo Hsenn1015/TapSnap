@@ -78,6 +78,9 @@ fn store(cfg: &Value) -> Result<(), String> {
         .join("recognition.json");
     crate::settings::write_json(&path, cfg).map_err(|e| e.to_string())
 }
+pub(super) unsafe fn open(owner: HWND) -> Result<(), String> {
+    show(owner)
+}
 pub(super) unsafe fn apply(owner: HWND, id: usize) -> Result<(), String> {
     if id == LAST {
         return show(owner);
@@ -250,6 +253,7 @@ unsafe fn show(owner: HWND) -> Result<(), String> {
         SetDlgItemTextW(window, id, wide(cfg[key].as_str().unwrap_or("")).as_ptr());
     }
     reload(window, &cfg, None);
+    crate::ui_theme::modernize_dialog(window);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     Ok(())

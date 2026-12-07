@@ -12,11 +12,17 @@
 
 托盘中的「编辑最近截图」可在本次运行中继续修改上次截图的标注。编辑器的「更多」菜单支持按宽度、高度或最长边导出，也可以横向或纵向拼接两张图片。要调整框选按钮顺序或编辑快捷键，打开托盘的「框选工具栏设置」或「快捷键设置」。
 
-## 可选识别组件
+## 可选高精度 OCR 组件
 
-基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR 的模型和 ONNX Runtime 单独下载。这个组件需要同架构的 Visual C++ v14 运行库，组件说明里有微软的下载入口。
+基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR（PP-OCRv5）模型和 ONNX Runtime 采用按需独立组件，以保持基础安装包 ~2 MB 的极致轻量。
 
-从同一次构建下载 `TapSnap-Rust-OCR-windows-*`，选择与应用相同的架构。解开外层和内层 ZIP，将内层的 `Components` 文件夹放在 `TapSnap.exe` 同级，或放入 `%LOCALAPPDATA%\TapSnap\`。在托盘「识别与隐私设置」中选「高精度 OCR」。自动模式也会优先使用已安装的高精度组件。模型在本机进程中识别，详见 [组件说明](rapid-ocr/README.md)。
+### 应用内一键安装（推荐）
+
+右键系统托盘图标 → **识别与隐私设置** → 点击 **「一键安装高精度 OCR 组件…」**，应用会自动下载并校验与当前架构一致的 PP-OCRv5 Mobile 组件包到 `%LOCALAPPDATA%\TapSnap\Components\RapidOCR`。安装完成后，还可在同一菜单中按需下载 **「极致精度模型（PP-OCRv5 Server）」** 以进一步提升小字号代码、深色模式和复杂排版的识别率。组件进程采用短时常驻模式（空闲 3 分钟自动退出释放内存），并内置小图 2× 超分、透明图自动铺底、行聚类排序和词级坐标输出。
+
+### 离线手动安装
+
+也可以从 [Windows Rust 构建记录](https://github.com/Hsenn1015/TapSnap/actions/workflows/windows-native.yml?query=branch%3Acodex%2Fwindows-rust-native) 下载 `TapSnap-Rust-OCR-windows-*`，选择与应用相同的架构。解开外层和内层 ZIP，将内层的 `Components` 文件夹放在 `TapSnap.exe` 同级，或放入 `%LOCALAPPDATA%\TapSnap\`。该组件需要同架构的 Visual C++ v14 运行库，详见 [组件说明](rapid-ocr/README.md)。
 
 公式识别沿用本机 pix2tex 模型。装好 Python 3.12 后运行基础包里的 `Recognition/Install-Formula.ps1` 可以准备模型。选择 Tesseract 时，从 PATH 或环境变量 `TAPSNAP_TESSERACT` 指定的绝对路径查找可执行文件。
 

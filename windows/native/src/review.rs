@@ -404,6 +404,7 @@ fn show(
             return Err(e.to_string());
         }
         let restore = !owner.is_null() && EnableWindow(owner, 0) == 0;
+        crate::ui_theme::modernize_dialog(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         SetFocus(GetDlgItem(hwnd, IDCANCEL));

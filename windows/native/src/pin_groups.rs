@@ -136,6 +136,7 @@ pub(super) fn show(owner: HWND) -> Result<(), String> {
             DestroyWindow(hwnd);
             return Err(error);
         }
+        crate::ui_theme::modernize_dialog(hwnd);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         Ok(())

@@ -565,6 +565,7 @@ pub(super) unsafe fn show(
     p.ready = true;
     change(h, &mut p);
     let restore = !owner.is_null() && EnableWindow(owner, 0) == 0;
+    crate::ui_theme::modernize_dialog(h);
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
     SetFocus(GetDlgItem(h, AXIS));

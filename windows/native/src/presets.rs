@@ -374,6 +374,7 @@ pub(super) unsafe fn show(owner: HWND, area: Option<Rect>) -> Result<(), String>
             -1,
         );
     }
+    crate::ui_theme::modernize_dialog(window);
     ShowWindow(window, SW_SHOW);
     SetForegroundWindow(window);
     Ok(())

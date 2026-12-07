@@ -301,6 +301,7 @@ pub(crate) fn review(frame: Frame, owner: HWND, image: bool) -> Result<Option<Fr
             return Err(e.to_string());
         }
         let restore = !owner.is_null() && EnableWindow(owner, 0) == 0;
+        crate::ui_theme::modernize_dialog(h);
         ShowWindow(h, SW_SHOW);
         SetForegroundWindow(h);
         SetFocus(GetDlgItem(h, IDCANCEL));

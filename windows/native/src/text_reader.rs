@@ -248,6 +248,7 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
         control("EDIT", SOURCE, "", multiline, WS_EX_CLIENTEDGE);
     }
     layout(window);
+    crate::ui_theme::modernize_dialog(window);
     if task != Task::QuickText {
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
@@ -575,6 +576,12 @@ unsafe fn clear(window: HWND) {
 unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
         WM_SIZE => layout(window),
+        WM_ERASEBKGND => {
+            let mut client = mem::zeroed();
+            GetClientRect(window, &mut client);
+            crate::ui_controls::erase_canvas(w as _, client);
+            return 1;
+        }
         WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
             if !GetDlgItem(window, STYLE).is_null()
                 && [TEXT, SOURCE, DESTINATION].contains(&GetDlgCtrlID(l as HWND)) =>
@@ -589,6 +596,11 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             SetDCBrushColor(dc, bg);
             SetTextColor(dc, fg);
             return GetStockObject(DC_BRUSH) as isize;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if let Some(res) = crate::ui_controls::handle_ctlcolor(msg, w) {
+                return res;
+            }
         }
         WM_COMMAND if w as u16 as i32 == STYLE && (w >> 16) as u32 == CBN_SELCHANGE => {
             let idx = SendDlgItemMessageW(window, STYLE, CB_GETCURSEL, 0, 0).max(0) as usize;

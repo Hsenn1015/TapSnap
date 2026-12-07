@@ -194,6 +194,7 @@ struct Session {
     drawing: Option<Mark>,
     polygon: Vec<POINT>,
     hover: Option<POINT>,
+    toolbar_hover: Option<Action>,
     undo: Vec<Edit>,
     undone: Vec<Edit>,
     style: Style,
@@ -478,6 +479,7 @@ unsafe fn open_with(
         drawing: None,
         polygon: Vec::new(),
         hover: None,
+        toolbar_hover: None,
         tool: Tool::Select,
         busy: false,
         edit: None,
@@ -520,6 +522,13 @@ unsafe fn open_with(
     if window.is_null() {
         let error = std::io::Error::last_os_error().to_string();
         return Err(error);
+    }
+    if editing {
+        crate::ui_theme::style_window(
+            window,
+            crate::ui_theme::CornerStyle::Round,
+            crate::ui_theme::Backdrop::None,
+        );
     }
     with_session(window, |s| {
         s.dpi = GetDpiForWindow(window).max(96);
@@ -1158,6 +1167,51 @@ pub(crate) unsafe fn draw_recording_ink(dc: HDC, tool: &str, points: &[POINT], t
     );
 }
 
+fn vector_kind(tool: Tool) -> Option<crate::ui_d2d::VectorMarkKind> {
+    use crate::ui_d2d::VectorMarkKind;
+    match tool {
+        Tool::Arrow => Some(VectorMarkKind::Arrow),
+        Tool::Line => Some(VectorMarkKind::Line),
+        Tool::Pen => Some(VectorMarkKind::Pen),
+        Tool::Highlight => Some(VectorMarkKind::Highlight),
+        Tool::Box => Some(VectorMarkKind::Box),
+        Tool::Ellipse => Some(VectorMarkKind::Ellipse),
+        Tool::Polygon => Some(VectorMarkKind::Polygon),
+        Tool::Number => Some(VectorMarkKind::Number),
+        Tool::Text => Some(VectorMarkKind::Text),
+        Tool::Watermark => Some(VectorMarkKind::Watermark),
+        Tool::Blackout => Some(VectorMarkKind::Blackout),
+        Tool::PathTag => Some(VectorMarkKind::PathTag),
+        Tool::Select | Tool::Mosaic | Tool::Eraser | Tool::Spotlight | Tool::Magnifier => None,
+    }
+}
+
+unsafe fn draw_mark_with_d2d(
+    dc: HDC,
+    canvas: RECT,
+    offset_x: f32,
+    offset_y: f32,
+    mark: &Mark,
+) {
+    if let Some(kind) = vector_kind(mark.tool) {
+        if crate::ui_d2d::draw_vector_mark(
+            dc,
+            canvas,
+            offset_x,
+            offset_y,
+            kind,
+            &mark.points,
+            &mark.text,
+            mark.style.color,
+            mark.style.width,
+            mark.style.font_size,
+        ) {
+            return;
+        }
+    }
+    draw_mark(dc, mark);
+}
+
 unsafe fn draw_mark(dc: HDC, mark: &Mark) {
     let start = mark.points[0];
     let end = *mark.points.last().unwrap_or(&start);
@@ -1377,6 +1431,12 @@ unsafe fn paint(dc: HDC, s: &Session) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, 0x00ffffff);
     let previous_font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+    let canvas_rect = RECT {
+        left: 0,
+        top: 0,
+        right: w,
+        bottom: h,
+    };
     let preview = if s.region.is_none() && s.anchor.is_none() {
         s.assist.selected()
     } else {
@@ -1386,7 +1446,11 @@ unsafe fn paint(dc: HDC, s: &Session) {
         let saved = SaveDC(dc);
         IntersectClipRect(dc, r.left, r.top, r.right, r.bottom);
         for mark in s.marks.iter().chain(s.drawing.iter()) {
-            draw_mark(dc, mark);
+            if s.view.is_none() {
+                draw_mark_with_d2d(dc, canvas_rect, 0.0, 0.0, mark);
+            } else {
+                draw_mark(dc, mark);
+            }
         }
         if !s.polygon.is_empty() {
             let pen = CreatePen(PS_SOLID, s.style.width, s.style.color);
@@ -1401,24 +1465,34 @@ unsafe fn paint(dc: HDC, s: &Session) {
         RestoreDC(dc, saved);
         let dim = SaveDC(dc);
         ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom);
-        super::annotation_effects::shade(dc, 65);
+        super::annotation_effects::shade(dc, 85);
         RestoreDC(dc, dim);
-        let border = CreateSolidBrush(0x00ffe300);
-        let outer = RECT {
-            left: r.left - 2,
-            top: r.top - 2,
-            right: r.right + 2,
-            bottom: r.bottom + 2,
-        };
-        FrameRect(dc, &outer, GetStockObject(BLACK_BRUSH) as HBRUSH);
-        let inner = RECT {
-            left: r.left - 1,
-            top: r.top - 1,
-            right: r.right + 1,
-            bottom: r.bottom + 1,
-        };
-        FrameRect(dc, &inner, border);
-        DeleteObject(border);
+        let drawn_d2d = s.view.is_none()
+            && crate::ui_d2d::draw_selection_border(
+                dc,
+                canvas_rect,
+                r,
+                s.dpi,
+                preview.is_none() && s.anchor.is_none(),
+            );
+        if !drawn_d2d {
+            let border = CreateSolidBrush(0x00ff840a);
+            let outer = RECT {
+                left: r.left - 2,
+                top: r.top - 2,
+                right: r.right + 2,
+                bottom: r.bottom + 2,
+            };
+            FrameRect(dc, &outer, GetStockObject(BLACK_BRUSH) as HBRUSH);
+            let inner = RECT {
+                left: r.left - 1,
+                top: r.top - 1,
+                right: r.right + 1,
+                bottom: r.bottom + 1,
+            };
+            FrameRect(dc, &inner, border);
+            DeleteObject(border);
+        }
         s.assist.label(dc, r, s.work_area, s.dpi, preview.is_some());
     } else {
         let area = s.work_area;
@@ -1426,8 +1500,8 @@ unsafe fn paint(dc: HDC, s: &Session) {
         let tip = RECT {
             left: area.left + 16,
             top: area.top + 16,
-            right: area.left + 16 + 222 * scale / 96,
-            bottom: area.top + 16 + 32 * scale / 96,
+            right: area.left + 16 + 240 * scale / 96,
+            bottom: area.top + 16 + 34 * scale / 96,
         };
         let hint = match s.mode {
             Mode::Capture | Mode::Window | Mode::Repeat | Mode::Monitor => {
@@ -1442,7 +1516,9 @@ unsafe fn paint(dc: HDC, s: &Session) {
             Mode::QuickCapture => "框选截图范围 · 松手复制",
             Mode::Privacy => "框选截图范围 · Enter 隐私打码",
         };
-        button(dc, tip, hint, false);
+        if !crate::ui_d2d::draw_pill(dc, canvas_rect, tip, hint, s.dpi, false) {
+            button(dc, tip, hint, false);
+        }
     }
     if s.region.is_none() || s.anchor.is_some() {
         s.assist.magnify(dc, screen, s.work_area, s.dpi);
@@ -1453,14 +1529,29 @@ unsafe fn paint(dc: HDC, s: &Session) {
         .region
         .filter(|_| s.anchor.is_none() && s.adjusting.is_none())
     {
-        let ui = SaveDC(dc);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0xffffff);
-        SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        for (bounds, action, label) in toolbar(s, r) {
-            button(dc, bounds, label, action == Action::Tool(s.tool));
+        let client_bounds = s.view.map_or(canvas_rect, |v| v.client);
+        let raw_items = toolbar(s, r);
+        let d2d_items: Vec<(RECT, &str, bool, bool)> = raw_items
+            .iter()
+            .map(|&(bounds, action, label)| {
+                (
+                    bounds,
+                    label,
+                    action == Action::Tool(s.tool),
+                    s.toolbar_hover == Some(action),
+                )
+            })
+            .collect();
+        if !crate::ui_d2d::draw_capsule_toolbar(dc, client_bounds, &d2d_items, s.dpi) {
+            let ui = SaveDC(dc);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, 0xffffff);
+            SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
+            for (bounds, action, label) in raw_items {
+                button(dc, bounds, label, action == Action::Tool(s.tool));
+            }
+            RestoreDC(dc, ui);
         }
-        RestoreDC(dc, ui);
     }
 }
 
@@ -1512,8 +1603,14 @@ unsafe fn export(s: &Session, annotated: bool) -> Result<Frame, String> {
         dst.copy_from_slice(&[src[0], src[1], src[2], 255]);
     }
     SetViewportOrgEx(dc, -r.left, -r.top, ptr::null_mut());
+    let export_canvas = RECT {
+        left: 0,
+        top: 0,
+        right: frame.width as i32,
+        bottom: frame.height as i32,
+    };
     for mark in &s.marks {
-        draw_mark(dc, mark);
+        draw_mark_with_d2d(dc, export_canvas, r.left as f32, r.top as f32, mark);
     }
     GdiFlush();
     let rendered = std::slice::from_raw_parts(bits.cast::<u8>(), frame.bgra.len());
@@ -2068,6 +2165,16 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
                         }
                         return true;
                     }
+                    if let Some(r) = s.region {
+                        let hovered = toolbar(s, r)
+                            .into_iter()
+                            .find(|(b, _, _)| inside(*b, raw))
+                            .map(|(_, a, _)| a);
+                        if hovered != s.toolbar_hover {
+                            s.toolbar_hover = hovered;
+                            return true;
+                        }
+                    }
                     return false;
                 }
                 moved(s, p);
@@ -2284,6 +2391,7 @@ mod tests {
             drawing: None,
             polygon: Vec::new(),
             hover: None,
+            toolbar_hover: None,
             busy: false,
             edit: None,
             mode: Mode::Capture,

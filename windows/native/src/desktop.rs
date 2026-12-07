@@ -39,6 +39,8 @@ mod presets;
 mod privacy_options;
 #[path = "recognition_menu.rs"]
 mod recognition_menu;
+#[path = "settings_window.rs"]
+mod settings_window;
 #[path = "shortcut_window.rs"]
 mod shortcut_window;
 #[path = "text_reader.rs"]
@@ -72,6 +74,7 @@ const GALLERY: usize = 15;
 const QUIT: usize = 16;
 const SETTINGS: usize = 17;
 const SELECTION_TOOLBAR: usize = 30;
+const SETTINGS_CENTER: usize = 31;
 const SHIFT_CONTROL: u32 = MOD_SHIFT | MOD_CONTROL;
 
 struct Command {
@@ -297,6 +300,12 @@ unsafe fn choose_tray_action(window: HWND) {
     AppendMenuW(
         menu,
         MF_STRING,
+        SETTINGS_CENTER,
+        wide("设置中心…").as_ptr(),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING,
         TOOLBAR,
         wide("显示 / 隐藏桌面工具栏").as_ptr(),
     );
@@ -413,7 +422,12 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         recognition_menu::FIRST..=recognition_menu::LAST => {
-            if let Err(e) = recognition_menu::apply(id) {
+            if let Err(e) = recognition_menu::apply(window, id) {
+                report(window, &e);
+            }
+        }
+        SETTINGS_CENTER => {
+            if let Err(e) = settings_window::show(window) {
                 report(window, &e);
             }
         }

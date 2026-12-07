@@ -292,21 +292,19 @@ impl Assist {
             &mut size,
             DT_CALCRECT | DT_SINGLELINE,
         );
-        let h = (24 * dpi / 96) as i32;
-        let w = (size.right + 16).min((area.right - area.left).max(1));
+        let h = (26 * dpi / 96) as i32;
+        let w = (size.right + 20).min((area.right - area.left).max(1));
         let left = r.left.clamp(area.left, (area.right - w).max(area.left));
-        let top = (r.top - h - 3).clamp(area.top, (area.bottom - h).max(area.top));
-        button(
-            dc,
-            RECT {
-                left,
-                top,
-                right: left + w,
-                bottom: top + h,
-            },
-            &text,
-            false,
-        );
+        let top = (r.top - h - 6).clamp(area.top, (area.bottom - h).max(area.top));
+        let pill = RECT {
+            left,
+            top,
+            right: left + w,
+            bottom: top + h,
+        };
+        if !crate::ui_d2d::draw_pill(dc, area, pill, &text, dpi, false) {
+            button(dc, pill, &text, false);
+        }
     }
 
     pub(super) unsafe fn magnify(&self, dc: HDC, frame: &Frame, area: RECT, dpi: u32) {
@@ -387,17 +385,15 @@ impl Assist {
         );
         let at = ((side * side / 2) * 4) as usize;
         let color = format_color(sample[at + 2], sample[at + 1], sample[at], self.format);
-        button(
-            dc,
-            RECT {
-                left,
-                top: top + size,
-                right: left + size,
-                bottom: top + size + h,
-            },
-            &color,
-            false,
-        );
+        let chip = RECT {
+            left,
+            top: top + size + 2,
+            right: left + size,
+            bottom: top + size + h + 2,
+        };
+        if !crate::ui_d2d::draw_pill(dc, area, chip, &color, dpi, false) {
+            button(dc, chip, &color, false);
+        }
     }
 }
 

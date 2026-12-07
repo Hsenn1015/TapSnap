@@ -278,6 +278,12 @@ fn create(pin: Pin, row: &Value, restoring: bool, at_selection: bool) -> Result<
                 std::io::Error::last_os_error()
             ));
         }
+        crate::ui_theme::style_window(
+            hwnd,
+            crate::ui_theme::CornerStyle::RoundSmall,
+            crate::ui_theme::Backdrop::None,
+        );
+        crate::ui_theme::set_border_color(hwnd, 0x0046423d);
         let scale = dpi(hwnd);
         let monitor = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut screen: MONITORINFO = zeroed();
@@ -501,30 +507,32 @@ unsafe fn paint(hwnd: HWND, frame: &Frame) {
     let dc = BeginPaint(hwnd, &mut ps);
     let mut area: RECT = zeroed();
     if !dc.is_null() && GetClientRect(hwnd, &mut area) != 0 {
-        let mut info: BITMAPINFO = zeroed();
-        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-        info.bmiHeader.biWidth = frame.width as i32;
-        info.bmiHeader.biHeight = -(frame.height as i32);
-        info.bmiHeader.biPlanes = 1;
-        info.bmiHeader.biBitCount = 32;
-        info.bmiHeader.biCompression = BI_RGB;
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, null_mut());
-        StretchDIBits(
-            dc,
-            0,
-            0,
-            area.right,
-            area.bottom,
-            0,
-            0,
-            frame.width as i32,
-            frame.height as i32,
-            frame.bgra.as_ptr().cast(),
-            &info,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
+        if !crate::ui_d2d::draw_bgra_frame(dc, area, frame.width, frame.height, &frame.bgra) {
+            let mut info: BITMAPINFO = zeroed();
+            info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            info.bmiHeader.biWidth = frame.width as i32;
+            info.bmiHeader.biHeight = -(frame.height as i32);
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            StretchDIBits(
+                dc,
+                0,
+                0,
+                area.right,
+                area.bottom,
+                0,
+                0,
+                frame.width as i32,
+                frame.height as i32,
+                frame.bgra.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
     }
     EndPaint(hwnd, &ps);
 }

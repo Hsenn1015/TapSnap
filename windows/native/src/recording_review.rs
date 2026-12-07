@@ -225,21 +225,52 @@ impl Review {
                 );
             }
         }
-        StretchDIBits(
-            dc,
-            viewport.left,
-            viewport.top,
-            w,
-            h,
-            0,
-            0,
-            self.frame.width as i32,
-            self.frame.height as i32,
-            composed.as_ptr().cast(),
-            &bitmap,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window).max(96);
+        let drawn = crate::ui_controls::paint_d2d(dc, background, dpi, |ui| {
+            use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+            let stage = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: VIEW_W as f32,
+                bottom: VIEW_H as f32,
+            };
+            ui.fill_rounded(stage, 8.0, crate::ui_controls::rgba(14, 16, 22, 1.0));
+            let dst = D2D_RECT_F {
+                left: (viewport.left - background.left) as f32,
+                top: (viewport.top - background.top) as f32,
+                right: (viewport.right - background.left) as f32,
+                bottom: (viewport.bottom - background.top) as f32,
+            };
+            ui.draw_bgra(dst, self.frame.width, self.frame.height, &composed);
+            ui.stroke_rounded(
+                D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: VIEW_W as f32 - 0.5,
+                    bottom: VIEW_H as f32 - 0.5,
+                },
+                8.0,
+                ui.palette.card_border,
+                1.0,
+            );
+        });
+        if !drawn {
+            StretchDIBits(
+                dc,
+                viewport.left,
+                viewport.top,
+                w,
+                h,
+                0,
+                0,
+                self.frame.width as i32,
+                self.frame.height as i32,
+                composed.as_ptr().cast(),
+                &bitmap,
+                DIB_RGB_COLORS,
+                SRCCOPY,
+            );
+        }
         EndPaint(window, &paint);
     }
 }
@@ -256,6 +287,16 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
     let state = &mut *data;
     let (x, y) = (lp as i16 as i32, (lp >> 16) as i16 as i32);
     match msg {
+        WM_ERASEBKGND => {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window, &mut client);
+            crate::ui_controls::erase_canvas(wp as HDC, client);
+            1
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            crate::ui_controls::handle_ctlcolor(msg, wp)
+                .unwrap_or_else(|| DefWindowProcW(window, msg, wp, lp))
+        }
         WM_PAINT => {
             state.paint(window);
             0
@@ -582,6 +623,7 @@ pub fn show(
         button("保存", 371, bottom, 96, SAVE)?;
         button("保存并复制", 473, bottom, 121, COPY)?;
         button("取消", 600, bottom, 104, CANCEL)?;
+        crate::ui_theme::modernize_dialog(window);
         ShowWindow(window, SW_SHOWNORMAL);
         let mut preview_path = None::<tempfile::TempPath>;
         let mut play = None::<Playback>;

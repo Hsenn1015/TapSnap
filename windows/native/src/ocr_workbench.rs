@@ -103,6 +103,60 @@ fn transform(v: &Views, width: i32, height: i32) -> (f64, i32, i32) {
 pub(super) unsafe fn paint(h: HWND, l: LPARAM) {
     let d = &*(l as *const DRAWITEMSTRUCT);
     let r = d.rcItem;
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(h).max(96);
+    let drawn = VIEWS.with(|all| {
+        let all = all.borrow();
+        let Some(v) = all.get(&(h as usize)) else {
+            return false;
+        };
+        let w = (r.right - r.left).max(1);
+        let height = (r.bottom - r.top).max(1);
+        let (scale, x, y) = transform(v, w, height);
+        let f = &v.frame;
+        let sel = v.selected.and_then(|i| v.rows.get(i)).map(|r| r.1);
+        crate::ui_controls::paint_d2d(d.hDC, r, dpi, |ui| {
+            use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+            let p = ui.palette;
+            let bounds = D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w as f32,
+                bottom: height as f32,
+            };
+            ui.fill_rect(bounds, p.card);
+            let dst = D2D_RECT_F {
+                left: x as f32,
+                top: y as f32,
+                right: x as f32 + (f.width as f64 * scale).round() as f32,
+                bottom: y as f32 + (f.height as f64 * scale).round() as f32,
+            };
+            ui.draw_bgra(dst, f.width, f.height, &f.bgra);
+            if let Some(b) = sel {
+                let hl = D2D_RECT_F {
+                    left: x as f32 + (b.left as f64 * scale) as f32 - 2.0,
+                    top: y as f32 + (b.top as f64 * scale) as f32 - 2.0,
+                    right: x as f32 + (b.right as f64 * scale).ceil() as f32 + 2.0,
+                    bottom: y as f32 + (b.bottom as f64 * scale).ceil() as f32 + 2.0,
+                };
+                ui.fill_rounded(hl, 4.0, p.accent_soft);
+                ui.stroke_rounded(hl, 4.0, p.accent, 2.0);
+            }
+            ui.stroke_rounded(
+                D2D_RECT_F {
+                    left: 0.5,
+                    top: 0.5,
+                    right: w as f32 - 0.5,
+                    bottom: height as f32 - 0.5,
+                },
+                6.0,
+                p.card_border,
+                1.0,
+            );
+        })
+    });
+    if drawn {
+        return;
+    }
     FillRect(d.hDC, &r, GetSysColorBrush(COLOR_3DFACE));
     VIEWS.with(|all| {
         let all = all.borrow();

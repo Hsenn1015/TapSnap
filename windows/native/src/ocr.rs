@@ -119,27 +119,34 @@ fn read_lines(frame: &Frame) -> Result<Vec<Line>, String> {
     let mode = settings["OcrEngine"].as_u64().unwrap_or(0);
     let language = settings["OcrLanguages"].as_str().unwrap_or("").trim();
     if mode <= 1 {
-        match crate::rapid::recognize(frame) {
+        match crate::rapid::recognize(frame, &settings) {
             Ok(Some(lines)) => {
                 return Ok(lines
                     .into_iter()
-                    .map(|(text, bounds)| {
-                        let words = vec![(
-                            bounds.left + (bounds.right - bounds.left) / 2,
-                            bounds.top + (bounds.bottom - bounds.top) / 2,
-                            text.clone(),
-                        )];
+                    .map(|line| {
+                        let words = line
+                            .words
+                            .iter()
+                            .map(|(w, r)| {
+                                (
+                                    r.left + (r.right - r.left) / 2,
+                                    r.top + (r.bottom - r.top) / 2,
+                                    w.clone(),
+                                )
+                            })
+                            .collect();
+                        let word_bounds = line.words.into_iter().map(|(_, r)| r).collect();
                         Line {
-                            text,
-                            bounds,
+                            text: line.text,
+                            bounds: line.bounds,
                             words,
-                            word_bounds: Vec::new(),
+                            word_bounds,
                         }
                     })
                     .collect())
             }
             Ok(None) if mode == 1 => {
-                return Err("请先安装与本机架构一致的 TapSnap 高精度 OCR 可选组件。".into())
+                return Err("尚未安装高精度 OCR 组件。请右键系统托盘 →「识别与隐私设置」→ 点击「一键安装高精度 OCR 组件」。".into())
             }
             Err(e) if mode == 1 => return Err(e),
             _ => {}

@@ -221,6 +221,7 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
         DestroyWindow(hwnd);
         return Err(e);
     }
+    crate::ui_theme::modernize_dialog(hwnd);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     SetFocus(GetDlgItem(hwnd, if gallery { LIST } else { QUERY } as i32));
@@ -476,28 +477,36 @@ unsafe fn draw(dc: HDC, f: &Frame, r: RECT) {
         (f64::from(f.width) * scale).round().max(1.0) as i32,
         (f64::from(f.height) * scale).round().max(1.0) as i32,
     );
-    let mut info: BITMAPINFO = zeroed();
-    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    info.bmiHeader.biWidth = f.width as i32;
-    info.bmiHeader.biHeight = -(f.height as i32);
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    SetStretchBltMode(dc, HALFTONE);
-    StretchDIBits(
-        dc,
-        r.left + (r.right - r.left - w) / 2,
-        r.top + (r.bottom - r.top - h) / 2,
-        w,
-        h,
-        0,
-        0,
-        f.width as i32,
-        f.height as i32,
-        f.bgra.as_ptr().cast(),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
+    let dst = RECT {
+        left: r.left + (r.right - r.left - w) / 2,
+        top: r.top + (r.bottom - r.top - h) / 2,
+        right: r.left + (r.right - r.left - w) / 2 + w,
+        bottom: r.top + (r.bottom - r.top - h) / 2 + h,
+    };
+    if !crate::ui_d2d::draw_bgra_frame(dc, dst, f.width, f.height, &f.bgra) {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = f.width as i32;
+        info.bmiHeader.biHeight = -(f.height as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(
+            dc,
+            dst.left,
+            dst.top,
+            w,
+            h,
+            0,
+            0,
+            f.width as i32,
+            f.height as i32,
+            f.bgra.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -513,6 +522,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
     Rc::increment_strong_count(raw);
     let view = Rc::from_raw(raw);
     let result = match msg {
+        WM_ERASEBKGND => {
+            let mut client: RECT = zeroed();
+            GetClientRect(hwnd, &mut client);
+            crate::ui_controls::erase_canvas(w as HDC, client);
+            return 1;
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            if let Some(res) = crate::ui_controls::handle_ctlcolor(msg, w) {
+                return res;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_SIZE => {
             layout(hwnd, &view);
             Ok(())
