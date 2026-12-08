@@ -4,8 +4,8 @@ param(
     [Parameter(Mandatory)][string]$Output,
     [string]$Label = 'Rust',
     [string]$ProductName = 'TapSnap',
-    [string]$Version = '0.3.2',
-    [string]$FileVersion = '0.3.2.0',
+    [string]$Version = '0.4.0',
+    [string]$FileVersion = '0.4.0.0',
     [string]$OcrPackage = '',
     [switch]$SkipOcr
 )
