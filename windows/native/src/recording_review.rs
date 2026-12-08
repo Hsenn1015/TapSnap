@@ -194,8 +194,11 @@ impl Review {
         let w = viewport.right - viewport.left;
         let h = viewport.bottom - viewport.top;
         SetStretchBltMode(dc, HALFTONE);
+        let peeking_original = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_MENU as i32,
+        ) < 0;
         let mut composed = std::borrow::Cow::Borrowed(&self.frame.bgra);
-        if !self.rendered {
+        if !self.rendered && !peeking_original {
             for mark in self
                 .marks
                 .iter()
@@ -242,6 +245,50 @@ impl Review {
                 bottom: (viewport.bottom - background.top) as f32,
             };
             ui.draw_bgra(dst, self.frame.width, self.frame.height, &composed);
+            // Visual timeline strip at bottom of preview stage showing timed marks + playhead
+            if self.info.seconds > 0.05 {
+                let bar_l = 14.0_f32;
+                let bar_r = (VIEW_W as f32 - 14.0).max(bar_l + 40.0);
+                let bar_b = VIEW_H as f32 - 8.0;
+                let bar_t = bar_b - 6.0;
+                let bar_w = bar_r - bar_l;
+                ui.fill_rounded(
+                    D2D_RECT_F {
+                        left: bar_l,
+                        top: bar_t,
+                        right: bar_r,
+                        bottom: bar_b,
+                    },
+                    3.0,
+                    crate::ui_controls::rgba(255, 255, 255, 0.22),
+                );
+                for mark in &self.marks {
+                    let s0 = (mark.start / self.info.seconds).clamp(0.0, 1.0) as f32;
+                    let s1 = (mark.end / self.info.seconds).clamp(f64::from(s0), 1.0) as f32;
+                    ui.fill_rounded(
+                        D2D_RECT_F {
+                            left: bar_l + s0 * bar_w,
+                            top: bar_t,
+                            right: (bar_l + s1 * bar_w).max(bar_l + s0 * bar_w + 4.0),
+                            bottom: bar_b,
+                        },
+                        3.0,
+                        ui.palette.warning,
+                    );
+                }
+                let head_x = bar_l
+                    + ((self.displayed / self.info.seconds).clamp(0.0, 1.0) as f32) * bar_w;
+                ui.fill_rounded(
+                    D2D_RECT_F {
+                        left: (head_x - 2.0).max(bar_l),
+                        top: bar_t - 3.0,
+                        right: (head_x + 2.0).min(bar_r),
+                        bottom: bar_b + 3.0,
+                    },
+                    2.0,
+                    ui.palette.accent,
+                );
+            }
             ui.stroke_rounded(
                 D2D_RECT_F {
                     left: 0.5,

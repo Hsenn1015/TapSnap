@@ -165,6 +165,20 @@ pub fn prepare() -> Result<Profile, String> {
     profile(&prefs()?)
 }
 
+pub fn current_service() -> String {
+    prefs()
+        .ok()
+        .and_then(|v| v["TranslationService"].as_str().map(str::to_owned))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Google".into())
+}
+
+pub fn prepare_service(service: &str) -> Result<Profile, String> {
+    let mut p = prefs()?;
+    p["TranslationService"] = serde_json::json!(service);
+    profile(&p)
+}
+
 const LANGUAGES: &[&str] = &[
     "auto", "zh-Hans", "zh-Hant", "en", "ja", "ko", "fr", "de", "es",
 ];

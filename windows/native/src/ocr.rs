@@ -169,6 +169,53 @@ fn read_lines(frame: &Frame) -> Result<Vec<Line>, String> {
 #[path = "tesseract.rs"]
 mod tesseract;
 
+#[derive(Clone, Debug)]
+pub struct TextBox {
+    pub text: String,
+    pub bounds: Rect,
+}
+
+pub fn read_text_boxes(frame: &Frame) -> Result<Vec<TextBox>, String> {
+    let lines = read_lines(frame)?;
+    let mut out = Vec::new();
+    for line in lines {
+        if !line.word_bounds.is_empty() && line.word_bounds.len() == line.words.len() {
+            for ((_, _, word), bounds) in line.words.into_iter().zip(line.word_bounds.into_iter()) {
+                let trimmed = word.trim();
+                if !trimmed.is_empty() && bounds.right > bounds.left && bounds.bottom > bounds.top {
+                    out.push(TextBox {
+                        text: trimmed.to_owned(),
+                        bounds,
+                    });
+                }
+            }
+        } else if !line.text.trim().is_empty()
+            && line.bounds.right > line.bounds.left
+            && line.bounds.bottom > line.bounds.top
+        {
+            out.push(TextBox {
+                text: line.text.trim().to_owned(),
+                bounds: line.bounds,
+            });
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_line_boxes(frame: &Frame) -> Result<Vec<TextBox>, String> {
+    let lines = read_lines(frame)?;
+    Ok(lines
+        .into_iter()
+        .filter(|l| {
+            !l.text.trim().is_empty() && l.bounds.right > l.bounds.left && l.bounds.bottom > l.bounds.top
+        })
+        .map(|l| TextBox {
+            text: l.text.trim().to_owned(),
+            bounds: l.bounds,
+        })
+        .collect())
+}
+
 pub fn read_text(frame: &Frame) -> Result<String, String> {
     let text = read_lines(frame)?
         .into_iter()

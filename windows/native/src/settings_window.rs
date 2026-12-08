@@ -39,6 +39,15 @@ const TABS: &[&str] = &[
 ];
 
 const SAVE_FORMATS: &[&str] = &["png", "jpg", "webp", "avif"];
+const BORDER_STYLES: &[&str] = &[
+    "经典蔚蓝",
+    "极光流动",
+    "液态玻璃",
+    "琥珀鎏金",
+    "翡翠青翠",
+    "玫瑰绯红",
+    "高对比",
+];
 const OCR_ENGINES: &[&str] = &["自动", "高精度", "系统 OCR", "Tesseract"];
 const OCR_LANGS: &[(&str, &str)] = &[
     ("", "自动"),
@@ -52,6 +61,7 @@ enum HitAction {
     SelectTab(usize),
     ToggleGeneral(&'static str, bool),
     SetFormat(&'static str),
+    CycleBorderStyle,
     ToggleRecBool(&'static str, bool),
     SetOcrEngine(u64),
     SetOcrLang(&'static str),
@@ -395,6 +405,7 @@ unsafe fn render_general_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, ri
         ("AutoSnapSelection", "智能窗口吸附", "悬停时自动探测窗口与控件边界，单击即选", true),
         ("ShowMagnifier", "框选时显示像素放大镜", "精准取色（C 复制色值，Shift 切换格式）", true),
         ("ShowSelectionSize", "显示选区尺寸徽章", "在选区左上角实时显示物理像素宽高", true),
+        ("PinLiveText", "贴图内直接划选文字", "鼠标移到贴图文字自动切换工字光标，拖选即复制", true),
         ("IncludePinsInScreenshots", "截图包含桌面贴图", "允许把已贴在屏幕上的参考图一并截入", false),
     ];
     let card_h = ui.dp(46.0) * rows.len() as f32;
@@ -441,6 +452,39 @@ unsafe fn render_general_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, ri
     let labels = ["PNG", "JPG", "WebP", "AVIF"];
     draw_segmented(ui, state, seg_r, &labels, sel, |idx| {
         HitAction::SetFormat(SAVE_FORMATS[idx])
+    });
+
+    y += ui.dp(74.0);
+    let style_card = rect_f(left, y, right, y + ui.dp(56.0));
+    ui.draw_card(style_card, 10.0);
+    ui.draw_text(
+        "选区边框风格（7 套）",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(220.0), y + ui.dp(56.0)),
+        13.0,
+        1,
+        Align::Left,
+        ui.palette.text,
+        false,
+    );
+    let style_idx = (state.general["SelectionBorderStyle"].as_u64().unwrap_or(0) as usize)
+        % BORDER_STYLES.len();
+    let style_btn = rect_f(
+        right - ui.dp(156.0),
+        y + ui.dp(11.0),
+        right - ui.dp(16.0),
+        y + ui.dp(45.0),
+    );
+    ui.draw_button(
+        style_btn,
+        &format!("{} ▸", BORDER_STYLES[style_idx]),
+        ButtonTone::Secondary,
+        state.is_hovered(style_btn),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: style_btn,
+        action: HitAction::CycleBorderStyle,
+        disabled: false,
     });
 }
 
@@ -832,6 +876,13 @@ unsafe fn execute(hwnd: HWND, state: &mut State, action: HitAction) {
         HitAction::SetFormat(fmt) => floating::update_settings(|m| {
             m.insert("SaveFormat".to_owned(), Value::from(fmt));
         }),
+        HitAction::CycleBorderStyle => {
+            let next = (state.general["SelectionBorderStyle"].as_u64().unwrap_or(0) + 1)
+                % (BORDER_STYLES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("SelectionBorderStyle".to_owned(), Value::from(next));
+            })
+        }
         HitAction::ToggleRecord60Fps => {
             let next = if state.general["RecordFrameRate"].as_u64() == Some(60) {
                 30

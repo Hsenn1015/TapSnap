@@ -1,4 +1,5 @@
 use crate::capture::{copy_image, copy_unicode, read_image, save_image, save_image_to_path};
+use crate::ocr::TextBox;
 use crate::pixels::Frame;
 use serde_json::{json, Value};
 use std::cell::RefCell;
@@ -6,12 +7,14 @@ use std::fs;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -29,12 +32,118 @@ pub fn groups(owner: HWND) -> Result<(), String> {
 }
 
 const READ_IMAGE_TEXT: usize = 11;
+const WM_LIVE_TEXT_READY: u32 = WM_APP + 21;
+const TOAST_TIMER: usize = 2;
+
+struct LiveText {
+    enabled: bool,
+    scanning: bool,
+    scanned: bool,
+    boxes: Vec<TextBox>,
+    pending: Arc<Mutex<Option<Vec<TextBox>>>>,
+    drag_anchor: Option<POINT>,
+    drag_current: Option<POINT>,
+    selected: Vec<usize>,
+    toast: Option<(String, Instant)>,
+}
+
+impl LiveText {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            scanning: false,
+            scanned: false,
+            boxes: Vec::new(),
+            pending: Arc::new(Mutex::new(None)),
+            drag_anchor: None,
+            drag_current: None,
+            selected: Vec::new(),
+            toast: None,
+        }
+    }
+
+    fn selected_text(&self) -> String {
+        if self.selected.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut prev_cy: Option<i32> = None;
+        let mut prev_h = 16;
+        let mut prev_ascii = false;
+        for &idx in &self.selected {
+            let Some(tb) = self.boxes.get(idx) else {
+                continue;
+            };
+            let cy = (tb.bounds.top + tb.bounds.bottom) / 2;
+            let h = (tb.bounds.bottom - tb.bounds.top).max(10);
+            let starts_ascii = tb
+                .text
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+            if let Some(pcy) = prev_cy {
+                let threshold = ((prev_h + h) / 2).max(10) * 6 / 10;
+                if (cy - pcy).abs() > threshold {
+                    out.push_str("\r\n");
+                } else if prev_ascii && starts_ascii {
+                    out.push(' ');
+                }
+            }
+            out.push_str(&tb.text);
+            prev_cy = Some(cy);
+            prev_h = h;
+            prev_ascii = tb
+                .text
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+        }
+        out
+    }
+
+    fn update_selection(&mut self) {
+        self.selected.clear();
+        let (Some(a), Some(b)) = (self.drag_anchor, self.drag_current) else {
+            return;
+        };
+        let min_x = a.x.min(b.x);
+        let max_x = a.x.max(b.x);
+        let min_y = a.y.min(b.y);
+        let max_y = a.y.max(b.y);
+        for (i, tb) in self.boxes.iter().enumerate() {
+            let r = tb.bounds;
+            if r.right >= min_x && r.left <= max_x && r.bottom >= min_y && r.top <= max_y {
+                self.selected.push(i);
+            }
+        }
+    }
+
+    fn hit_text(&self, img_pt: POINT) -> bool {
+        self.boxes.iter().any(|tb| {
+            let r = tb.bounds;
+            img_pt.x >= r.left - 4
+                && img_pt.x <= r.right + 4
+                && img_pt.y >= r.top - 4
+                && img_pt.y <= r.bottom + 4
+        })
+    }
+}
+
+fn pin_live_text_enabled() -> bool {
+    crate::settings::directory()
+        .ok()
+        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["PinLiveText"].as_bool())
+        .unwrap_or(true)
+}
 
 struct Pin {
     frame: RefCell<Rc<Frame>>,
     id: String,
     source_text: Option<String>,
     double_click_close: bool,
+    live_text: RefCell<LiveText>,
 }
 
 thread_local! { static OPEN: RefCell<Vec<(String, HWND)>> = const { RefCell::new(Vec::new()) }; }
@@ -140,6 +249,7 @@ fn open_saved(frame: Frame, row: &Value, data: &Value) -> Result<HWND, String> {
         id,
         source_text: row["SourceText"].as_str().map(str::to_owned),
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false,
+        live_text: RefCell::new(LiveText::new(pin_live_text_enabled())),
     };
     let hwnd = create(pin, row, true, false)?;
     if !store::hidden(data, row) {
@@ -201,6 +311,7 @@ fn show_new(frame: &Frame, source_text: Option<String>, at_selection: bool) -> R
         id: id.clone(),
         source_text,
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false,
+        live_text: RefCell::new(LiveText::new(pin_live_text_enabled())),
     };
     let hwnd = create(pin, &row, false, at_selection)?;
     unsafe {
@@ -375,12 +486,119 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         WM_COMMAND if w & 0xffff == READ_IMAGE_TEXT => {
             report(hwnd, crate::desktop::read_image_text((*frame).clone()));
         }
-        WM_PAINT => paint(hwnd, &frame),
+        WM_LIVE_TEXT_READY => {
+            let mut lt = pin.live_text.borrow_mut();
+            lt.scanning = false;
+            lt.scanned = true;
+            let ready = lt.pending.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(boxes) = ready {
+                lt.boxes = boxes;
+            }
+        }
+        WM_PAINT => paint(hwnd, &frame, &pin),
         WM_ERASEBKGND => return 1,
-        WM_NCHITTEST => return HTCAPTION as LRESULT,
+        WM_NCHITTEST => {
+            maybe_start_live_text(hwnd, &pin, &frame);
+            let mut pt = POINT {
+                x: (l & 0xffff) as i16 as i32,
+                y: ((l >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let img_pt = client_to_image(hwnd, pt, &frame);
+            let lt = pin.live_text.borrow();
+            if lt.enabled && (lt.drag_anchor.is_some() || lt.hit_text(img_pt)) {
+                return HTCLIENT as LRESULT;
+            }
+            return HTCAPTION as LRESULT;
+        }
+        WM_SETCURSOR => {
+            let hit_code = (l & 0xffff) as i16 as u32;
+            if hit_code == HTCLIENT {
+                let lt = pin.live_text.borrow();
+                if lt.enabled && (!lt.boxes.is_empty() || lt.drag_anchor.is_some()) {
+                    SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+                    return 1;
+                }
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_LBUTTONDOWN => {
+            let pt = POINT {
+                x: (l & 0xffff) as i16 as i32,
+                y: ((l >> 16) & 0xffff) as i16 as i32,
+            };
+            let img_pt = client_to_image(hwnd, pt, &frame);
+            let mut lt = pin.live_text.borrow_mut();
+            if lt.enabled && lt.hit_text(img_pt) {
+                lt.drag_anchor = Some(img_pt);
+                lt.drag_current = Some(img_pt);
+                lt.update_selection();
+                drop(lt);
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            if !lt.selected.is_empty() {
+                lt.selected.clear();
+                drop(lt);
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_MOUSEMOVE => {
+            let mut lt = pin.live_text.borrow_mut();
+            if lt.drag_anchor.is_some() {
+                let pt = POINT {
+                    x: (l & 0xffff) as i16 as i32,
+                    y: ((l >> 16) & 0xffff) as i16 as i32,
+                };
+                lt.drag_current = Some(client_to_image(hwnd, pt, &frame));
+                lt.update_selection();
+                drop(lt);
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+        }
+        WM_LBUTTONUP => {
+            let copied = {
+                let mut lt = pin.live_text.borrow_mut();
+                if lt.drag_anchor.take().is_some() {
+                    let pt = POINT {
+                        x: (l & 0xffff) as i16 as i32,
+                        y: ((l >> 16) & 0xffff) as i16 as i32,
+                    };
+                    lt.drag_current = Some(client_to_image(hwnd, pt, &frame));
+                    lt.update_selection();
+                    lt.drag_current = None;
+                    let text = lt.selected_text();
+                    Some(text)
+                } else {
+                    None
+                }
+            };
+            if let Some(text) = copied {
+                ReleaseCapture();
+                if !text.is_empty() && copy_unicode(&text, hwnd).is_ok() {
+                    let count = text.chars().filter(|c| !c.is_whitespace()).count();
+                    pin.live_text.borrow_mut().toast = Some((
+                        format!("已复制 {count} 字"),
+                        Instant::now() + Duration::from_millis(1600),
+                    ));
+                    SetTimer(hwnd, TOAST_TIMER, 1650, None);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+        }
         WM_NCRBUTTONUP | WM_CONTEXTMENU => menu(hwnd, l, &pin),
         WM_NCLBUTTONDBLCLK if pin.double_click_close => {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
+        }
+        WM_TIMER if w == TOAST_TIMER => {
+            KillTimer(hwnd, TOAST_TIMER);
+            let mut lt = pin.live_text.borrow_mut();
+            lt.toast = None;
+            drop(lt);
+            InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSEWHEEL => {
             let delta = ((w >> 16) as i16) as f64;
@@ -451,10 +669,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
         }
         WM_KEYDOWN if matches!(w as u16, VK_ESCAPE | VK_DELETE | VK_BACK) => {
+            if w as u16 == VK_ESCAPE {
+                let had_sel = !pin.live_text.borrow().selected.is_empty();
+                if had_sel {
+                    pin.live_text.borrow_mut().selected.clear();
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
+            }
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         WM_KEYDOWN if w == b'C' as usize && GetKeyState(VK_CONTROL as i32) < 0 => {
-            if let Some(text) = pin.source_text.as_deref() {
+            let live_sel = pin.live_text.borrow().selected_text();
+            if !live_sel.is_empty() {
+                report(hwnd, copy_unicode(&live_sel, hwnd));
+            } else if let Some(text) = pin.source_text.as_deref() {
                 report(hwnd, copy_unicode(text, hwnd));
             } else {
                 report(hwnd, copy_image(&frame, hwnd));
@@ -502,7 +731,49 @@ unsafe fn remember_bounds(hwnd: HWND, row: &mut Value) {
     row["Height"] = json!((r.bottom - r.top) as f64 / scale);
 }
 
-unsafe fn paint(hwnd: HWND, frame: &Frame) {
+unsafe fn client_to_image(hwnd: HWND, pt: POINT, frame: &Frame) -> POINT {
+    let mut area: RECT = zeroed();
+    if GetClientRect(hwnd, &mut area) == 0 || area.right <= 0 || area.bottom <= 0 {
+        return pt;
+    }
+    POINT {
+        x: ((i64::from(pt.x) * i64::from(frame.width)) / i64::from(area.right)) as i32,
+        y: ((i64::from(pt.y) * i64::from(frame.height)) / i64::from(area.bottom)) as i32,
+    }
+}
+
+unsafe fn maybe_start_live_text(hwnd: HWND, pin: &Pin, frame: &Rc<Frame>) {
+    if pin.source_text.is_some() {
+        return;
+    }
+    let mut lt = pin.live_text.borrow_mut();
+    if !lt.enabled || lt.scanning || lt.scanned {
+        return;
+    }
+    // Skip tiny synthetic fixtures / icons (< 48px)
+    if frame.width < 48 || frame.height < 24 {
+        lt.scanned = true;
+        return;
+    }
+    lt.scanning = true;
+    let pending = Arc::clone(&lt.pending);
+    let cloned = (**frame).clone();
+    let target_hwnd = hwnd as usize;
+    let _ = std::thread::Builder::new()
+        .name("tapsnap-pin-livetext".into())
+        .spawn(move || {
+            let boxes = crate::ocr::read_text_boxes(&cloned).unwrap_or_default();
+            if let Ok(mut guard) = pending.lock() {
+                *guard = Some(boxes);
+            }
+            let h = target_hwnd as HWND;
+            if IsWindow(h) != 0 {
+                PostMessageW(h, WM_LIVE_TEXT_READY, 0, 0);
+            }
+        });
+}
+
+unsafe fn paint(hwnd: HWND, frame: &Frame, pin: &Pin) {
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
     let mut area: RECT = zeroed();
@@ -532,6 +803,37 @@ unsafe fn paint(hwnd: HWND, frame: &Frame) {
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+        }
+        let lt = pin.live_text.borrow();
+        if !lt.selected.is_empty() && frame.width > 0 && frame.height > 0 {
+            let sx = f64::from(area.right) / f64::from(frame.width);
+            let sy = f64::from(area.bottom) / f64::from(frame.height);
+            let rects: Vec<RECT> = lt
+                .selected
+                .iter()
+                .filter_map(|&idx| lt.boxes.get(idx))
+                .map(|tb| RECT {
+                    left: (f64::from(tb.bounds.left) * sx).floor() as i32,
+                    top: (f64::from(tb.bounds.top) * sy).floor() as i32,
+                    right: (f64::from(tb.bounds.right) * sx).ceil() as i32,
+                    bottom: (f64::from(tb.bounds.bottom) * sy).ceil() as i32,
+                })
+                .collect();
+            crate::ui_d2d::draw_highlight_rects(dc, area, &rects);
+        }
+        if let Some((ref label, until)) = lt.toast {
+            if Instant::now() < until {
+                let d = GetDpiForWindow(hwnd).max(96);
+                let pw = (112 * d / 96) as i32;
+                let ph = (28 * d / 96) as i32;
+                let pill = RECT {
+                    left: ((area.right - pw) / 2).max(4),
+                    top: (area.bottom - ph - 10).max(4),
+                    right: (((area.right - pw) / 2).max(4) + pw).min(area.right - 4),
+                    bottom: (area.bottom - 10).min(area.bottom - 4),
+                };
+                crate::ui_d2d::draw_pill(dc, area, pill, label, d, true);
+            }
         }
     }
     EndPaint(hwnd, &ps);

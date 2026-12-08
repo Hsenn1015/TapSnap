@@ -195,6 +195,7 @@ struct Session {
     polygon: Vec<POINT>,
     hover: Option<POINT>,
     toolbar_hover: Option<Action>,
+    border_style: u8,
     undo: Vec<Edit>,
     undone: Vec<Edit>,
     style: Style,
@@ -480,6 +481,10 @@ unsafe fn open_with(
         polygon: Vec::new(),
         hover: None,
         toolbar_hover: None,
+        border_style: super::floating::config()
+            .ok()
+            .and_then(|v| v["SelectionBorderStyle"].as_u64())
+            .unwrap_or(0) as u8,
         tool: Tool::Select,
         busy: false,
         edit: None,
@@ -1478,6 +1483,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
                 r,
                 s.dpi,
                 preview.is_none() && s.anchor.is_none(),
+                s.border_style,
             );
         if !drawn_d2d {
             let border = CreateSolidBrush(0x00ff840a);
@@ -1891,13 +1897,15 @@ unsafe fn action(window: HWND, selected: Action) {
                         }
                     }
                     (Action::Pin, Output::Image(frame)) => crate::pin::show(&frame).map(|()| true),
+                    (Action::Translation, Output::Image(frame)) => {
+                        super::quick_translate::show(frame).map(|()| true)
+                    }
                     (
                         Action::QuickOcr
                         | Action::Ocr
                         | Action::Table
                         | Action::Barcodes
-                        | Action::Formula
-                        | Action::Translation,
+                        | Action::Formula,
                         Output::Image(frame),
                     ) => {
                         use super::text_reader::{start, Task};
@@ -1907,7 +1915,6 @@ unsafe fn action(window: HWND, selected: Action) {
                             Action::Table => Task::Table,
                             Action::Barcodes => Task::Barcode,
                             Action::Formula => Task::Formula,
-                            Action::Translation => Task::Translation,
                             _ => unreachable!(),
                         };
                         start(task, frame).map(|()| true)
@@ -2413,6 +2420,7 @@ mod tests {
             polygon: Vec::new(),
             hover: None,
             toolbar_hover: None,
+            border_style: 0,
             busy: false,
             edit: None,
             mode: Mode::Capture,

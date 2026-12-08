@@ -37,6 +37,8 @@ mod overlay;
 mod presets;
 #[path = "privacy_options.rs"]
 mod privacy_options;
+#[path = "quick_translate.rs"]
+mod quick_translate;
 #[path = "recognition_menu.rs"]
 mod recognition_menu;
 #[path = "settings_window.rs"]

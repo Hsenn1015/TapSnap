@@ -1,11 +1,13 @@
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED};
+use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetKeyState, SetFocus, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_RETURN,
+    EnableWindow, GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_DELETE,
+    VK_ESCAPE, VK_RETURN,
 };
 
 const QUERY: usize = 41;
@@ -33,6 +35,9 @@ struct View {
     rows: RefCell<Vec<Row>>,
     preview: RefCell<Option<Rc<Frame>>>,
     miniatures: RefCell<HashMap<String, Rc<Frame>>>,
+    zoom: Cell<f64>,
+    pan: Cell<(f64, f64)>,
+    drag: Cell<Option<(POINT, (f64, f64))>>,
 }
 
 fn class(gallery: bool) -> Vec<u16> {
@@ -68,6 +73,7 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
     load(&folder).map_err(|e| e.to_string())?;
     let instance = GetModuleHandleW(null());
     let wc = WNDCLASSW {
+        style: CS_DBLCLKS,
         lpfnWndProc: Some(proc),
         hInstance: instance,
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
@@ -89,6 +95,9 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
         rows: RefCell::new(Vec::new()),
         preview: RefCell::new(None),
         miniatures: RefCell::new(HashMap::new()),
+        zoom: Cell::new(1.0),
+        pan: Cell::new((0.0, 0.0)),
+        drag: Cell::new(None),
     });
     let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 790, 515);
     if gallery {
@@ -377,13 +386,16 @@ unsafe fn preview(hwnd: HWND, view: &View) -> Result<(), String> {
     }
     let text = GetDlgItem(hwnd, TEXT as i32);
     *view.preview.borrow_mut() = None;
+    view.zoom.set(1.0);
+    view.pan.set((0.0, 0.0));
+    view.drag.set(None);
     let mut label = entry
         .as_ref()
         .and_then(|r| r["Text"].as_str())
         .unwrap_or("暂无匹配的记录")
         .to_owned();
     if let Some(name) = image {
-        match crate::capture::thumbnail(&view.folder.join(name), 800) {
+        match crate::capture::thumbnail(&view.folder.join(name), 1600) {
             Ok(frame) => *view.preview.borrow_mut() = Some(Rc::new(frame)),
             Err(e) => label = e,
         }
@@ -467,6 +479,107 @@ unsafe fn action(hwnd: HWND, view: &View, cmd: usize) -> Result<(), String> {
         _ => {}
     }
     Ok(())
+}
+
+unsafe fn preview_rect(hwnd: HWND) -> RECT {
+    let mut r: RECT = zeroed();
+    GetClientRect(hwnd, &mut r);
+    r.left = (r.right / 2).clamp(100, 390) + 3;
+    r.top = 43;
+    r.right -= 11;
+    r.bottom -= 48;
+    r
+}
+
+fn pt_in_rect(r: RECT, p: POINT) -> bool {
+    p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom
+}
+
+unsafe fn draw_zoomed(hwnd: HWND, dc: HDC, f: &Frame, r: RECT, view: &View) {
+    let stage_w = (r.right - r.left).max(1);
+    let stage_h = (r.bottom - r.top).max(1);
+    let fit = (f64::from(stage_w - 16).max(1.0) / f64::from(f.width))
+        .min(f64::from(stage_h - 16).max(1.0) / f64::from(f.height))
+        .min(1.0);
+    let zoom = view.zoom.get().clamp(0.5, 10.0);
+    let scale = fit * zoom;
+    let w = (f64::from(f.width) * scale).round().max(1.0) as i32;
+    let h = (f64::from(f.height) * scale).round().max(1.0) as i32;
+    let (px, py) = view.pan.get();
+    let dst = RECT {
+        left: r.left + (stage_w - w) / 2 + px.round() as i32,
+        top: r.top + (stage_h - h) / 2 + py.round() as i32,
+        right: r.left + (stage_w - w) / 2 + px.round() as i32 + w,
+        bottom: r.top + (stage_h - h) / 2 + py.round() as i32 + h,
+    };
+    let dpi = GetDpiForWindow(hwnd).max(96);
+    let drawn_stage = crate::ui_controls::paint_d2d(dc, r, dpi, |ui| {
+        use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+        let p = ui.palette;
+        ui.fill_rect(
+            D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: stage_w as f32,
+                bottom: stage_h as f32,
+            },
+            p.canvas,
+        );
+        ui.draw_card(
+            D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: stage_w as f32,
+                bottom: stage_h as f32,
+            },
+            10.0,
+        );
+    });
+    if !drawn_stage {
+        crate::ui_controls::erase_canvas(dc, r);
+    }
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, r.left + 2, r.top + 2, r.right - 2, r.bottom - 2);
+    if !crate::ui_d2d::draw_bgra_frame(dc, dst, f.width, f.height, &f.bgra) {
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = f.width as i32;
+        info.bmiHeader.biHeight = -(f.height as i32);
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        SetStretchBltMode(dc, HALFTONE);
+        StretchDIBits(
+            dc,
+            dst.left,
+            dst.top,
+            w,
+            h,
+            0,
+            0,
+            f.width as i32,
+            f.height as i32,
+            f.bgra.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+    RestoreDC(dc, saved);
+    let pct = (zoom * 100.0).round() as i32;
+    let badge_text = if (zoom - 1.0).abs() > 0.01 {
+        format!("{pct}% · 双击复位")
+    } else {
+        format!("{}×{} · {pct}%", f.width, f.height)
+    };
+    let bw = ((badge_text.chars().count() as i32 * 8 + 20) * dpi as i32 / 96).clamp(88, stage_w - 16);
+    let bh = (24 * dpi / 96) as i32;
+    let badge = RECT {
+        left: (r.right - bw - 10).max(r.left + 6),
+        top: (r.bottom - bh - 10).max(r.top + 6),
+        right: r.right - 10,
+        bottom: r.bottom - 10,
+    };
+    crate::ui_d2d::draw_pill(dc, r, badge, &badge_text, dpi, (zoom - 1.0).abs() > 0.01);
 }
 
 unsafe fn draw(dc: HDC, f: &Frame, r: RECT) {
@@ -558,17 +671,87 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 Ok(())
             }
         }
+        WM_MOUSEWHEEL if !view.gallery && view.preview.borrow().is_some() => {
+            let mut pt = POINT {
+                x: (l & 0xffff) as i16 as i32,
+                y: ((l >> 16) & 0xffff) as i16 as i32,
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let pr = preview_rect(hwnd);
+            if pt_in_rect(pr, pt) {
+                let steps = ((w >> 16) as i16) as f64 / 120.0;
+                let old_zoom = view.zoom.get();
+                let next_zoom = (old_zoom * 1.15_f64.powf(steps)).clamp(0.5, 10.0);
+                let ratio = next_zoom / old_zoom;
+                let cx = f64::from(pr.left + pr.right) * 0.5;
+                let cy = f64::from(pr.top + pr.bottom) * 0.5;
+                let (ox, oy) = view.pan.get();
+                let dx = f64::from(pt.x) - cx;
+                let dy = f64::from(pt.y) - cy;
+                view.zoom.set(next_zoom);
+                if (next_zoom - 1.0).abs() < 0.02 {
+                    view.zoom.set(1.0);
+                    view.pan.set((0.0, 0.0));
+                } else {
+                    view.pan
+                        .set((dx - (dx - ox) * ratio, dy - (dy - oy) * ratio));
+                }
+                InvalidateRect(hwnd, &pr, 0);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_LBUTTONDOWN if !view.gallery && view.preview.borrow().is_some() => {
+            let pt = POINT {
+                x: (l & 0xffff) as i16 as i32,
+                y: ((l >> 16) & 0xffff) as i16 as i32,
+            };
+            if pt_in_rect(preview_rect(hwnd), pt) {
+                view.drag.set(Some((pt, view.pan.get())));
+                SetCapture(hwnd);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
+        WM_MOUSEMOVE if view.drag.get().is_some() => {
+            if let Some((start, base)) = view.drag.get() {
+                let pt = POINT {
+                    x: (l & 0xffff) as i16 as i32,
+                    y: ((l >> 16) & 0xffff) as i16 as i32,
+                };
+                view.pan
+                    .set((base.0 + f64::from(pt.x - start.x), base.1 + f64::from(pt.y - start.y)));
+                let pr = preview_rect(hwnd);
+                InvalidateRect(hwnd, &pr, 0);
+                return 0;
+            }
+            Ok(())
+        }
+        WM_LBUTTONUP if view.drag.get().is_some() => {
+            view.drag.set(None);
+            ReleaseCapture();
+            Ok(())
+        }
+        WM_LBUTTONDBLCLK if !view.gallery && view.preview.borrow().is_some() => {
+            let pt = POINT {
+                x: (l & 0xffff) as i16 as i32,
+                y: ((l >> 16) & 0xffff) as i16 as i32,
+            };
+            let pr = preview_rect(hwnd);
+            if pt_in_rect(pr, pt) {
+                view.zoom.set(1.0);
+                view.pan.set((0.0, 0.0));
+                InvalidateRect(hwnd, &pr, 0);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
             if let Some(frame) = view.preview.borrow().as_deref() {
-                let mut r: RECT = zeroed();
-                GetClientRect(hwnd, &mut r);
-                r.left = (r.right / 2).clamp(100, 390) + 3;
-                r.top = 43;
-                r.right -= 11;
-                r.bottom -= 48;
-                draw(dc, frame, r);
+                let r = preview_rect(hwnd);
+                draw_zoomed(hwnd, dc, frame, r, &view);
             }
             EndPaint(hwnd, &ps);
             Ok(())
@@ -581,15 +764,46 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let item = &*(l as *const DRAWITEMSTRUCT);
             let r = item.rcItem;
             let selected = item.itemState & ODS_SELECTED != 0;
-            FillRect(
-                item.hDC,
-                &r,
-                GetSysColorBrush(if selected {
-                    COLOR_HIGHLIGHT
-                } else {
-                    COLOR_WINDOW
-                }),
-            );
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let painted_card = crate::ui_controls::paint_d2d(item.hDC, r, dpi, |ui| {
+                use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+                let p = ui.palette;
+                let w_f = (r.right - r.left).max(1) as f32;
+                let h_f = (r.bottom - r.top).max(1) as f32;
+                ui.fill_rect(
+                    D2D_RECT_F {
+                        left: 0.0,
+                        top: 0.0,
+                        right: w_f,
+                        bottom: h_f,
+                    },
+                    p.canvas,
+                );
+                let card = D2D_RECT_F {
+                    left: 3.0,
+                    top: 2.0,
+                    right: (w_f - 3.0).max(4.0),
+                    bottom: (h_f - 2.0).max(4.0),
+                };
+                ui.fill_rounded(card, 9.0, if selected { p.card_hover } else { p.card });
+                ui.stroke_rounded(
+                    card,
+                    9.0,
+                    if selected { p.accent } else { p.card_border },
+                    if selected { 1.8 } else { 1.0 },
+                );
+            });
+            if !painted_card {
+                FillRect(
+                    item.hDC,
+                    &r,
+                    GetSysColorBrush(if selected {
+                        COLOR_HIGHLIGHT
+                    } else {
+                        COLOR_WINDOW
+                    }),
+                );
+            }
             if let Some((filename, label)) = view
                 .rows
                 .borrow()
@@ -617,20 +831,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 }
                 let mut label = wide(&label);
                 let mut text = RECT {
-                    left: r.left + 5,
-                    top: r.bottom - 23,
-                    right: r.right - 5,
-                    bottom: r.bottom - 2,
+                    left: r.left + 8,
+                    top: r.bottom - 22,
+                    right: r.right - 8,
+                    bottom: r.bottom - 3,
                 };
+                let palette = crate::ui_controls::Palette::current();
                 SetBkMode(item.hDC, TRANSPARENT as i32);
-                SetTextColor(
-                    item.hDC,
-                    GetSysColor(if selected {
-                        COLOR_HIGHLIGHTTEXT
-                    } else {
-                        COLOR_WINDOWTEXT
-                    }),
-                );
+                SetTextColor(item.hDC, palette.text_cref);
                 DrawTextW(
                     item.hDC,
                     label.as_mut_ptr(),

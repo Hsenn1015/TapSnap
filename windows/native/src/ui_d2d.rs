@@ -651,31 +651,40 @@ pub unsafe fn draw_vector_mark(
     .unwrap_or(false)
 }
 
-/// Draws the polished selection border (electric-blue accent frame + subtle outer shadow + 8 handles).
+/// Draws the polished selection border with 7 configurable themes + outer halo + 8 handles.
 pub unsafe fn draw_selection_border(
     dc: SysHdc,
     canvas: SysRect,
     r: SysRect,
     dpi: u32,
     show_handles: bool,
+    style: u8,
 ) -> bool {
     let scale = dpi.max(96) as f32 / 96.0;
     let pad = (10.0 * scale).ceil() as i32;
     let clip = intersect_rect(canvas, expand_rect(r, pad));
+    let (halo_color, primary_color, handle_fill) = match style % 7 {
+        1 => (rgba(147, 51, 234, 0.55), rgba(34, 211, 238, 0.98), rgba(240, 253, 255, 1.0)), // 极光流动
+        2 => (rgba(0, 0, 0, 0.42), rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.95)),     // 液态玻璃
+        3 => (rgba(0, 0, 0, 0.42), rgba(255, 159, 10, 0.98), rgba(255, 250, 240, 1.0)),       // 琥珀鎏金
+        4 => (rgba(0, 0, 0, 0.40), rgba(48, 209, 88, 0.98), rgba(244, 255, 248, 1.0)),        // 翡翠青翠
+        5 => (rgba(0, 0, 0, 0.42), rgba(255, 55, 95, 0.98), rgba(255, 245, 248, 1.0)),        // 玫瑰绯红
+        6 => (rgba(0, 0, 0, 0.88), rgba(255, 214, 10, 1.0), rgba(20, 20, 20, 1.0)),           // 高对比黑黄
+        _ => (rgba(0, 0, 0, 0.38), rgba(10, 132, 255, 0.96), rgba(255, 255, 255, 1.0)),       // 经典蔚蓝
+    };
     with_d2d(dc, clip, |_ctx, rt| {
         let rf = rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
-        // Subtle dark outer halo for contrast on bright white pages.
-        if let Ok(halo) = rt.CreateSolidColorBrush(&rgba(0, 0, 0, 0.38), None) {
-            let outer = rect_f(rf.left - 1.5, rf.top - 1.5, rf.right + 1.5, rf.bottom + 1.5);
-            rt.DrawRectangle(&outer, &halo, 2.0, None);
+        // Subtle outer halo/glow for contrast on both bright and dark pages.
+        if let Ok(halo) = rt.CreateSolidColorBrush(&halo_color, None) {
+            let outer = rect_f(rf.left - 1.8, rf.top - 1.8, rf.right + 1.8, rf.bottom + 1.8);
+            rt.DrawRectangle(&outer, &halo, if style % 7 == 1 { 3.0 } else { 2.2 }, None);
         }
-        // Crisp macOS/Win11 accent blue selection border.
-        if let Ok(accent) = rt.CreateSolidColorBrush(&rgba(10, 132, 255, 0.96), None) {
+        if let Ok(accent) = rt.CreateSolidColorBrush(&primary_color, None) {
             let inner = rect_f(rf.left - 0.5, rf.top - 0.5, rf.right + 0.5, rf.bottom + 0.5);
             rt.DrawRectangle(&inner, &accent, (1.8 * scale).max(1.5), None);
 
             if show_handles && (r.right - r.left) >= 24 && (r.bottom - r.top) >= 24 {
-                if let Ok(white) = rt.CreateSolidColorBrush(&rgba(255, 255, 255, 1.0), None) {
+                if let Ok(white) = rt.CreateSolidColorBrush(&handle_fill, None) {
                     let hr = (3.6 * scale).max(3.0);
                     let mx = (rf.left + rf.right) * 0.5;
                     let my = (rf.top + rf.bottom) * 0.5;
@@ -916,6 +925,53 @@ pub unsafe fn draw_capsule_toolbar(
                 windows::Win32::Graphics::Direct2D::D2D1_DRAW_TEXT_OPTIONS_NONE,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
+        }
+    })
+    .is_some()
+}
+
+/// Draws rounded translucent Live Text selection highlights over a GDI DC.
+pub unsafe fn draw_highlight_rects(dc: SysHdc, canvas: SysRect, rects: &[SysRect]) -> bool {
+    if rects.is_empty() {
+        return true;
+    }
+    let mut min_l = i32::MAX;
+    let mut min_t = i32::MAX;
+    let mut max_r = i32::MIN;
+    let mut max_b = i32::MIN;
+    for r in rects {
+        min_l = min_l.min(r.left);
+        min_t = min_t.min(r.top);
+        max_r = max_r.max(r.right);
+        max_b = max_b.max(r.bottom);
+    }
+    let clip = intersect_rect(
+        canvas,
+        expand_rect(
+            SysRect {
+                left: min_l,
+                top: min_t,
+                right: max_r,
+                bottom: max_b,
+            },
+            4,
+        ),
+    );
+    with_d2d(dc, clip, |_ctx, rt| {
+        let Ok(fill) = rt.CreateSolidColorBrush(&rgba(10, 132, 255, 0.34), None) else {
+            return;
+        };
+        let Ok(stroke) = rt.CreateSolidColorBrush(&rgba(10, 132, 255, 0.78), None) else {
+            return;
+        };
+        for r in rects {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect_f(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            rt.FillRoundedRectangle(&rr, &fill);
+            rt.DrawRoundedRectangle(&rr, &stroke, 1.0, None);
         }
     })
     .is_some()
