@@ -15,12 +15,12 @@ using SkiaSharp;
 
 namespace TapSnap.Windows;
 
-internal sealed record RapidOcrModelStatus(bool Ready, bool IsBundled, string Summary);
+internal sealed record RapidOcrModelStatus(bool Ready, bool IsBundled, string Summary, bool IsServer = false);
 
 internal static class RapidOcrService
 {
-    private const int SinglePassMaxSide = 2000;
-    private const int TileSize = 1700;
+    private const int SinglePassMaxSide = 2200;
+    private const int TileSize = 1800;
     private static readonly TimeSpan IdleUnloadDelay = TimeSpan.FromMinutes(5);
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly HttpClient Downloader = new() { Timeout = TimeSpan.FromMinutes(5) };
@@ -39,9 +39,81 @@ internal static class RapidOcrService
         var resolved = RapidOcrModelCatalog.Resolve("", UserModelsDirectory, BundledModelsDirectory);
         if (resolved is null)
             return new RapidOcrModelStatus(false, false, "未安装中文模型（将自动回退系统 OCR）");
+        if (resolved.IsServer)
+            return new RapidOcrModelStatus(true, resolved.IsBundled, "已就绪（PP-OCRv5 Server 极致精度模型）", IsServer: true);
         return resolved.IsBundled
             ? new RapidOcrModelStatus(true, true, "已就绪（内置 PP-OCRv5 中英高精度模型）")
             : new RapidOcrModelStatus(true, false, "已就绪（本机已下载 PP-OCRv5 中英高精度模型）");
+    }
+
+    internal static async Task DownloadServerModelsAsync(IProgress<(string FileName, double Fraction)>? progress,
+        CancellationToken cancellationToken)
+    {
+        Directory.CreateDirectory(UserModelsDirectory);
+        var entries = RapidOcrModelCatalog.ServerModels;
+        for (int index = 0; index < entries.Length; index++)
+        {
+            var (name, url) = entries[index];
+            cancellationToken.ThrowIfCancellationRequested();
+            string target = Path.Combine(UserModelsDirectory, name);
+            if (File.Exists(target) && new FileInfo(target).Length > 1024 * 1024)
+            {
+                progress?.Report((name, (index + 1d) / entries.Length));
+                continue;
+            }
+
+            string temp = $"{target}.{Guid.NewGuid():N}.download";
+            try
+            {
+                using var response = await Downloader.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken)
+                    .ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                long? totalBytes = response.Content.Headers.ContentLength;
+                await using var input = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
+                await using var output = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None, 65536, useAsync: true);
+                var buffer = new byte[65536];
+                long downloaded = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
+                {
+                    await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
+                    downloaded += read;
+                    if (totalBytes is > 0)
+                    {
+                        double fileFraction = Math.Clamp((double)downloaded / totalBytes.Value, 0, 1);
+                        progress?.Report((name, (index + fileFraction) / entries.Length));
+                    }
+                }
+                await output.FlushAsync(cancellationToken).ConfigureAwait(false);
+                output.Close();
+                File.Move(temp, target, overwrite: true);
+                progress?.Report((name, (index + 1d) / entries.Length));
+            }
+            finally
+            {
+                if (File.Exists(temp))
+                {
+                    try { File.Delete(temp); }
+                    catch (IOException) { }
+                }
+            }
+        }
+
+        Release();
+    }
+
+    internal static void RemoveServerModels()
+    {
+        Release();
+        foreach (var (name, _) in RapidOcrModelCatalog.ServerModels)
+        {
+            string target = Path.Combine(UserModelsDirectory, name);
+            if (File.Exists(target))
+            {
+                try { File.Delete(target); }
+                catch (IOException) { }
+            }
+        }
     }
 
     internal static RapidOcrResolvedModels? ResolveModels(string language) =>
@@ -198,9 +270,10 @@ internal static class RapidOcrService
 
                 if (source.PixelWidth <= SinglePassMaxSide && source.PixelHeight <= SinglePassMaxSide)
                 {
-                    using var bitmap = ToSkBitmap(source);
+                    var plan = RapidOcrModelCatalog.ComputePreprocessPlan(source.PixelWidth, source.PixelHeight, SinglePassMaxSide);
+                    using var bitmap = PrepareBitmap(source, plan);
                     var result = engine.Detect(bitmap, options, cancellationToken);
-                    AppendBlocks(output, result, offsetX: 0, offsetY: 0, source.PixelWidth, source.PixelHeight, accept: null);
+                    AppendBlocks(output, result, offsetX: 0, offsetY: 0, source.PixelWidth, source.PixelHeight, plan, accept: null);
                 }
                 else
                 {
@@ -209,9 +282,10 @@ internal static class RapidOcrService
                         cancellationToken.ThrowIfCancellationRequested();
                         if (tile.Image.PixelWidth < 2 || tile.Image.PixelHeight < 2)
                             continue;
-                        using var bitmap = ToSkBitmap(tile.Image);
+                        var plan = RapidOcrModelCatalog.ComputePreprocessPlan(tile.Image.PixelWidth, tile.Image.PixelHeight, SinglePassMaxSide);
+                        using var bitmap = PrepareBitmap(tile.Image, plan);
                         var result = engine.Detect(bitmap, options, cancellationToken);
-                        AppendBlocks(output, result, tile.X, tile.Y, tile.Image.PixelWidth, tile.Image.PixelHeight, tile.Accept);
+                        AppendBlocks(output, result, tile.X, tile.Y, tile.Image.PixelWidth, tile.Image.PixelHeight, plan, tile.Accept);
                     }
                 }
 
@@ -259,17 +333,17 @@ internal static class RapidOcrService
 
     private static RapidOcrOptions CreateScreenshotOptions() => RapidOcrOptions.PythonCompat with
     {
-        Padding = 24,
+        Padding = 0,
         ImgResize = 0,
-        LimitSideLen = 1536,
+        LimitSideLen = 2048,
         MaxSideLen = SinglePassMaxSide,
-        MinSideLen = 24,
+        MinSideLen = 12,
         WidthHeightRatio = 8f,
-        MinHeight = 16,
-        TextScore = 0.40f,
-        BoxScoreThresh = 0.45f,
-        BoxThresh = 0.25f,
-        UnClipRatio = 1.6f,
+        MinHeight = 10,
+        TextScore = 0.35f,
+        BoxScoreThresh = 0.35f,
+        BoxThresh = 0.22f,
+        UnClipRatio = 1.75f,
         DoAngle = false,
         MostAngle = false,
         ReturnWordBox = true,
@@ -278,16 +352,19 @@ internal static class RapidOcrService
     };
 
     private static void AppendBlocks(List<RecognizedLine> output, OcrResult result, int offsetX, int offsetY,
-        int tileWidth, int tileHeight, Func<Rect, bool>? accept)
+        int tileWidth, int tileHeight, OcrPreprocessPlan plan, Func<Rect, bool>? accept)
     {
         if (result.TextBlocks is null || result.TextBlocks.Length == 0)
             return;
 
+        int preWidth = (tileWidth + plan.Pad * 2) * plan.Scale;
+        int preHeight = (tileHeight + plan.Pad * 2) * plan.Scale;
         foreach (var block in result.TextBlocks)
         {
             if (string.IsNullOrWhiteSpace(block.Text) || block.BoxPoints is not { Length: >= 4 })
                 continue;
-            var lineRect = BoundingBox(block.BoxPoints, tileWidth, tileHeight);
+            var rawLineRect = BoundingBox(block.BoxPoints, preWidth, preHeight);
+            var lineRect = RapidOcrModelCatalog.MapBoxFromPreprocessed(rawLineRect, plan, tileWidth, tileHeight);
             if (lineRect.Width <= 0 || lineRect.Height <= 0)
                 continue;
 
@@ -299,7 +376,8 @@ internal static class RapidOcrService
                 {
                     if (string.IsNullOrWhiteSpace(word.Text) || word.BoxPoints is not { Length: >= 4 })
                         continue;
-                    var wordRect = BoundingBox(word.BoxPoints, tileWidth, tileHeight);
+                    var rawWordRect = BoundingBox(word.BoxPoints, preWidth, preHeight);
+                    var wordRect = RapidOcrModelCatalog.MapBoxFromPreprocessed(rawWordRect, plan, tileWidth, tileHeight);
                     if (wordRect.Width > 0 && wordRect.Height > 0)
                         wordBoxes.Add((word.Text, wordRect));
                 }
@@ -330,6 +408,73 @@ internal static class RapidOcrService
         return new RectangleF(left, top, right - left, bottom - top);
     }
 
+    private static SKBitmap PrepareBitmap(BitmapSource source, OcrPreprocessPlan plan)
+    {
+        var raw = ToSkBitmap(source);
+        if (plan.Pad == 0 && plan.Scale <= 1)
+            return raw;
+
+        try
+        {
+            var border = SampleBorderColor(raw);
+            int dstW = (raw.Width + plan.Pad * 2) * plan.Scale;
+            int dstH = (raw.Height + plan.Pad * 2) * plan.Scale;
+            var prepared = new SKBitmap(new SKImageInfo(dstW, dstH, SKColorType.Bgra8888, SKAlphaType.Opaque));
+            using (var canvas = new SKCanvas(prepared))
+            {
+                canvas.Clear(border);
+                var destRect = new SKRect(
+                    plan.Pad * plan.Scale,
+                    plan.Pad * plan.Scale,
+                    (plan.Pad + raw.Width) * plan.Scale,
+                    (plan.Pad + raw.Height) * plan.Scale);
+                using var image = SKImage.FromBitmap(raw);
+                var sampling = plan.Scale > 1
+                    ? new SKSamplingOptions(SKCubicResampler.Mitchell)
+                    : SKSamplingOptions.Default;
+                canvas.DrawImage(image, destRect, sampling);
+            }
+            return prepared;
+        }
+        finally
+        {
+            raw.Dispose();
+        }
+    }
+
+    private static SKColor SampleBorderColor(SKBitmap bitmap)
+    {
+        int w = bitmap.Width;
+        int h = bitmap.Height;
+        int stepX = Math.Max(1, w / 24);
+        int stepY = Math.Max(1, h / 24);
+        long sumR = 0, sumG = 0, sumB = 0, count = 0;
+
+        void Sample(int x, int y)
+        {
+            var c = bitmap.GetPixel(x, y);
+            sumR += c.Red;
+            sumG += c.Green;
+            sumB += c.Blue;
+            count++;
+        }
+
+        for (int x = 0; x < w; x += stepX)
+        {
+            Sample(x, 0);
+            if (h > 1) Sample(x, h - 1);
+        }
+        for (int y = stepY; y < h - 1; y += stepY)
+        {
+            Sample(0, y);
+            if (w > 1) Sample(w - 1, y);
+        }
+
+        if (count == 0)
+            return SKColors.White;
+        return new SKColor((byte)(sumR / count), (byte)(sumG / count), (byte)(sumB / count));
+    }
+
     private static SKBitmap ToSkBitmap(BitmapSource source)
     {
         int width = source.PixelWidth;
@@ -357,14 +502,37 @@ internal static class RapidOcrService
         using var transparent = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Premul));
         premul.CopyPixels(Int32Rect.Empty, transparent.GetPixels(), transparent.ByteCount, transparent.RowBytes);
 
-        // Composite transparent screenshots/pins over white so dark text on alpha never turns black-on-black.
+        // Choose a contrasting backdrop for transparent captures (dark backdrop for light text, white for dark text).
+        var backdrop = ChooseAlphaBackdrop(transparent);
         var opaque = new SKBitmap(new SKImageInfo(width, height, SKColorType.Bgra8888, SKAlphaType.Opaque));
         using (var canvas = new SKCanvas(opaque))
         {
-            canvas.Clear(SKColors.White);
+            canvas.Clear(backdrop);
             canvas.DrawBitmap(transparent, 0, 0);
         }
         return opaque;
+    }
+
+    private static SKColor ChooseAlphaBackdrop(SKBitmap transparent)
+    {
+        int stepX = Math.Max(1, transparent.Width / 32);
+        int stepY = Math.Max(1, transparent.Height / 32);
+        long lumaSum = 0, opaqueCount = 0;
+        for (int y = 0; y < transparent.Height; y += stepY)
+        {
+            for (int x = 0; x < transparent.Width; x += stepX)
+            {
+                var c = transparent.GetPixel(x, y);
+                if (c.Alpha >= 96)
+                {
+                    lumaSum += (c.Red * 299 + c.Green * 587 + c.Blue * 114) / 1000;
+                    opaqueCount++;
+                }
+            }
+        }
+        return opaqueCount > 0 && (lumaSum / opaqueCount) > 175
+            ? new SKColor(24, 26, 32)
+            : SKColors.White;
     }
 
     private static bool VerifySha256(string filePath, string expectedHex)

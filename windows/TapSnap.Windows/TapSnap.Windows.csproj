@@ -12,13 +12,24 @@
     <ApplicationIcon>TapSnap.ico</ApplicationIcon>
     <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
     <StartupObject>TapSnap.Windows.Program</StartupObject>
+    <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
+    <AllowedReferenceRelatedFileExtensions>none</AllowedReferenceRelatedFileExtensions>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+    <EventSourceSupport>false</EventSourceSupport>
+    <HttpActivityPropagationSupport>false</HttpActivityPropagationSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <DebuggerSupport>false</DebuggerSupport>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="DesktopWorkflowTests" />
     <PackageReference Include="Markdig" Version="1.6.0" />
     <PackageReference Include="Magick.NET-Q8-AnyCPU" Version="15.0.0" />
     <PackageReference Include="RapidOcrNet" Version="4.2.0" />
-    <PackageReference Include="Tesseract" Version="5.2.0" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="10.0.0" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3537.50" />
@@ -28,8 +39,8 @@
     <Content Include="Recognition/RapidOcr-LICENSE.txt" Link="Licenses/RapidOcr.txt" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Recognition/formula_recognize.py;Recognition/Install-*.ps1;Recognition/ocr-models.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Recognition/ocr-models/**/*" Link="models/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="Recognition/tessdata/**/*" Link="tessdata/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
-    <Content Include="../../Resources/KaTeX/**/*" Link="Recognition/KaTeX/%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../Resources/KaTeX/index.html;../../Resources/KaTeX/katex.min.css;../../Resources/KaTeX/katex.min.js;../../Resources/KaTeX/LICENSE" Link="Recognition/KaTeX/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../Resources/KaTeX/fonts/*.woff2" Link="Recognition/KaTeX/fonts/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../Resources/formula-models.json;../../Resources/verify_formula_models.py" Link="Recognition/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

@@ -291,8 +291,30 @@ try
 
     File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ChineseRecModelName), "ch");
     File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.ChineseDictName), "ch-dict");
-    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsBundled: false },
+    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsBundled: false, IsServer: false },
         "支持用户目录中的中文识别模型与内置检测/字典文件组合解析");
+
+    File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ServerDetModelName), "server-det");
+    File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ServerRecModelName), "server-rec");
+    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsServer: true },
+        "安装 PP-OCRv5 Server 模型后自动优先使用 Server 检测与识别模型");
+
+    var smallPlan = RapidOcrModelCatalog.ComputePreprocessPlan(320, 60, 2200);
+    Require(smallPlan.Scale == 2 && smallPlan.Pad >= 12, "小图或窄条截图自动启用 2x 超分与安全留白");
+    var mapped = RapidOcrModelCatalog.MapBoxFromPreprocessed(
+        new RectangleF((10 + smallPlan.Pad) * 2, (5 + smallPlan.Pad) * 2, 80 * 2, 20 * 2),
+        smallPlan, 320, 60);
+    Require(Math.Abs(mapped.X - 10) < 0.01f && Math.Abs(mapped.Y - 5) < 0.01f &&
+        Math.Abs(mapped.Width - 80) < 0.01f && Math.Abs(mapped.Height - 20) < 0.01f,
+        "预处理缩放与留白后的识别框可精确逆映射回原图像素坐标");
+
+    var visualRows = RapidOcrModelCatalog.OrderVisualLines([
+        Line("右列内容", x: 180, y: 10),
+        Line("左列标签", x: 20, y: 12),
+        Line("第二行", x: 20, y: 44)
+    ]);
+    Require(visualRows.Select(l => l.Text).SequenceEqual(["左列标签", "右列内容", "第二行"]),
+        "视觉行聚类按阅读顺序从左到右排列同行轻微错位的文本框");
 
     string manifestPath = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "../../../../../TapSnap.Windows/Recognition/ocr-models.json"));

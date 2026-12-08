@@ -272,7 +272,11 @@ final class RecordSessionTests: XCTestCase {
         let session = session(stream: stream, encoder: encoder)
         let failed = expectation(description: "frame failure")
         session.onStateChange = { if case .failed = $0 { failed.fulfill() } }
-        try await begin(session, stream: stream)
+        do {
+            try await begin(session, stream: stream)
+        } catch is CancellationError {
+            // The first frame can fail and advance `generation` before `start()` resumes.
+        }
         await fulfillment(of: [failed], timeout: 1)
         XCTAssertEqual(stream.stopCount, 1)
         XCTAssertEqual(encoder.cancelCount, 1)

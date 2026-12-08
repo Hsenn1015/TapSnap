@@ -8,7 +8,6 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
-using Tesseract;
 using ZXing;
 using global::Windows.Globalization;
 using global::Windows.Graphics.Imaging;
@@ -26,7 +25,6 @@ internal static class RecognitionEngine
     private const int TileSize = 1700;
     private const int TileOverlap = 88;
     private const int OverlapHalf = TileOverlap / 2;
-    private static readonly object TessLock = new();
     private static string DataPath => Path.Combine(RecognitionService.SettingsDirectory, "tessdata");
 
     public static Task<IReadOnlyList<RecognizedLine>> ReadAsync(BitmapSource source, string language,
@@ -138,56 +136,14 @@ internal static class RecognitionEngine
             throw new InvalidOperationException("选中的 OCR 语言数据尚未安装，请在识别设置中调整语言。");
 
         var results = new List<RecognizedLine>();
-        if (RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.X86) ||
-            !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TAPSNAP_TESSERACT")))
-        {
-            string executable = TesseractCli.FindExecutable();
-            foreach (var tile in Tiles(source, TileSize))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                foreach (var words in TesseractCli.ReadAsync(executable, data, selected, Png(tile.Image),
-                    tile.X, tile.Y, cancellationToken).GetAwaiter().GetResult())
-                    AddLine(results, tile, words);
-            }
-            return OrderLines(results);
-        }
-        lock (TessLock)
+        string executable = TesseractCli.FindExecutable();
+        foreach (var tile in Tiles(source, TileSize))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                using var engine = new TesseractEngine(data, selected, EngineMode.LstmOnly);
-                foreach (var tile in Tiles(source, TileSize))
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    using var pix = Pix.LoadFromMemory(Png(tile.Image));
-                    using var page = engine.Process(pix, PageSegMode.SparseText);
-                    using var iterator = page.GetIterator();
-                    var words = new List<RecognizedWord>();
-                    iterator.Begin();
-                    do
-                    {
-                        if (iterator.IsAtBeginningOf(PageIteratorLevel.TextLine) && words.Count > 0)
-                        {
-                            AddLine(results, tile, words);
-                            words.Clear();
-                        }
-                        if (!iterator.TryGetBoundingBox(PageIteratorLevel.Word, out var box))
-                            continue;
-                        var text = iterator.GetText(PageIteratorLevel.Word);
-                        if (!string.IsNullOrWhiteSpace(text))
-                            words.Add(new RecognizedWord(text.Trim(),
-                                new RectangleF(tile.X + box.X1, tile.Y + box.Y1, box.Width, box.Height)));
-                    } while (iterator.Next(PageIteratorLevel.Word));
-                    AddLine(results, tile, words);
-                }
-            }
-            catch (Exception error) when (error is TesseractException or DllNotFoundException or TypeInitializationException)
-            {
-                throw new InvalidOperationException("本机 OCR 引擎无法启动。请检查 OCR 语言包及 Microsoft Visual C++ Runtime。", error);
-            }
+            foreach (var words in TesseractCli.ReadAsync(executable, data, selected, Png(tile.Image),
+                tile.X, tile.Y, cancellationToken).GetAwaiter().GetResult())
+                AddLine(results, tile, words);
         }
-
         return OrderLines(results);
     }
 
@@ -314,7 +270,7 @@ internal static class RecognitionEngine
     }
 
     internal static IReadOnlyList<RecognizedLine> OrderLines(IEnumerable<RecognizedLine> lines) =>
-        lines.OrderBy(line => line.Bounds.Top).ThenBy(line => line.Bounds.Left).ToArray();
+        RapidOcrModelCatalog.OrderVisualLines(lines);
 
     private static void AddLine(List<RecognizedLine> output, Tile tile, IEnumerable<RecognizedWord> words)
     {

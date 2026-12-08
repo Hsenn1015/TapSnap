@@ -1,6 +1,7 @@
-Unicode true
+﻿Unicode true
 RequestExecutionLevel user
 SetCompressor /SOLID lzma
+SetCompressorDictSize 64
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
@@ -108,6 +109,7 @@ FunctionEnd
 Section "TapSnap"
     Call VerifyInstallDirectory
     !insertmacro WaitForTapSnap
+    RMDir /r "$INSTDIR\app"
     SetOutPath "$INSTDIR\app"
     File /r "${PAYLOAD}\*"
     WriteUninstaller "$INSTDIR\Uninstall.exe"

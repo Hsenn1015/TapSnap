@@ -508,11 +508,16 @@ internal sealed class RecognitionSettingsWindow : Window
         ocrStatusText.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
         var downloadModel = Button("下载中文模型");
         downloadModel.Margin = new Thickness(8, 0, 0, 0);
+        var serverModelBtn = Button("升级极致精度模型");
+        serverModelBtn.Margin = new Thickness(8, 0, 0, 0);
+        serverModelBtn.ToolTip = "下载 PP-OCRv5 Server 模型（约 165 MB），显著提升小字、代码与复杂版面识别率";
         void RefreshOcrModelStatus()
         {
             var modelStatus = RapidOcrService.GetChineseModelStatus();
             ocrStatusText.Text = modelStatus.Summary;
             downloadModel.Visibility = modelStatus.Ready ? Visibility.Collapsed : Visibility.Visible;
+            serverModelBtn.Visibility = modelStatus.Ready ? Visibility.Visible : Visibility.Collapsed;
+            serverModelBtn.Content = modelStatus.IsServer ? "切回内置模型" : "升级极致精度 (Server)";
         }
         RefreshOcrModelStatus();
         downloadModel.Click += async (_, _) =>
@@ -541,8 +546,43 @@ internal sealed class RecognitionSettingsWindow : Window
                 downloadModel.IsEnabled = true;
             }
         };
+        serverModelBtn.Click += async (_, _) =>
+        {
+            if (RapidOcrService.GetChineseModelStatus().IsServer)
+            {
+                RapidOcrService.RemoveServerModels();
+                RefreshOcrModelStatus();
+                status.Text = "已切回内置 PP-OCRv5 轻量高精度模型";
+                return;
+            }
+            serverModelBtn.IsEnabled = false;
+            ocrStatusText.Text = "正在下载 PP-OCRv5 Server 极致精度模型（约 165 MB）…";
+            var progress = new Progress<(string FileName, double Fraction)>(p =>
+            {
+                int percent = (int)Math.Round(Math.Clamp(p.Fraction, 0, 1) * 100);
+                ocrStatusText.Text = $"正在下载 {p.FileName}（{percent}%）…";
+            });
+            try
+            {
+                await RapidOcrService.DownloadServerModelsAsync(progress, lifetime.Token);
+                RefreshOcrModelStatus();
+                status.Text = "PP-OCRv5 Server 极致精度模型已就绪";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error)
+            {
+                ocrStatusText.Text = $"下载失败：{error.Message}";
+                status.Text = "Server 模型下载失败";
+            }
+            finally
+            {
+                serverModelBtn.IsEnabled = true;
+            }
+        };
         var ocrModelRow = new DockPanel();
+        DockPanel.SetDock(serverModelBtn, Dock.Right);
         DockPanel.SetDock(downloadModel, Dock.Right);
+        ocrModelRow.Children.Add(serverModelBtn);
         ocrModelRow.Children.Add(downloadModel);
         ocrModelRow.Children.Add(ocrStatusText);
         stack.Children.Add(Row("高精度模型状态", ocrModelRow));

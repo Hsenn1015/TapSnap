@@ -17,10 +17,13 @@ internal sealed record RapidOcrResolvedModels(
     string ClsPath,
     string RecPath,
     string KeysPath,
-    bool IsBundled)
+    bool IsBundled,
+    bool IsServer = false)
 {
-    public string CacheKey => $"{Pack}|{DetPath}|{ClsPath}|{RecPath}|{KeysPath}";
+    public string CacheKey => $"{Pack}|{IsServer}|{DetPath}|{ClsPath}|{RecPath}|{KeysPath}";
 }
+
+internal readonly record struct OcrPreprocessPlan(int Scale, int Pad);
 
 internal static class RapidOcrModelCatalog
 {
@@ -30,6 +33,20 @@ internal static class RapidOcrModelCatalog
     internal const string ChineseDictName = "ppocrv5_dict.txt";
     internal const string LatinRecModelName = "latin_PP-OCRv5_rec_mobile_infer.onnx";
     internal const string LatinDictName = "ppocrv5_latin_dict.txt";
+    internal const string ServerDetModelName = "ch_PP-OCRv5_server_det.onnx";
+    internal const string ServerRecModelName = "ch_PP-OCRv5_rec_server_infer.onnx";
+
+    internal static readonly (string Name, string Url)[] ServerModels =
+    [
+        (
+            ServerDetModelName,
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_server_det.onnx"
+        ),
+        (
+            ServerRecModelName,
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server_infer.onnx"
+        )
+    ];
 
     internal static readonly RapidOcrModelFile[] DefaultManifest =
     [
@@ -76,9 +93,14 @@ internal static class RapidOcrModelCatalog
     internal static RapidOcrResolvedModels? Resolve(string language, string userModelsDirectory, string bundledModelsDirectory)
     {
         string[] roots = [userModelsDirectory, bundledModelsDirectory];
-        string? det = FindFile(roots, DetModelName);
         string? cls = FindFile(roots, ClsModelName);
-        if (det is null || cls is null)
+        if (cls is null)
+            return null;
+
+        string? serverDet = FindFile(roots, ServerDetModelName);
+        string? mobileDet = FindFile(roots, DetModelName);
+        string? det = serverDet ?? mobileDet;
+        if (det is null)
             return null;
 
         var requested = SelectPack(language);
@@ -86,14 +108,106 @@ internal static class RapidOcrModelCatalog
         {
             if (FindFile(roots, LatinRecModelName) is { } latinRec && FindFile(roots, LatinDictName) is { } latinDict)
                 return new RapidOcrResolvedModels(RapidOcrLanguagePack.Latin, det, cls, latinRec, latinDict,
-                    IsUnder(latinRec, bundledModelsDirectory));
+                    IsUnder(latinRec, bundledModelsDirectory), serverDet is not null);
         }
 
-        if (FindFile(roots, ChineseRecModelName) is { } chRec && FindFile(roots, ChineseDictName) is { } chDict)
-            return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, det, cls, chRec, chDict,
-                IsUnder(chRec, bundledModelsDirectory));
+        string? chDict = FindFile(roots, ChineseDictName);
+        if (chDict is not null)
+        {
+            if (FindFile(roots, ServerRecModelName) is { } serverRec)
+                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, det, cls, serverRec, chDict,
+                    IsUnder(serverRec, bundledModelsDirectory), IsServer: true);
+            if (FindFile(roots, ChineseRecModelName) is { } chRec)
+                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, det, cls, chRec, chDict,
+                    IsUnder(chRec, bundledModelsDirectory), IsServer: serverDet is not null);
+        }
 
         return null;
+    }
+
+    internal static OcrPreprocessPlan ComputePreprocessPlan(int width, int height, int maxSide)
+    {
+        int longest = Math.Max(width, height);
+        int shortest = Math.Min(width, height);
+        int pad = Math.Clamp(shortest / 6, 12, 20);
+        bool smallOrNarrow = longest < 1000 || shortest < 240;
+        int scale = smallOrNarrow && (longest + pad * 2) * 2 <= maxSide ? 2 : 1;
+        if (longest + pad * 2 > maxSide)
+            pad = Math.Max(0, (maxSide - longest) / 2);
+        return new OcrPreprocessPlan(scale, pad);
+    }
+
+    internal static RectangleF MapBoxFromPreprocessed(RectangleF box, OcrPreprocessPlan plan, int sourceWidth, int sourceHeight)
+    {
+        float inv = 1f / Math.Max(1, plan.Scale);
+        float left = Math.Clamp(box.Left * inv - plan.Pad, 0f, sourceWidth);
+        float top = Math.Clamp(box.Top * inv - plan.Pad, 0f, sourceHeight);
+        float right = Math.Clamp(box.Right * inv - plan.Pad, left, sourceWidth);
+        float bottom = Math.Clamp(box.Bottom * inv - plan.Pad, top, sourceHeight);
+        return new RectangleF(left, top, right - left, bottom - top);
+    }
+
+    internal static IReadOnlyList<RecognizedLine> OrderVisualLines(IEnumerable<RecognizedLine> lines)
+    {
+        var items = lines.ToList();
+        if (items.Count <= 1)
+            return items;
+
+        items.Sort((a, b) =>
+        {
+            float cyA = a.Bounds.Top + a.Bounds.Height * 0.5f;
+            float cyB = b.Bounds.Top + b.Bounds.Height * 0.5f;
+            int cmp = cyA.CompareTo(cyB);
+            return cmp != 0 ? cmp : a.Bounds.Left.CompareTo(b.Bounds.Left);
+        });
+
+        var rows = new List<(float SumCenterY, float MinHeight, float MinTop, List<RecognizedLine> Members)>();
+        foreach (var item in items)
+        {
+            float itemCy = item.Bounds.Top + item.Bounds.Height * 0.5f;
+            float itemH = Math.Max(1f, item.Bounds.Height);
+            int matchedRow = -1;
+            for (int i = rows.Count - 1; i >= 0; i--)
+            {
+                var row = rows[i];
+                float avgCy = row.SumCenterY / row.Members.Count;
+                float tol = Math.Max(4f, Math.Min(row.MinHeight, itemH) * 0.45f);
+                if (Math.Abs(itemCy - avgCy) <= tol)
+                {
+                    bool overlaps = row.Members.Any(m =>
+                        Math.Min(m.Bounds.Bottom, item.Bounds.Bottom) > Math.Max(m.Bounds.Top, item.Bounds.Top));
+                    if (overlaps)
+                    {
+                        matchedRow = i;
+                        break;
+                    }
+                }
+            }
+
+            if (matchedRow >= 0)
+            {
+                var row = rows[matchedRow];
+                row.Members.Add(item);
+                rows[matchedRow] = (
+                    row.SumCenterY + itemCy,
+                    Math.Min(row.MinHeight, itemH),
+                    Math.Min(row.MinTop, item.Bounds.Top),
+                    row.Members);
+            }
+            else
+            {
+                rows.Add((itemCy, itemH, item.Bounds.Top, new List<RecognizedLine> { item }));
+            }
+        }
+
+        rows.Sort((a, b) => a.MinTop.CompareTo(b.MinTop));
+        var ordered = new List<RecognizedLine>(items.Count);
+        foreach (var row in rows)
+        {
+            row.Members.Sort((a, b) => a.Bounds.Left.CompareTo(b.Bounds.Left));
+            ordered.AddRange(row.Members);
+        }
+        return ordered;
     }
 
     internal static IReadOnlyList<RapidOcrModelFile> LoadManifest(string? manifestPath)
