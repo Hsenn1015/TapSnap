@@ -111,25 +111,69 @@ enum Action {
 }
 
 const BUTTONS: &[(Action, &str)] = &[
-    (Action::Tool(Tool::Select), "选区"),
     (Action::Tool(Tool::Arrow), "箭头"),
-    (Action::Tool(Tool::Pen), "画笔"),
+    (Action::Tool(Tool::Box), "矩形"),
+    (Action::Tool(Tool::Ellipse), "椭圆"),
     (Action::Tool(Tool::Line), "直线"),
+    (Action::Tool(Tool::Pen), "画笔"),
+    (Action::Tool(Tool::Highlight), "荧光笔"),
     (Action::Tool(Tool::Text), "文字"),
-    (Action::Tool(Tool::Box), "方框"),
-    (Action::Tool(Tool::Blackout), "遮盖"),
-    (Action::More, "更多"),
-    (Action::Undo, "撤销"),
-    (Action::Copy, "复制"),
-    (Action::Save, "保存"),
-    (Action::Pin, "贴图"),
-    (Action::Ocr, "识字"),
+    (Action::Tool(Tool::Mosaic), "马赛克"),
     (Action::Privacy, "隐私打码"),
+    (Action::Undo, "撤销"),
+    (Action::Pin, "贴图"),
     (Action::LongShot(false), "长截图"),
-    (Action::LongShot(true), "横长截"),
+    (Action::LongShot(true), "横向长截"),
     (Action::Record, "录屏"),
+    (Action::Ocr, "识字"),
+    (Action::Translation, "翻译"),
+    (Action::Save, "保存"),
+    (Action::More, "更多"),
     (Action::Cancel, "取消"),
+    (Action::Confirm, "确认"),
 ];
+
+fn action_icon(action: Action) -> crate::ui_d2d::ToolbarIcon {
+    use crate::ui_d2d::ToolbarIcon;
+    match action {
+        Action::Tool(Tool::Select) => ToolbarIcon::Crop,
+        Action::Tool(Tool::Arrow) => ToolbarIcon::Arrow,
+        Action::Tool(Tool::Box) => ToolbarIcon::Box,
+        Action::Tool(Tool::Ellipse) => ToolbarIcon::Ellipse,
+        Action::Tool(Tool::Line) => ToolbarIcon::Line,
+        Action::Tool(Tool::Pen) => ToolbarIcon::Pen,
+        Action::Tool(Tool::Highlight) => ToolbarIcon::Highlight,
+        Action::Tool(Tool::Text) => ToolbarIcon::Text,
+        Action::Tool(Tool::Number) => ToolbarIcon::Number,
+        Action::Tool(Tool::Polygon) => ToolbarIcon::Polygon,
+        Action::Tool(Tool::Mosaic) => ToolbarIcon::Mosaic,
+        Action::Tool(Tool::Blackout) => ToolbarIcon::Blackout,
+        Action::Tool(Tool::Spotlight) => ToolbarIcon::Spotlight,
+        Action::Tool(Tool::Eraser) => ToolbarIcon::Eraser,
+        Action::Tool(Tool::Magnifier) => ToolbarIcon::Magnifier,
+        Action::Tool(Tool::Watermark) => ToolbarIcon::Watermark,
+        Action::Tool(Tool::PathTag) => ToolbarIcon::PathTag,
+        Action::Undo => ToolbarIcon::Undo,
+        Action::Redo => ToolbarIcon::Redo,
+        Action::Copy => ToolbarIcon::Copy,
+        Action::Save => ToolbarIcon::Save,
+        Action::Print => ToolbarIcon::Print,
+        Action::Pin => ToolbarIcon::Pin,
+        Action::Ocr | Action::QuickOcr => ToolbarIcon::Ocr,
+        Action::Translation => ToolbarIcon::Translate,
+        Action::Barcodes => ToolbarIcon::Barcode,
+        Action::Table => ToolbarIcon::Table,
+        Action::Formula => ToolbarIcon::Formula,
+        Action::Privacy | Action::AiPrivacy(_) => ToolbarIcon::Shield,
+        Action::LongShot(false) => ToolbarIcon::LongShotV,
+        Action::LongShot(true) => ToolbarIcon::LongShotH,
+        Action::Record => ToolbarIcon::Record,
+        Action::WindowEditor => ToolbarIcon::Edit,
+        Action::Cancel => ToolbarIcon::Cancel,
+        Action::Confirm => ToolbarIcon::Confirm,
+        _ => ToolbarIcon::More,
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
@@ -178,6 +222,158 @@ struct Mark {
     style: Style,
 }
 
+struct RenderCache {
+    screen_dc: HDC,
+    screen_bmp: HBITMAP,
+    screen_old: HGDIOBJ,
+    screen_ptr: usize,
+    screen_size: (u32, u32),
+    back_dc: HDC,
+    back_bmp: HBITMAP,
+    back_old: HGDIOBJ,
+    back_size: (i32, i32),
+}
+
+impl Default for RenderCache {
+    fn default() -> Self {
+        Self {
+            screen_dc: ptr::null_mut(),
+            screen_bmp: ptr::null_mut(),
+            screen_old: ptr::null_mut(),
+            screen_ptr: 0,
+            screen_size: (0, 0),
+            back_dc: ptr::null_mut(),
+            back_bmp: ptr::null_mut(),
+            back_old: ptr::null_mut(),
+            back_size: (0, 0),
+        }
+    }
+}
+
+impl RenderCache {
+    unsafe fn clear_screen(&mut self) {
+        if !self.screen_dc.is_null() {
+            if !self.screen_old.is_null() {
+                SelectObject(self.screen_dc, self.screen_old);
+                self.screen_old = ptr::null_mut();
+            }
+            if !self.screen_bmp.is_null() {
+                DeleteObject(self.screen_bmp);
+                self.screen_bmp = ptr::null_mut();
+            }
+            DeleteDC(self.screen_dc);
+            self.screen_dc = ptr::null_mut();
+        }
+        self.screen_ptr = 0;
+        self.screen_size = (0, 0);
+    }
+
+    unsafe fn clear_back(&mut self) {
+        if !self.back_dc.is_null() {
+            if !self.back_old.is_null() {
+                SelectObject(self.back_dc, self.back_old);
+                self.back_old = ptr::null_mut();
+            }
+            if !self.back_bmp.is_null() {
+                DeleteObject(self.back_bmp);
+                self.back_bmp = ptr::null_mut();
+            }
+            DeleteDC(self.back_dc);
+            self.back_dc = ptr::null_mut();
+        }
+        self.back_size = (0, 0);
+    }
+
+    unsafe fn ensure_screen(&mut self, reference_dc: HDC, screen: &Rc<Frame>) -> HDC {
+        let ptr_key = Rc::as_ptr(screen) as usize;
+        let size = (screen.width, screen.height);
+        if !self.screen_dc.is_null() && self.screen_ptr == ptr_key && self.screen_size == size {
+            return self.screen_dc;
+        }
+        self.clear_screen();
+        let (w, h) = (screen.width as i32, screen.height as i32);
+        if w <= 0 || h <= 0 {
+            return ptr::null_mut();
+        }
+        let dc = CreateCompatibleDC(reference_dc);
+        if dc.is_null() {
+            return ptr::null_mut();
+        }
+        let bmp = CreateCompatibleBitmap(reference_dc, w, h);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return ptr::null_mut();
+        }
+        let old = SelectObject(dc, bmp);
+        if old.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            return ptr::null_mut();
+        }
+        let info = dib_info(screen.width, screen.height);
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            screen.bgra.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+        self.screen_dc = dc;
+        self.screen_bmp = bmp;
+        self.screen_old = old;
+        self.screen_ptr = ptr_key;
+        self.screen_size = size;
+        dc
+    }
+
+    unsafe fn ensure_back(&mut self, reference_dc: HDC, w: i32, h: i32) -> HDC {
+        if w <= 0 || h <= 0 {
+            return ptr::null_mut();
+        }
+        if !self.back_dc.is_null() && self.back_size == (w, h) {
+            return self.back_dc;
+        }
+        self.clear_back();
+        let dc = CreateCompatibleDC(reference_dc);
+        if dc.is_null() {
+            return ptr::null_mut();
+        }
+        let bmp = CreateCompatibleBitmap(reference_dc, w, h);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return ptr::null_mut();
+        }
+        let old = SelectObject(dc, bmp);
+        if old.is_null() {
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            return ptr::null_mut();
+        }
+        self.back_dc = dc;
+        self.back_bmp = bmp;
+        self.back_old = old;
+        self.back_size = (w, h);
+        dc
+    }
+}
+
+impl Drop for RenderCache {
+    fn drop(&mut self) {
+        unsafe {
+            self.clear_back();
+            self.clear_screen();
+        }
+    }
+}
+
 struct Session {
     commands: selection_commands::Preferences,
     assist: selection_hover::Assist,
@@ -207,6 +403,7 @@ struct Session {
     source_name: String,
     from_desktop: bool,
     view: Option<super::editor_view::View>,
+    render_cache: RenderCache,
 }
 
 thread_local! {
@@ -497,6 +694,7 @@ unsafe fn open_with(
             .unwrap_or_else(|| super::presets::app_name(foreground)),
         from_desktop: !editing,
         view: editing.then(super::editor_view::View::new),
+        render_cache: RenderCache::default(),
     };
     let mut pending = Some(s);
     let window = CreateWindowExW(
@@ -547,6 +745,7 @@ unsafe fn open_with(
         }
     });
     ShowWindow(window, SW_SHOW);
+    UpdateWindow(window);
     SetForegroundWindow(window);
     windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(window);
     if matches!(mode, Mode::MonitorOcr) {
@@ -629,13 +828,7 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
     let mut next_x = 0;
     let mut row = 0;
     let mut widest = 0;
-    let button_width = |label: &str| {
-        let units: i32 = label
-            .chars()
-            .map(|ch| if ch.is_ascii() { 1 } else { 2 })
-            .sum();
-        scale((units * 7 + 12).max(46)).clamp(1, available)
-    };
+    let button_width = |_label: &str| scale(32).clamp(1, available);
     let mut customized = Vec::new();
     let items = if let Some(chosen) = custom_buttons(s) {
         let fixed = [
@@ -690,14 +883,16 @@ fn toolbar(s: &Session, region: RECT) -> Vec<(RECT, Action, &'static str)> {
             .left
             .clamp(area.left, (area.right - widest).max(area.left))
     };
-    let below = region.bottom + scale(5);
+    let below = region.bottom + scale(6);
     let total_height = (row + 1) * height;
     let top = if s.view.is_some() {
         0
     } else if below + total_height <= area.bottom {
         below.max(area.top)
+    } else if region.top - scale(6) - total_height >= area.top {
+        region.top - scale(6) - total_height
     } else {
-        (region.top - scale(5) - total_height)
+        (region.bottom - scale(10) - total_height)
             .clamp(area.top, (area.bottom - total_height).max(area.top))
     };
     for (bounds, _, _) in &mut buttons {
@@ -1419,29 +1614,71 @@ unsafe fn button(dc: HDC, bounds: RECT, label: &str, active: bool) {
     );
 }
 
-unsafe fn paint(dc: HDC, s: &Session) {
+unsafe fn paint_double_buffered(paint_dc: HDC, client: RECT, dirty: RECT, s: &mut Session) {
+    let cw = (client.right - client.left).max(0);
+    let ch = (client.bottom - client.top).max(0);
+    if cw == 0 || ch == 0 {
+        return;
+    }
+    let screen_dc = s.render_cache.ensure_screen(paint_dc, &s.screen);
+    let back_dc = s.render_cache.ensure_back(paint_dc, cw, ch);
+    if back_dc.is_null() {
+        paint(paint_dc, s, screen_dc, client);
+        return;
+    }
+    paint(back_dc, s, screen_dc, client);
+    let bx = dirty.left.clamp(client.left, client.right);
+    let by = dirty.top.clamp(client.top, client.bottom);
+    let br = dirty.right.clamp(bx, client.right);
+    let bb = dirty.bottom.clamp(by, client.bottom);
+    let (bw, bh) = if br > bx && bb > by {
+        (br - bx, bb - by)
+    } else {
+        (cw, ch)
+    };
+    BitBlt(
+        paint_dc,
+        if br > bx && bb > by { bx } else { 0 },
+        if br > bx && bb > by { by } else { 0 },
+        bw,
+        bh,
+        back_dc,
+        if br > bx && bb > by { bx } else { 0 },
+        if br > bx && bb > by { by } else { 0 },
+        SRCCOPY,
+    );
+}
+
+unsafe fn paint(dc: HDC, s: &Session, cached_screen_dc: HDC, client: RECT) {
     let state = SaveDC(dc);
     if let Some(view) = s.view {
+        let bg = CreateSolidBrush(0x00242424);
+        FillRect(dc, &client, bg);
+        DeleteObject(bg);
         view.prepare(dc);
     }
     let screen = &s.screen;
-    let info = dib_info(screen.width, screen.height);
     let (w, h) = (screen.width as i32, screen.height as i32);
-    StretchDIBits(
-        dc,
-        0,
-        0,
-        w,
-        h,
-        0,
-        0,
-        w,
-        h,
-        screen.bgra.as_ptr().cast(),
-        &info,
-        DIB_RGB_COLORS,
-        SRCCOPY,
-    );
+    if !cached_screen_dc.is_null() {
+        BitBlt(dc, 0, 0, w, h, cached_screen_dc, 0, 0, SRCCOPY);
+    } else {
+        let info = dib_info(screen.width, screen.height);
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            w,
+            h,
+            0,
+            0,
+            w,
+            h,
+            screen.bgra.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, 0x00ffffff);
     let previous_font = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
@@ -1547,11 +1784,12 @@ unsafe fn paint(dc: HDC, s: &Session) {
     {
         let client_bounds = s.view.map_or(canvas_rect, |v| v.client);
         let raw_items = toolbar(s, r);
-        let d2d_items: Vec<(RECT, &str, bool, bool)> = raw_items
+        let d2d_items: Vec<(RECT, crate::ui_d2d::ToolbarIcon, &str, bool, bool)> = raw_items
             .iter()
             .map(|&(bounds, action, label)| {
                 (
                     bounds,
+                    action_icon(action),
                     label,
                     action == Action::Tool(s.tool),
                     s.toolbar_hover == Some(action),
@@ -2080,7 +2318,11 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
         WM_PAINT => {
             let mut paint_state = mem::zeroed();
             let dc = BeginPaint(window, &mut paint_state);
-            with_session(window, |s| paint(dc, s));
+            let mut client = mem::zeroed();
+            GetClientRect(window, &mut client);
+            with_session(window, |s| {
+                paint_double_buffered(dc, client, paint_state.rcPaint, s);
+            });
             EndPaint(window, &paint_state);
         }
         WM_DISPLAYCHANGE => {
@@ -2444,6 +2686,7 @@ mod tests {
             source_name: String::new(),
             from_desktop: true,
             view: None,
+            render_cache: RenderCache::default(),
         }
     }
 

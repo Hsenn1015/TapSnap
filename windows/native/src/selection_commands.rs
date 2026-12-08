@@ -319,8 +319,8 @@ mod tests {
         session.commands = Preferences::read(&json!({"SelectionToolbarActions":[
             "action:Print","unknown","tool:Rectangle","action:Print","action:HorizontalLongShot","action:Text"
         ]}));
-        // Three fixed buttons and two short pinned captions fit at 96 DPI.
-        session.work_area.right = 230;
+        // Three fixed buttons and two pinned icon buttons fit at 96 DPI (5 * 32px = 160px).
+        session.work_area.right = 160;
         let bar: Vec<_> = super::super::toolbar(&session, session.region.unwrap())
             .into_iter()
             .map(|(_, a, _)| a)
