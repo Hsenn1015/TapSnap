@@ -44,6 +44,18 @@ fn wide(text: &str) -> Vec<u16> {
 
 pub fn start(first: &Frame, horizontal: bool) -> Result<(), String> {
     let mut stitcher = Stitcher::new(first, horizontal)?;
+    let overlap_mode = crate::settings::directory()
+        .ok()
+        .and_then(|d| std::fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["LongShotOverlap"].as_u64())
+        .unwrap_or(1);
+    let min_corr = match overlap_mode {
+        0 => 0.82, // 宽松
+        2 => 0.93, // 严格
+        _ => 0.88, // 标准
+    };
+    stitcher.set_min_correlation(min_corr);
     let rect = Rect {
         left: first.x,
         top: first.y,

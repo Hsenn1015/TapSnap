@@ -138,11 +138,55 @@ fn pin_live_text_enabled() -> bool {
         .unwrap_or(true)
 }
 
+fn pin_frame_style() -> u8 {
+    crate::settings::directory()
+        .ok()
+        .and_then(|d| fs::read_to_string(d.join("settings.json")).ok())
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["PinFrameStyle"].as_u64())
+        .unwrap_or(0) as u8
+}
+
+fn sample_edge_rgb(frame: &Frame) -> (u8, u8, u8) {
+    let (w, h) = (frame.width as usize, frame.height as usize);
+    if w == 0 || h == 0 || frame.bgra.len() < w * h * 4 {
+        return (10, 132, 255);
+    }
+    let (mut sr, mut sg, mut sb, mut n) = (0u64, 0u64, 0u64, 0u64);
+    let step_x = (w / 16).max(1);
+    let step_y = (h / 16).max(1);
+    for x in (0..w).step_by(step_x) {
+        for &y in &[0, h - 1] {
+            let i = (y * w + x) * 4;
+            sb += u64::from(frame.bgra[i]);
+            sg += u64::from(frame.bgra[i + 1]);
+            sr += u64::from(frame.bgra[i + 2]);
+            n += 1;
+        }
+    }
+    for y in (0..h).step_by(step_y) {
+        for &x in &[0, w - 1] {
+            let i = (y * w + x) * 4;
+            sb += u64::from(frame.bgra[i]);
+            sg += u64::from(frame.bgra[i + 1]);
+            sr += u64::from(frame.bgra[i + 2]);
+            n += 1;
+        }
+    }
+    if n == 0 {
+        (10, 132, 255)
+    } else {
+        ((sr / n) as u8, (sg / n) as u8, (sb / n) as u8)
+    }
+}
+
 struct Pin {
     frame: RefCell<Rc<Frame>>,
     id: String,
     source_text: Option<String>,
     double_click_close: bool,
+    frame_style: std::cell::Cell<u8>,
+    edge_rgb: (u8, u8, u8),
     live_text: RefCell<LiveText>,
 }
 
@@ -244,11 +288,14 @@ fn dismiss(id: &str) {
 fn open_saved(frame: Frame, row: &Value, data: &Value) -> Result<HWND, String> {
     let id = row["Id"].as_str().ok_or("无效的贴图编号")?.to_owned();
     let frame = oriented(frame, row);
+    let edge_rgb = sample_edge_rgb(&frame);
     let pin = Pin {
         frame: RefCell::new(Rc::new(frame)),
         id,
         source_text: row["SourceText"].as_str().map(str::to_owned),
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false,
+        frame_style: std::cell::Cell::new(pin_frame_style()),
+        edge_rgb,
         live_text: RefCell::new(LiveText::new(pin_live_text_enabled())),
     };
     let hwnd = create(pin, row, true, false)?;
@@ -306,11 +353,14 @@ fn show_new(frame: &Frame, source_text: Option<String>, at_selection: bool) -> R
         "Topmost":data["Preferences"]["DefaultTopmost"] != false,
         "Opacity":data["Preferences"]["DefaultOpacity"].as_f64().unwrap_or(1.0),
         "ClickThrough":false, "ContentBytes":frame.bgra.len(), "SourceText":source_text});
+    let edge_rgb = sample_edge_rgb(frame);
     let pin = Pin {
         frame: RefCell::new(Rc::new(frame.clone())),
         id: id.clone(),
         source_text,
         double_click_close: data["Preferences"]["DoubleClickToClose"] != false,
+        frame_style: std::cell::Cell::new(pin_frame_style()),
+        edge_rgb,
         live_text: RefCell::new(LiveText::new(pin_live_text_enabled())),
     };
     let hwnd = create(pin, &row, false, at_selection)?;
@@ -803,6 +853,10 @@ unsafe fn paint(hwnd: HWND, frame: &Frame, pin: &Pin) {
                 DIB_RGB_COLORS,
                 SRCCOPY,
             );
+        }
+        let frame_style = pin.frame_style.get();
+        if frame_style != 0 {
+            crate::ui_d2d::draw_pin_frame(dc, area, frame_style, pin.edge_rgb);
         }
         let lt = pin.live_text.borrow();
         if !lt.selected.is_empty() && frame.width > 0 && frame.height > 0 {

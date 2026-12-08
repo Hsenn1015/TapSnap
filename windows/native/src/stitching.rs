@@ -23,6 +23,7 @@ pub struct Stitcher {
     previous: Frame,
     body: Frame,
     segments: u32,
+    min_correlation: f64,
 }
 
 fn transpose(frame: &Frame) -> Frame {
@@ -76,7 +77,12 @@ impl Stitcher {
             previous: image.clone(),
             body: image,
             segments: 1,
+            min_correlation: MIN_CORRELATION,
         })
+    }
+
+    pub fn set_min_correlation(&mut self, value: f64) {
+        self.min_correlation = value.clamp(0.75, 0.96);
     }
 
     pub fn set_viewport(&mut self, rect: crate::pixels::Rect) -> Result<(), String> {
@@ -221,7 +227,7 @@ impl Stitcher {
         let Some(matched) = matcher.find_shift() else {
             return Progress::Mismatch;
         };
-        if matched.confidence < MIN_CORRELATION {
+        if matched.confidence < self.min_correlation {
             return Progress::Mismatch;
         }
         if matched.shift < 0 {

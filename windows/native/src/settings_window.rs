@@ -48,6 +48,31 @@ const BORDER_STYLES: &[&str] = &[
     "玫瑰绯红",
     "高对比",
 ];
+const GALLERY_THEMES: &[&str] = &[
+    "现代卡片",
+    "扭绞麻绳",
+    "徕卡伞绳",
+    "双轨垂绳",
+    "编织宽带",
+    "暗房胶片",
+    "日光白胶片",
+];
+const PIN_FRAMES: &[&str] = &[
+    "极简无框",
+    "磨砂画框",
+    "自适应溢光",
+    "暗夜悬浮",
+    "暖白相纸",
+    "霓虹强调",
+];
+const TRANSLATE_STYLES: &[&str] = &[
+    "分块卡片",
+    "语义胶囊",
+    "聚光取词",
+    "双语高亮",
+    "灵动岛",
+];
+const LONGSHOT_OVERLAPS: &[&str] = &["宽松", "标准", "严格"];
 const OCR_ENGINES: &[&str] = &["自动", "高精度", "系统 OCR", "Tesseract"];
 const OCR_LANGS: &[(&str, &str)] = &[
     ("", "自动"),
@@ -62,6 +87,10 @@ enum HitAction {
     ToggleGeneral(&'static str, bool),
     SetFormat(&'static str),
     CycleBorderStyle,
+    CycleGalleryTheme,
+    CyclePinFrame,
+    CycleTranslateStyle,
+    SetLongShotOverlap(u64),
     ToggleRecBool(&'static str, bool),
     SetOcrEngine(u64),
     SetOcrLang(&'static str),
@@ -750,6 +779,30 @@ unsafe fn render_capture_media_tab(ui: &UiCanvas<'_>, state: &mut State, left: f
             i + 1 < rows.len(),
         );
     }
+
+    y += ui.dp(14.0);
+    let ls_card = rect_f(left, y, right, y + ui.dp(58.0));
+    ui.draw_card(ls_card, 10.0);
+    ui.draw_text(
+        "长截图拼接重叠精度",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(200.0), y + ui.dp(58.0)),
+        13.0,
+        1,
+        Align::Left,
+        ui.palette.text,
+        false,
+    );
+    let overlap_sel = (state.general["LongShotOverlap"].as_u64().unwrap_or(1) as usize)
+        .min(LONGSHOT_OVERLAPS.len() - 1);
+    let ls_seg = rect_f(
+        (right - ui.dp(240.0)).max(left + ui.dp(190.0)),
+        y + ui.dp(12.0),
+        right - ui.dp(16.0),
+        y + ui.dp(46.0),
+    );
+    draw_segmented(ui, state, ls_seg, LONGSHOT_OVERLAPS, overlap_sel, |idx| {
+        HitAction::SetLongShotOverlap(idx as u64)
+    });
 }
 
 unsafe fn render_privacy_translation_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, right: f32, mut y: f32) {
@@ -806,6 +859,39 @@ unsafe fn render_privacy_translation_tab(ui: &UiCanvas<'_>, state: &mut State, l
         action: HitAction::OpenTranslation,
         disabled: false,
     });
+
+    y += ui.dp(142.0);
+    let tr_card = rect_f(left, y, right, y + ui.dp(58.0));
+    ui.draw_card(tr_card, 10.0);
+    ui.draw_text(
+        "截图秒译浮卡风格（5 套）",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(240.0), y + ui.dp(58.0)),
+        13.0,
+        1,
+        Align::Left,
+        p.text,
+        false,
+    );
+    let tr_idx = (state.general["QuickTranslateStyle"].as_u64().unwrap_or(0) as usize)
+        % TRANSLATE_STYLES.len();
+    let tr_btn = rect_f(
+        right - ui.dp(156.0),
+        y + ui.dp(12.0),
+        right - ui.dp(16.0),
+        y + ui.dp(46.0),
+    );
+    ui.draw_button(
+        tr_btn,
+        &format!("{} ▸", TRANSLATE_STYLES[tr_idx]),
+        ButtonTone::Secondary,
+        state.is_hovered(tr_btn),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: tr_btn,
+        action: HitAction::CycleTranslateStyle,
+        disabled: false,
+    });
 }
 
 unsafe fn render_shortcuts_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, right: f32, mut y: f32) {
@@ -859,6 +945,76 @@ unsafe fn render_shortcuts_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, 
         }
         y += row_h;
     }
+
+    y += ui.dp(14.0);
+    let theme_h = ui.dp(56.0) * 2.0;
+    ui.draw_card(rect_f(left, y, right, y + theme_h), 10.0);
+    let gal_idx = (state.general["GalleryTheme"].as_u64().unwrap_or(0) as usize)
+        % GALLERY_THEMES.len();
+    ui.draw_text(
+        "侧边画廊悬挂材质（7 套）",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(250.0), y + ui.dp(56.0)),
+        13.0,
+        1,
+        Align::Left,
+        p.text,
+        false,
+    );
+    let gal_btn = rect_f(
+        right - ui.dp(156.0),
+        y + ui.dp(11.0),
+        right - ui.dp(16.0),
+        y + ui.dp(45.0),
+    );
+    ui.draw_button(
+        gal_btn,
+        &format!("{} ▸", GALLERY_THEMES[gal_idx]),
+        ButtonTone::Secondary,
+        state.is_hovered(gal_btn),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: gal_btn,
+        action: HitAction::CycleGalleryTheme,
+        disabled: false,
+    });
+
+    y += ui.dp(56.0);
+    ui.draw_line(
+        D2D_POINT_2F { x: left + ui.dp(16.0), y },
+        D2D_POINT_2F { x: right - ui.dp(16.0), y },
+        p.divider,
+        1.0,
+    );
+    let pin_idx =
+        (state.general["PinFrameStyle"].as_u64().unwrap_or(0) as usize) % PIN_FRAMES.len();
+    ui.draw_text(
+        "桌面贴图画框质感（6 套）",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(250.0), y + ui.dp(56.0)),
+        13.0,
+        1,
+        Align::Left,
+        p.text,
+        false,
+    );
+    let pin_btn = rect_f(
+        right - ui.dp(156.0),
+        y + ui.dp(11.0),
+        right - ui.dp(16.0),
+        y + ui.dp(45.0),
+    );
+    ui.draw_button(
+        pin_btn,
+        &format!("{} ▸", PIN_FRAMES[pin_idx]),
+        ButtonTone::Secondary,
+        state.is_hovered(pin_btn),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: pin_btn,
+        action: HitAction::CyclePinFrame,
+        disabled: false,
+    });
 }
 
 unsafe fn execute(hwnd: HWND, state: &mut State, action: HitAction) {
@@ -883,6 +1039,30 @@ unsafe fn execute(hwnd: HWND, state: &mut State, action: HitAction) {
                 m.insert("SelectionBorderStyle".to_owned(), Value::from(next));
             })
         }
+        HitAction::CycleGalleryTheme => {
+            let next = (state.general["GalleryTheme"].as_u64().unwrap_or(0) + 1)
+                % (GALLERY_THEMES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("GalleryTheme".to_owned(), Value::from(next));
+            })
+        }
+        HitAction::CyclePinFrame => {
+            let next = (state.general["PinFrameStyle"].as_u64().unwrap_or(0) + 1)
+                % (PIN_FRAMES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("PinFrameStyle".to_owned(), Value::from(next));
+            })
+        }
+        HitAction::CycleTranslateStyle => {
+            let next = (state.general["QuickTranslateStyle"].as_u64().unwrap_or(0) + 1)
+                % (TRANSLATE_STYLES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("QuickTranslateStyle".to_owned(), Value::from(next));
+            })
+        }
+        HitAction::SetLongShotOverlap(mode) => floating::update_settings(|m| {
+            m.insert("LongShotOverlap".to_owned(), Value::from(mode));
+        }),
         HitAction::ToggleRecord60Fps => {
             let next = if state.general["RecordFrameRate"].as_u64() == Some(60) {
                 30

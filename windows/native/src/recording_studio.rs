@@ -14,6 +14,9 @@ pub enum Backdrop {
     Slate,
     Light,
     Dark,
+    Aurora,
+    Sunset,
+    Ocean,
 }
 impl Backdrop {
     pub fn next(self) -> Self {
@@ -21,7 +24,10 @@ impl Backdrop {
             Self::None => Self::Slate,
             Self::Slate => Self::Light,
             Self::Light => Self::Dark,
-            Self::Dark => Self::None,
+            Self::Dark => Self::Aurora,
+            Self::Aurora => Self::Sunset,
+            Self::Sunset => Self::Ocean,
+            Self::Ocean => Self::None,
         }
     }
     pub fn label(self) -> &'static str {
@@ -30,13 +36,55 @@ impl Backdrop {
             Self::Slate => "蓝灰圆角",
             Self::Light => "浅色圆角",
             Self::Dark => "深色圆角",
+            Self::Aurora => "极光渐变",
+            Self::Sunset => "暮光暖橙",
+            Self::Ocean => "深海微光",
         }
     }
-    fn color(self) -> [u8; 4] {
+    fn gradient(self) -> ([u8; 4], [u8; 4]) {
         match self {
-            Self::Slate => [62, 81, 113, 255],
-            Self::Light => [237, 239, 243, 255],
-            _ => [24, 26, 32, 255],
+            Self::Slate => ([62, 81, 113, 255], [62, 81, 113, 255]),
+            Self::Light => ([237, 239, 243, 255], [237, 239, 243, 255]),
+            Self::Aurora => ([56, 189, 248, 255], [139, 92, 246, 255]),
+            Self::Sunset => ([251, 146, 60, 255], [236, 72, 153, 255]),
+            Self::Ocean => ([15, 23, 42, 255], [14, 116, 144, 255]),
+            _ => ([24, 26, 32, 255], [24, 26, 32, 255]),
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum AspectRatio {
+    #[default]
+    Original,
+    Wide16x9,
+    Square1x1,
+    Vertical9x16,
+}
+
+impl AspectRatio {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Original => Self::Wide16x9,
+            Self::Wide16x9 => Self::Square1x1,
+            Self::Square1x1 => Self::Vertical9x16,
+            Self::Vertical9x16 => Self::Original,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Original => "原比例",
+            Self::Wide16x9 => "16:9",
+            Self::Square1x1 => "1:1",
+            Self::Vertical9x16 => "9:16",
+        }
+    }
+    fn ratio(self) -> Option<f64> {
+        match self {
+            Self::Original => None,
+            Self::Wide16x9 => Some(16.0 / 9.0),
+            Self::Square1x1 => Some(1.0),
+            Self::Vertical9x16 => Some(9.0 / 16.0),
         }
     }
 }
@@ -44,17 +92,68 @@ impl Backdrop {
 // Frame size stays unchanged. Scale the entire recording inside the backing canvas
 // before clipping its corners so that no edge of a user's desktop is cropped.
 pub fn backdrop(pixels: &mut Vec<u8>, width: u32, height: u32, theme: Backdrop, bgra: bool) {
-    if theme == Backdrop::None || width < 8 || height < 8 {
+    backdrop_framed(pixels, width, height, theme, AspectRatio::Original, bgra);
+}
+
+pub fn backdrop_framed(
+    pixels: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    theme: Backdrop,
+    aspect: AspectRatio,
+    bgra: bool,
+) {
+    let effective_theme = if theme == Backdrop::None && aspect != AspectRatio::Original {
+        Backdrop::Dark
+    } else {
+        theme
+    };
+    if effective_theme == Backdrop::None || width < 8 || height < 8 {
         return;
     }
     let pad = (width.min(height) / 20).clamp(2, 64);
-    let (w, h) = (width - 2 * pad, height - 2 * pad);
+    let max_w = width - 2 * pad;
+    let max_h = height - 2 * pad;
+    let (w, h) = if let Some(target_r) = aspect.ratio() {
+        let cur_r = f64::from(max_w) / f64::from(max_h);
+        if cur_r > target_r {
+            let nw = (f64::from(max_h) * target_r).round().max(4.0) as u32;
+            (nw.min(max_w), max_h)
+        } else {
+            let nh = (f64::from(max_w) / target_r).round().max(4.0) as u32;
+            (max_w, nh.min(max_h))
+        }
+    } else {
+        (max_w, max_h)
+    };
+    let off_x = (width - w) / 2;
+    let off_y = (height - h) / 2;
     let radius = (w.min(h) / 15).clamp(1, 24);
-    let mut color = theme.color();
+    let (mut c0, mut c1) = effective_theme.gradient();
     if bgra {
-        color.swap(0, 2);
+        c0.swap(0, 2);
+        c1.swap(0, 2);
     }
-    let mut out = color.repeat(width as usize * height as usize);
+    let mut out = vec![0u8; width as usize * height as usize * 4];
+    if c0 == c1 {
+        for chunk in out.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&c0);
+        }
+    } else {
+        let denom = (width + height).max(2) as f32;
+        for y in 0..height {
+            for x in 0..width {
+                let t = (x + y) as f32 / denom;
+                let dst = (y as usize * width as usize + x as usize) * 4;
+                for ch in 0..3 {
+                    out[dst + ch] = (f32::from(c0[ch]) * (1.0 - t) + f32::from(c1[ch]) * t)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                }
+                out[dst + 3] = 255;
+            }
+        }
+    }
     for y in 0..h {
         for x in 0..w {
             let dx = radius.saturating_sub(x.min(w - 1 - x));
@@ -65,7 +164,7 @@ pub fn backdrop(pixels: &mut Vec<u8>, width: u32, height: u32, theme: Backdrop, 
             let sx = (u64::from(x) * u64::from(width) / u64::from(w)) as usize;
             let sy = (u64::from(y) * u64::from(height) / u64::from(h)) as usize;
             let from = (sy * width as usize + sx) * 4;
-            let to = ((y + pad) as usize * width as usize + (x + pad) as usize) * 4;
+            let to = ((y + off_y) as usize * width as usize + (x + off_x) as usize) * 4;
             out[to..to + 4].copy_from_slice(&pixels[from..from + 4]);
         }
     }
@@ -79,6 +178,8 @@ pub struct Style {
     pub audio: AudioEdits,
     pub speed: f64,
     pub backdrop: Backdrop,
+    pub aspect: AspectRatio,
+    pub motion_blur: bool,
 }
 impl Default for Style {
     fn default() -> Self {
@@ -88,6 +189,8 @@ impl Default for Style {
             easing: Default::default(),
             audio: Default::default(),
             backdrop: Backdrop::None,
+            aspect: AspectRatio::Original,
+            motion_blur: false,
         }
     }
 }
@@ -96,6 +199,7 @@ impl Style {
         !self.shots.is_empty()
             || self.audio != AudioEdits::default()
             || self.backdrop != Backdrop::None
+            || self.aspect != AspectRatio::Original
             || (self.speed - 1.0).abs() > 0.00001
     }
     pub fn gif_delay(&self, start: u64, end: u64, origin: u64) -> u64 {
@@ -253,6 +357,7 @@ pub fn transcode(
                         let length = w as usize * h as usize * 3 / 2;
                         let encoded = if marks.is_empty()
                             && style.backdrop == Backdrop::None
+                            && style.aspect == AspectRatio::Original
                             && style.shots.is_empty()
                             && bytes.len() == length
                         {
@@ -273,15 +378,16 @@ pub fn transcode(
                                     mark.paint(mark.rect, &mut rgba, w, h, false);
                                 }
                             }
-                            super::zoom::render(
+                            super::zoom::render_with_blur(
                                 &mut rgba,
                                 w,
                                 h,
                                 &style.shots,
                                 timeline_origin + stamp as f64 / 10_000_000.,
                                 style.easing,
+                                style.motion_blur,
                             );
-                            backdrop(&mut rgba, w, h, style.backdrop, false);
+                            backdrop_framed(&mut rgba, w, h, style.backdrop, style.aspect, false);
                             for p in rgba.chunks_exact_mut(4) {
                                 p.swap(0, 2);
                             }

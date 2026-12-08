@@ -40,6 +40,8 @@ const ADD_ZOOM: usize = 116;
 const SET_FOCUS: usize = 117;
 const UNDO_ZOOM: usize = 118;
 const EASING: usize = 119;
+const ASPECT: usize = 120;
+const SCRUB: usize = 121;
 const MASK_FROM: usize = 201;
 const MASK_TO: usize = 202;
 
@@ -57,6 +59,8 @@ struct Review {
     focus: (f64, f64),
     kind: trim::Kind,
     marks: Vec<trim::Mark>,
+    timeline_shots: Vec<super::zoom::Shot>,
+    scrub_target: Option<f64>,
     rendered: bool,
     command: usize,
 }
@@ -245,13 +249,41 @@ impl Review {
                 bottom: (viewport.bottom - background.top) as f32,
             };
             ui.draw_bgra(dst, self.frame.width, self.frame.height, &composed);
-            // Visual timeline strip at bottom of preview stage showing timed marks + playhead
+            // Multi-track interactive timeline strip: Track 1 = Zoom shots (blue), Track 2 = Marks (amber)
             if self.info.seconds > 0.05 {
                 let bar_l = 14.0_f32;
                 let bar_r = (VIEW_W as f32 - 14.0).max(bar_l + 40.0);
-                let bar_b = VIEW_H as f32 - 8.0;
-                let bar_t = bar_b - 6.0;
                 let bar_w = bar_r - bar_l;
+                // Track 1: Zoom shots
+                let z_t = VIEW_H as f32 - 20.0;
+                let z_b = z_t + 5.0;
+                ui.fill_rounded(
+                    D2D_RECT_F {
+                        left: bar_l,
+                        top: z_t,
+                        right: bar_r,
+                        bottom: z_b,
+                    },
+                    2.5,
+                    crate::ui_controls::rgba(255, 255, 255, 0.14),
+                );
+                for shot in &self.timeline_shots {
+                    let s0 = (shot.start / self.info.seconds).clamp(0.0, 1.0) as f32;
+                    let s1 = (shot.end / self.info.seconds).clamp(f64::from(s0), 1.0) as f32;
+                    ui.fill_rounded(
+                        D2D_RECT_F {
+                            left: bar_l + s0 * bar_w,
+                            top: z_t,
+                            right: (bar_l + s1 * bar_w).max(bar_l + s0 * bar_w + 4.0),
+                            bottom: z_b,
+                        },
+                        2.5,
+                        ui.palette.accent,
+                    );
+                }
+                // Track 2: Timed annotations
+                let bar_b = VIEW_H as f32 - 7.0;
+                let bar_t = bar_b - 5.0;
                 ui.fill_rounded(
                     D2D_RECT_F {
                         left: bar_l,
@@ -259,7 +291,7 @@ impl Review {
                         right: bar_r,
                         bottom: bar_b,
                     },
-                    3.0,
+                    2.5,
                     crate::ui_controls::rgba(255, 255, 255, 0.22),
                 );
                 for mark in &self.marks {
@@ -272,7 +304,7 @@ impl Review {
                             right: (bar_l + s1 * bar_w).max(bar_l + s0 * bar_w + 4.0),
                             bottom: bar_b,
                         },
-                        3.0,
+                        2.5,
                         ui.palette.warning,
                     );
                 }
@@ -281,12 +313,12 @@ impl Review {
                 ui.fill_rounded(
                     D2D_RECT_F {
                         left: (head_x - 2.0).max(bar_l),
-                        top: bar_t - 3.0,
+                        top: z_t - 3.0,
                         right: (head_x + 2.0).min(bar_r),
                         bottom: bar_b + 3.0,
                     },
                     2.0,
-                    ui.palette.accent,
+                    crate::ui_controls::rgba(255, 255, 255, 0.96),
                 );
             }
             ui.stroke_rounded(
@@ -349,6 +381,18 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             0
         }
         WM_LBUTTONDOWN => {
+            // Interactive scrub on the bottom multi-track timeline strip
+            if state.info.seconds > 0.05
+                && x >= 22
+                && x <= 8 + VIEW_W - 14
+                && y >= 8 + VIEW_H - 24
+                && y <= 8 + VIEW_H
+            {
+                let frac = (f64::from(x - 22) / f64::from((VIEW_W - 28).max(1))).clamp(0.0, 1.0);
+                state.scrub_target = Some(frac * state.info.seconds);
+                state.command = SCRUB;
+                return 0;
+            }
             let r = state.viewport();
             if r.left <= x && x < r.right && r.top <= y && y < r.bottom {
                 let point = state.image_point(x, y);
@@ -539,6 +583,8 @@ pub fn show(
         command: 0,
         kind: trim::Kind::Redact,
         marks: Vec::new(),
+        timeline_shots: Vec::new(),
+        scrub_target: None,
         rendered: false,
     });
     unsafe {
@@ -661,8 +707,10 @@ pub fn show(
         let auto = checkbox("自动聚焦", 171, zrow, 109, AUTO_ZOOM)?;
         button("选手动焦点", 284, zrow, 113, ADD_ZOOM)?;
         button("撤销镜头", 401, zrow, 99, UNDO_ZOOM)?;
-        let curve = button("电影缓动", 506, zrow, 113, EASING)?;
+        let curve = button("电影缓动", 506, zrow, 96, EASING)?;
+        let aspect_btn = button("原比例", 608, zrow, 96, ASPECT)?;
         let mut easing = super::zoom::Easing::Cinema;
+        let mut aspect = super::studio::AspectRatio::Original;
         let mut shots = Vec::<super::zoom::Shot>::new();
         let mut auto_shots = Vec::<super::zoom::Shot>::new();
         let bottom = zrow + 33;
@@ -754,6 +802,14 @@ pub fn show(
                             }
                             _ => {}
                         }
+                        state.timeline_shots = {
+                            let mut all = shots.clone();
+                            all.extend(auto_shots.iter().copied().filter(|a| {
+                                !shots.iter().any(|m| m.start < a.end && a.start < m.end)
+                            }));
+                            all
+                        };
+                        InvalidateRect(window, null(), 0);
                         SetWindowTextW(
                             status,
                             wide(&format!(
@@ -763,6 +819,21 @@ pub fn show(
                             ))
                             .as_ptr(),
                         );
+                    }
+                    ASPECT => {
+                        aspect = aspect.next();
+                        SetWindowTextW(aspect_btn, wide(aspect.label()).as_ptr());
+                    }
+                    SCRUB => {
+                        if let Some(sec) = state.scrub_target.take() {
+                            gif_play = None;
+                            let sec = sec.clamp(0.0, (info.seconds - 0.001).max(0.0));
+                            state.rendered = false;
+                            state.frame = trim::thumbnail(src, gif, sec, info)?;
+                            state.displayed = sec;
+                            SetWindowTextW(seek, wide(&format!("{sec:.3}")).as_ptr());
+                            InvalidateRect(window, null(), 0);
+                        }
                     }
                     THEME => {
                         backdrop = backdrop.next();
@@ -876,6 +947,8 @@ pub fn show(
                                     Default::default()
                                 },
                                 backdrop,
+                                aspect,
+                                motion_blur: true,
                             },
                             start: number(from)?,
                             end: number(to)?,

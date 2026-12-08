@@ -31,6 +31,7 @@ struct Row {
 struct View {
     folder: PathBuf,
     gallery: bool,
+    gallery_theme: Cell<u8>,
     limit: usize,
     rows: RefCell<Vec<Row>>,
     preview: RefCell<Option<Rc<Frame>>>,
@@ -88,9 +89,11 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
         .and_then(|d| read_json(&d.join("settings.json")))
         .unwrap_or(Value::Null);
     let n = prefs["GalleryMaxItems"].as_u64().unwrap_or(6);
+    let gallery_theme = prefs["GalleryTheme"].as_u64().unwrap_or(0) as u8;
     let view = Rc::new(View {
         folder,
         gallery,
+        gallery_theme: Cell::new(gallery_theme),
         limit: if n == 0 { 6 } else { n.clamp(3, 12) as usize },
         rows: RefCell::new(Vec::new()),
         preview: RefCell::new(None),
@@ -765,33 +768,244 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let r = item.rcItem;
             let selected = item.itemState & ODS_SELECTED != 0;
             let dpi = GetDpiForWindow(hwnd).max(96);
+            let theme = view.gallery_theme.get() % 7;
+            let item_index = item.itemID;
             let painted_card = crate::ui_controls::paint_d2d(item.hDC, r, dpi, |ui| {
-                use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+                use windows::Win32::Graphics::Direct2D::Common::{D2D_POINT_2F, D2D_RECT_F};
                 let p = ui.palette;
                 let w_f = (r.right - r.left).max(1) as f32;
                 let h_f = (r.bottom - r.top).max(1) as f32;
-                ui.fill_rect(
-                    D2D_RECT_F {
-                        left: 0.0,
-                        top: 0.0,
-                        right: w_f,
-                        bottom: h_f,
-                    },
-                    p.canvas,
-                );
-                let card = D2D_RECT_F {
-                    left: 3.0,
-                    top: 2.0,
-                    right: (w_f - 3.0).max(4.0),
-                    bottom: (h_f - 2.0).max(4.0),
+                let full = D2D_RECT_F {
+                    left: 0.0,
+                    top: 0.0,
+                    right: w_f,
+                    bottom: h_f,
                 };
-                ui.fill_rounded(card, 9.0, if selected { p.card_hover } else { p.card });
-                ui.stroke_rounded(
-                    card,
-                    9.0,
-                    if selected { p.accent } else { p.card_border },
-                    if selected { 1.8 } else { 1.0 },
-                );
+                match theme {
+                    // 1: 扭绞麻绳
+                    1 => {
+                        ui.fill_rect(full, p.canvas);
+                        let rope_c = crate::ui_controls::rgba(176, 138, 86, 0.85);
+                        ui.draw_line(
+                            D2D_POINT_2F { x: w_f * 0.5 - 1.0, y: 0.0 },
+                            D2D_POINT_2F { x: w_f * 0.5 - 1.0, y: h_f },
+                            rope_c,
+                            3.0,
+                        );
+                        let card = D2D_RECT_F {
+                            left: 4.0,
+                            top: 4.0,
+                            right: (w_f - 4.0).max(5.0),
+                            bottom: (h_f - 2.0).max(5.0),
+                        };
+                        ui.fill_rounded(card, 7.0, if selected { p.card_hover } else { p.card });
+                        ui.stroke_rounded(
+                            card,
+                            7.0,
+                            if selected { p.accent } else { crate::ui_controls::rgba(176, 138, 86, 0.45) },
+                            if selected { 1.8 } else { 1.1 },
+                        );
+                        // Wooden peg clip at top center
+                        ui.fill_rounded(
+                            D2D_RECT_F {
+                                left: w_f * 0.5 - 10.0,
+                                top: 0.0,
+                                right: w_f * 0.5 + 10.0,
+                                bottom: 6.0,
+                            },
+                            2.5,
+                            crate::ui_controls::rgba(196, 152, 92, 0.96),
+                        );
+                    }
+                    // 2: 徕卡伞绳
+                    2 => {
+                        ui.fill_rect(full, p.canvas);
+                        ui.draw_line(
+                            D2D_POINT_2F { x: w_f * 0.5, y: 0.0 },
+                            D2D_POINT_2F { x: w_f * 0.5, y: h_f },
+                            crate::ui_controls::rgba(48, 52, 62, 0.95),
+                            3.5,
+                        );
+                        let card = D2D_RECT_F {
+                            left: 4.0,
+                            top: 4.0,
+                            right: (w_f - 4.0).max(5.0),
+                            bottom: (h_f - 2.0).max(5.0),
+                        };
+                        ui.fill_rounded(card, 8.0, if selected { p.card_hover } else { p.card });
+                        ui.stroke_rounded(
+                            card,
+                            8.0,
+                            if selected {
+                                crate::ui_controls::rgba(226, 46, 52, 0.96)
+                            } else {
+                                p.card_border
+                            },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                        // Crimson Leica accent tab
+                        ui.fill_rounded(
+                            D2D_RECT_F {
+                                left: w_f * 0.5 - 12.0,
+                                top: 0.5,
+                                right: w_f * 0.5 + 12.0,
+                                bottom: 5.5,
+                            },
+                            2.5,
+                            crate::ui_controls::rgba(220, 38, 48, 0.96),
+                        );
+                    }
+                    // 3: 双轨垂绳
+                    3 => {
+                        ui.fill_rect(full, p.canvas);
+                        let rail = crate::ui_controls::rgba(164, 174, 192, 0.65);
+                        ui.draw_line(
+                            D2D_POINT_2F { x: 10.0, y: 0.0 },
+                            D2D_POINT_2F { x: 10.0, y: h_f },
+                            rail,
+                            1.8,
+                        );
+                        ui.draw_line(
+                            D2D_POINT_2F { x: (w_f - 10.0).max(12.0), y: 0.0 },
+                            D2D_POINT_2F { x: (w_f - 10.0).max(12.0), y: h_f },
+                            rail,
+                            1.8,
+                        );
+                        let card = D2D_RECT_F {
+                            left: 4.0,
+                            top: 3.0,
+                            right: (w_f - 4.0).max(5.0),
+                            bottom: (h_f - 2.0).max(5.0),
+                        };
+                        ui.fill_rounded(card, 7.0, if selected { p.card_hover } else { p.card });
+                        ui.stroke_rounded(
+                            card,
+                            7.0,
+                            if selected { p.accent } else { rail },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                    }
+                    // 4: 编织宽带
+                    4 => {
+                        ui.fill_rect(full, p.canvas);
+                        ui.fill_rect(
+                            D2D_RECT_F {
+                                left: w_f * 0.5 - 18.0,
+                                top: 0.0,
+                                right: w_f * 0.5 + 18.0,
+                                bottom: h_f,
+                            },
+                            crate::ui_controls::rgba(68, 76, 94, 0.55),
+                        );
+                        let card = D2D_RECT_F {
+                            left: 3.0,
+                            top: 3.0,
+                            right: (w_f - 3.0).max(4.0),
+                            bottom: (h_f - 2.0).max(4.0),
+                        };
+                        ui.fill_rounded(card, 8.0, if selected { p.card_hover } else { p.card });
+                        ui.stroke_rounded(
+                            card,
+                            8.0,
+                            if selected { p.accent } else { p.card_border },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                    }
+                    // 5: 暗房胶片 (35mm dark film strip with sprocket perforations)
+                    5 => {
+                        ui.fill_rect(full, crate::ui_controls::rgba(16, 17, 21, 1.0));
+                        let hole_c = crate::ui_controls::rgba(235, 238, 246, 0.22);
+                        let mut sy = 6.0_f32;
+                        while sy + 8.0 < h_f {
+                            ui.fill_rounded(
+                                D2D_RECT_F { left: 2.0, top: sy, right: 6.5, bottom: sy + 7.5 },
+                                1.5,
+                                hole_c,
+                            );
+                            ui.fill_rounded(
+                                D2D_RECT_F {
+                                    left: (w_f - 6.5).max(8.0),
+                                    top: sy,
+                                    right: (w_f - 2.0).max(10.0),
+                                    bottom: sy + 7.5,
+                                },
+                                1.5,
+                                hole_c,
+                            );
+                            sy += 16.0;
+                        }
+                        let frame_r = D2D_RECT_F {
+                            left: 9.0,
+                            top: 3.0,
+                            right: (w_f - 9.0).max(10.0),
+                            bottom: (h_f - 3.0).max(5.0),
+                        };
+                        ui.stroke_rounded(
+                            frame_r,
+                            3.0,
+                            if selected {
+                                crate::ui_controls::rgba(255, 176, 46, 0.96)
+                            } else {
+                                crate::ui_controls::rgba(255, 176, 46, 0.35)
+                            },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                    }
+                    // 6: 日光白胶片 (archival white slide film strip)
+                    6 => {
+                        ui.fill_rect(full, crate::ui_controls::rgba(246, 245, 241, 1.0));
+                        let hole_c = crate::ui_controls::rgba(40, 44, 54, 0.16);
+                        let mut sy = 6.0_f32;
+                        while sy + 8.0 < h_f {
+                            ui.fill_rounded(
+                                D2D_RECT_F { left: 2.0, top: sy, right: 6.5, bottom: sy + 7.5 },
+                                1.5,
+                                hole_c,
+                            );
+                            ui.fill_rounded(
+                                D2D_RECT_F {
+                                    left: (w_f - 6.5).max(8.0),
+                                    top: sy,
+                                    right: (w_f - 2.0).max(10.0),
+                                    bottom: sy + 7.5,
+                                },
+                                1.5,
+                                hole_c,
+                            );
+                            sy += 16.0;
+                        }
+                        let frame_r = D2D_RECT_F {
+                            left: 9.0,
+                            top: 3.0,
+                            right: (w_f - 9.0).max(10.0),
+                            bottom: (h_f - 3.0).max(5.0),
+                        };
+                        ui.stroke_rounded(
+                            frame_r,
+                            3.0,
+                            if selected { p.accent } else { crate::ui_controls::rgba(140, 145, 158, 0.45) },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                    }
+                    // 0: 经典现代卡片
+                    _ => {
+                        ui.fill_rect(full, p.canvas);
+                        let card = D2D_RECT_F {
+                            left: 3.0,
+                            top: 2.0,
+                            right: (w_f - 3.0).max(4.0),
+                            bottom: (h_f - 2.0).max(4.0),
+                        };
+                        ui.fill_rounded(card, 9.0, if selected { p.card_hover } else { p.card });
+                        ui.stroke_rounded(
+                            card,
+                            9.0,
+                            if selected { p.accent } else { p.card_border },
+                            if selected { 1.8 } else { 1.0 },
+                        );
+                    }
+                }
+                let _ = item_index;
             });
             if !painted_card {
                 FillRect(

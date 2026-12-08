@@ -28,14 +28,24 @@ const ENGINES: &[(&str, &str)] = &[
     ("Google", "Google"),
     ("Baidu", "百度"),
     ("DeepL", "DeepL"),
+    ("Local", "本机"),
     ("DeepSeek", "DeepSeek"),
     ("Qwen", "千问"),
     ("Custom", "自定义"),
 ];
 
+const CARD_STYLES: &[&str] = &[
+    "分块卡片",
+    "语义胶囊",
+    "聚光取词",
+    "双语高亮",
+    "灵动岛",
+];
+
 #[derive(Clone)]
 enum HitAction {
     Engine(&'static str),
+    CycleCardStyle,
     ToggleOverlay,
     CopyResult,
     OpenFull,
@@ -58,6 +68,7 @@ struct WindowState {
     frame: Frame,
     shared: Arc<Mutex<SharedState>>,
     service: String,
+    card_style: u8,
     overlay_mode: bool,
     peeking: bool,
     scroll_y: f32,
@@ -141,6 +152,10 @@ pub(super) unsafe fn show(frame: Frame) -> Result<(), String> {
     crate::ui_theme::set_border_color(hwnd, 0x004a443e);
 
     let service = crate::translation::current_service();
+    let card_style = super::floating::config()
+        .ok()
+        .and_then(|v| v["QuickTranslateStyle"].as_u64())
+        .unwrap_or(0) as u8;
     let shared = Arc::new(Mutex::new(SharedState {
         generation: 1,
         status: "正在识别选区文字…".into(),
@@ -151,6 +166,7 @@ pub(super) unsafe fn show(frame: Frame) -> Result<(), String> {
         frame: frame.clone(),
         shared: Arc::clone(&shared),
         service: service.clone(),
+        card_style,
         overlay_mode: false,
         peeking: false,
         scroll_y: 0.0,
@@ -240,8 +256,19 @@ fn run_translation_only(
             PostMessageW(h, WM_TRANSLATE_UPDATE, 0, 0);
         }
     };
-    let result = crate::translation::prepare_service(&service)
-        .and_then(|profile| profile.translate(&source_text));
+    let result = crate::translation::prepare_service(&service).and_then(|profile| {
+        let mut live = String::new();
+        profile.translate_streaming(&source_text, |delta| {
+            live.push_str(delta);
+            if let Ok(mut g) = shared.lock() {
+                if g.generation == generation {
+                    g.translated = live.clone();
+                    g.status = format!("{service} · 流式译文中…");
+                }
+            }
+            notify();
+        })
+    });
     if let Ok(mut g) = shared.lock() {
         if g.generation != generation {
             return;
@@ -315,6 +342,7 @@ unsafe fn paint(hwnd: HWND, state: &mut WindowState) {
         .unwrap_or_default();
 
     let mut new_hits = Vec::new();
+    let card_style = state.card_style % (CARD_STYLES.len() as u8);
     let overlay_mode = state.overlay_mode;
     let peeking = state.peeking;
     let active_service = state.service.clone();
@@ -324,7 +352,18 @@ unsafe fn paint(hwnd: HWND, state: &mut WindowState) {
     let frame = &state.frame;
 
     paint_d2d(dc, client, dpi, |ui: &UiCanvas<'_>| {
-        let p = ui.palette;
+        let mut p = ui.palette;
+        if card_style == 4 {
+            // 灵动岛气泡：深邃纯黑高对比玻璃质感
+            p.canvas = crate::ui_controls::rgba(11, 12, 16, 1.0);
+            p.sidebar = crate::ui_controls::rgba(16, 18, 24, 1.0);
+            p.card = crate::ui_controls::rgba(22, 24, 32, 1.0);
+            p.text = crate::ui_controls::rgba(248, 250, 252, 0.98);
+            p.muted = crate::ui_controls::rgba(160, 170, 188, 0.92);
+        } else if card_style == 2 {
+            // 聚光取词：高亮聚光焦点色
+            p.accent = crate::ui_controls::rgba(245, 158, 11, 1.0);
+        }
         let w = client.right.max(1) as f32;
         let h = client.bottom.max(1) as f32;
 
@@ -351,14 +390,14 @@ unsafe fn paint(hwnd: HWND, state: &mut WindowState) {
             p.sidebar,
         );
         ui.draw_text(
-            "TapSnap · 截图秒译",
+            "TapSnap · 秒译",
             D2D_RECT_F {
-                left: ui.dp(14.0),
+                left: ui.dp(12.0),
                 top: 0.0,
-                right: ui.dp(180.0),
+                right: ui.dp(130.0),
                 bottom: header_h,
             },
-            13.5,
+            13.0,
             1,
             Align::Left,
             p.text,
@@ -369,27 +408,33 @@ unsafe fn paint(hwnd: HWND, state: &mut WindowState) {
         let btn_h = ui.dp(26.0);
         let btn_y = (header_h - btn_h) * 0.5;
         let close_r = D2D_RECT_F {
-            left: w - ui.dp(34.0),
+            left: w - ui.dp(32.0),
             top: btn_y,
-            right: w - ui.dp(10.0),
+            right: w - ui.dp(8.0),
             bottom: btn_y + btn_h,
         };
         let full_r = D2D_RECT_F {
-            left: close_r.left - ui.dp(74.0),
+            left: close_r.left - ui.dp(62.0),
             top: btn_y,
-            right: close_r.left - ui.dp(6.0),
+            right: close_r.left - ui.dp(5.0),
+            bottom: btn_y + btn_h,
+        };
+        let style_r = D2D_RECT_F {
+            left: full_r.left - ui.dp(74.0),
+            top: btn_y,
+            right: full_r.left - ui.dp(5.0),
             bottom: btn_y + btn_h,
         };
         let mode_r = D2D_RECT_F {
-            left: full_r.left - ui.dp(78.0),
+            left: style_r.left - ui.dp(74.0),
             top: btn_y,
-            right: full_r.left - ui.dp(6.0),
+            right: style_r.left - ui.dp(5.0),
             bottom: btn_y + btn_h,
         };
         let copy_r = D2D_RECT_F {
-            left: mode_r.left - ui.dp(76.0),
+            left: mode_r.left - ui.dp(74.0),
             top: btn_y,
-            right: mode_r.left - ui.dp(6.0),
+            right: mode_r.left - ui.dp(5.0),
             bottom: btn_y + btn_h,
         };
 
@@ -409,6 +454,12 @@ unsafe fn paint(hwnd: HWND, state: &mut WindowState) {
             if overlay_mode { "卡片对照" } else { "原图覆译" },
             ButtonTone::Secondary,
             HitAction::ToggleOverlay,
+        );
+        push_btn(
+            style_r,
+            CARD_STYLES[card_style as usize],
+            ButtonTone::Subtle,
+            HitAction::CycleCardStyle,
         );
         push_btn(full_r, "完整窗", ButtonTone::Subtle, HitAction::OpenFull);
         push_btn(close_r, "✕", ButtonTone::Subtle, HitAction::Close);
@@ -705,6 +756,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 match act {
                     HitAction::Close => {
                         DestroyWindow(hwnd);
+                    }
+                    HitAction::CycleCardStyle => {
+                        if let Ok(mut s) = rc.try_borrow_mut() {
+                            s.card_style = (s.card_style + 1) % (CARD_STYLES.len() as u8);
+                            let next = s.card_style;
+                            let _ = super::floating::update_settings(|m| {
+                                m.insert(
+                                    "QuickTranslateStyle".to_owned(),
+                                    serde_json::Value::from(next),
+                                );
+                            });
+                        }
+                        InvalidateRect(hwnd, null(), 0);
                     }
                     HitAction::ToggleOverlay => {
                         if let Ok(mut s) = rc.try_borrow_mut() {

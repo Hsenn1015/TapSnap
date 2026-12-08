@@ -149,6 +149,18 @@ pub fn render(
     at: f64,
     easing: Easing,
 ) {
+    render_with_blur(data, width, height, shots, at, easing, false);
+}
+
+pub fn render_with_blur(
+    data: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    shots: &[Shot],
+    at: f64,
+    easing: Easing,
+    motion_blur: bool,
+) {
     let Some(shot) = shots.iter().find(|s| s.start <= at && at < s.end) else {
         return;
     };
@@ -170,6 +182,39 @@ pub fn render(
         let row = (y0 + f64::from(y) / zoom) as usize * width as usize * 4;
         for x in &xs {
             out.extend_from_slice(&data[row + x..row + x + 4]);
+        }
+    }
+    // Apply lightweight 3-tap radial motion blur during active camera push/pull transitions.
+    if motion_blur && fraction > 0.04 && fraction < 0.92 && width >= 16 && height >= 16 {
+        let strength = ((1.0 - (fraction * 2.0 - 1.0).abs()) * 0.018 * (shot.scale - 1.0))
+            .clamp(0.0, 0.035);
+        if strength > 0.002 {
+            let cx = shot.x * f64::from(width);
+            let cy = shot.y * f64::from(height);
+            let mut blurred = out.clone();
+            let iw = width as usize;
+            let ih = height as usize;
+            for y in 0..ih {
+                let dy = y as f64 - cy;
+                for x in 0..iw {
+                    let dx = x as f64 - cx;
+                    let sx1 = ((x as f64 - dx * strength).round() as isize).clamp(0, iw as isize - 1) as usize;
+                    let sy1 = ((y as f64 - dy * strength).round() as isize).clamp(0, ih as isize - 1) as usize;
+                    let sx2 = ((x as f64 + dx * strength).round() as isize).clamp(0, iw as isize - 1) as usize;
+                    let sy2 = ((y as f64 + dy * strength).round() as isize).clamp(0, ih as isize - 1) as usize;
+                    let i0 = (y * iw + x) * 4;
+                    let i1 = (sy1 * iw + sx1) * 4;
+                    let i2 = (sy2 * iw + sx2) * 4;
+                    for c in 0..3 {
+                        blurred[i0 + c] = ((u16::from(out[i0 + c]) * 2
+                            + u16::from(out[i1 + c])
+                            + u16::from(out[i2 + c]))
+                            / 4) as u8;
+                    }
+                }
+            }
+            *data = blurred;
+            return;
         }
     }
     *data = out;

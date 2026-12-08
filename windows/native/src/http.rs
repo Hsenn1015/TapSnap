@@ -171,6 +171,136 @@ pub(crate) fn request(
     }
 }
 
+/// Streams a POST SSE (text/event-stream) response line-by-line via WinHTTP.
+pub(crate) fn request_sse(
+    url: &Url,
+    headers: &[(String, String)],
+    body: &[u8],
+    mut on_line: impl FnMut(&str),
+) -> Result<(), String> {
+    if headers
+        .iter()
+        .any(|(k, v)| k.contains(['\r', '\n', '\0']) || v.contains(['\r', '\n', '\0']))
+    {
+        return Err("翻译服务的请求头含有无效字符。".into());
+    }
+    let local = loopback(url);
+    let host = match url.host().ok_or("缺少翻译服务主机地址。")? {
+        url::Host::Ipv6(ip) => ip.to_string(),
+        other => other.to_string(),
+    };
+    let path = &url[url::Position::BeforePath..url::Position::AfterQuery];
+    let method = wide("POST");
+    let header_text = wide(
+        &headers
+            .iter()
+            .map(|(k, v)| format!("{k}: {v}\r\n"))
+            .collect::<String>(),
+    );
+    let body_len = u32::try_from(body.len()).map_err(|_| "翻译内容过长。")?;
+    unsafe {
+        let proxy = if local {
+            WINHTTP_ACCESS_TYPE_NO_PROXY
+        } else {
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+        };
+        let session = Handle::new(WinHttpOpen(
+            w!("TapSnap/1.0"),
+            proxy,
+            ptr::null(),
+            ptr::null(),
+            0,
+        ))?;
+        check(WinHttpSetTimeouts(
+            session.0,
+            8000,
+            10000,
+            30000,
+            if local { 90000 } else { 45000 },
+        ))?;
+        let connection = Handle::new(WinHttpConnect(
+            session.0,
+            wide(&host).as_ptr(),
+            url.port_or_known_default().ok_or("缺少端口。")?,
+            0,
+        ))?;
+        let flags = if url.scheme() == "https" {
+            WINHTTP_FLAG_SECURE
+        } else {
+            0
+        };
+        let req = Handle::new(WinHttpOpenRequest(
+            connection.0,
+            method.as_ptr(),
+            wide(path).as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            flags,
+        ))?;
+        let disable: u32 = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES;
+        check(WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&disable as *const u32).cast(),
+            4,
+        ))?;
+        check(WinHttpSendRequest(
+            req.0,
+            header_text.as_ptr(),
+            (header_text.len() - 1) as u32,
+            body.as_ptr().cast(),
+            body_len,
+            body_len,
+            0,
+        ))?;
+        check(WinHttpReceiveResponse(req.0, ptr::null_mut()))?;
+        let mut status = 0u32;
+        let mut size = 4u32;
+        check(WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            ptr::null(),
+            (&mut status as *mut u32).cast(),
+            &mut size,
+            ptr::null_mut(),
+        ))?;
+        if !(200..300).contains(&status) {
+            return Err(format!("翻译服务返回 HTTP {status}。"));
+        }
+        let mut pending = Vec::new();
+        let mut buffer = [0u8; 4096];
+        let mut total_bytes = 0usize;
+        loop {
+            let mut n = 0u32;
+            check(WinHttpReadData(
+                req.0,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+                &mut n,
+            ))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes += n as usize;
+            if total_bytes > 4 * 1024 * 1024 {
+                return Err("翻译服务流式响应过大。".into());
+            }
+            pending.extend_from_slice(&buffer[..n as usize]);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = pending.drain(..=pos).collect();
+                let line = String::from_utf8_lossy(&line_bytes);
+                on_line(line.trim_end_matches(['\r', '\n']));
+            }
+        }
+        if !pending.is_empty() {
+            let line = String::from_utf8_lossy(&pending);
+            on_line(line.trim_end_matches(['\r', '\n']));
+        }
+        Ok(())
+    }
+}
+
 /// Streams an HTTPS resource directly to `dest`, optionally verifying its lowercase SHA-256 digest.
 /// Follows HTTPS redirects (needed by GitHub Releases and ModelScope CDNs) and writes atomically.
 pub(crate) fn download_to_file(

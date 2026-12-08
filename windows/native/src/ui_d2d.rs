@@ -930,6 +930,54 @@ pub unsafe fn draw_capsule_toolbar(
     .is_some()
 }
 
+/// Draws one of 6 textured Pin window frame styles over the outer edge of a Pin window.
+pub unsafe fn draw_pin_frame(
+    dc: SysHdc,
+    area: SysRect,
+    style: u8,
+    edge_rgb: (u8, u8, u8),
+) -> bool {
+    let style = style % 6;
+    if style == 0 {
+        return true;
+    }
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    if w < 16 || h < 16 {
+        return true;
+    }
+    let (outer, inner, width) = match style {
+        1 => (rgba(245, 247, 252, 0.72), rgba(255, 255, 255, 0.35), 4.0),          // 磨砂画框
+        2 => (rgba(edge_rgb.0, edge_rgb.1, edge_rgb.2, 0.85), rgba(255, 255, 255, 0.28), 5.0), // 自适应取色溢光
+        3 => (rgba(14, 16, 22, 0.94), rgba(255, 255, 255, 0.16), 4.0),             // 暗夜悬浮
+        4 => (rgba(250, 247, 240, 0.96), rgba(180, 172, 160, 0.45), 6.0),          // 暖白相纸
+        _ => (rgba(10, 132, 255, 0.92), rgba(34, 211, 238, 0.75), 3.5),            // 霓虹强调
+    };
+    with_d2d(dc, area, |_ctx, rt| {
+        let rf = rect_f(
+            area.left as f32 + width * 0.5,
+            area.top as f32 + width * 0.5,
+            area.right as f32 - width * 0.5,
+            area.bottom as f32 - width * 0.5,
+        );
+        if let Ok(b) = rt.CreateSolidColorBrush(&outer, None) {
+            rt.DrawRectangle(&rf, &b, width, None);
+        }
+        let inner_rf = rect_f(
+            area.left as f32 + width + 0.5,
+            area.top as f32 + width + 0.5,
+            area.right as f32 - width - 0.5,
+            area.bottom as f32 - width - 0.5,
+        );
+        if inner_rf.right > inner_rf.left + 4.0 && inner_rf.bottom > inner_rf.top + 4.0 {
+            if let Ok(b2) = rt.CreateSolidColorBrush(&inner, None) {
+                rt.DrawRectangle(&inner_rf, &b2, 1.0, None);
+            }
+        }
+    })
+    .is_some()
+}
+
 /// Draws rounded translucent Live Text selection highlights over a GDI DC.
 pub unsafe fn draw_highlight_rects(dc: SysHdc, canvas: SysRect, rects: &[SysRect]) -> bool {
     if rects.is_empty() {
