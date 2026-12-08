@@ -127,6 +127,7 @@ const BUTTONS: &[(Action, &str)] = &[
     (Action::Record, "录屏"),
     (Action::Ocr, "识字"),
     (Action::Translation, "翻译"),
+    (Action::Copy, "复制"),
     (Action::Save, "保存"),
     (Action::More, "更多"),
     (Action::Cancel, "取消"),
