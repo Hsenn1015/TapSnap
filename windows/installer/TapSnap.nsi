@@ -40,8 +40,8 @@ VIAddVersionKey /LANG=1033 "FileVersion" "${FILE_VERSION}"
 VIAddVersionKey /LANG=1033 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=1033 "LegalCopyright" "TapSnap contributors"
 
-!define MUI_ICON "../TapSnap.Windows/TapSnap.ico"
-!define MUI_UNICON "../TapSnap.Windows/TapSnap.ico"
+!define MUI_ICON "../shared/TapSnap.ico"
+!define MUI_UNICON "../shared/TapSnap.ico"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\app\TapSnap.exe"
 !insertmacro MUI_PAGE_WELCOME
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE VerifyInstallDirectory
@@ -111,8 +111,18 @@ FunctionEnd
 Section "TapSnap"
     Call VerifyInstallDirectory
     !insertmacro WaitForTapSnap
+    ; Clean up legacy .NET / previous app files on in-place upgrade while preserving
+    ; any manually installed optional OCR components under $INSTDIR\app\Components.
+    ${If} ${FileExists} "$INSTDIR\app\Components\*.*"
+        RMDir /r "$INSTDIR\_ComponentsBackup"
+        Rename "$INSTDIR\app\Components" "$INSTDIR\_ComponentsBackup"
+    ${EndIf}
+    RMDir /r "$INSTDIR\app"
     SetOutPath "$INSTDIR\app"
     File /r "${PAYLOAD}\*"
+    ${If} ${FileExists} "$INSTDIR\_ComponentsBackup\*.*"
+        Rename "$INSTDIR\_ComponentsBackup" "$INSTDIR\app\Components"
+    ${EndIf}
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\app\TapSnap.exe"
     WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT_NAME}"

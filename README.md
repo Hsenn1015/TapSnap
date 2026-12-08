@@ -31,7 +31,7 @@
   <img src="https://img.shields.io/badge/macOS-14%2B-1E293B?style=flat-square&logo=apple&logoColor=white" alt="macOS 14+" />
   <img src="https://img.shields.io/badge/Windows-11-1E293B?style=flat-square&logo=windows11&logoColor=white" alt="Windows 11" />
   <img src="https://img.shields.io/badge/Swift-6-0F172A?style=flat-square&logo=swift&logoColor=F05138" alt="Swift 6" />
-  <img src="https://img.shields.io/badge/.NET-10-0F172A?style=flat-square&logo=dotnet&logoColor=7C3AED" alt=".NET 10" />
+  <img src="https://img.shields.io/badge/Rust-Native-0F172A?style=flat-square&logo=rust&logoColor=F97316" alt="Rust Native" />
   <img src="https://img.shields.io/badge/Zero-Electron-065F46?style=flat-square" alt="Zero Electron" />
 </p>
 
@@ -56,7 +56,7 @@
 
 ## 为什么选择 TapSnap
 
-- **纯原生，零 Electron** — macOS 基于 Swift 6 + AppKit / CoreImage / AVFoundation，Windows 基于 .NET 10 + WPF / DirectComposition，冷启动毫秒级、常驻内存极低。
+- **纯原生，零 Electron** — macOS 基于 Swift 6 + AppKit / CoreImage / AVFoundation，Windows 基于 Rust + Win32 / Direct2D / DirectWrite / Windows Graphics Capture（安装包仅 ~2.4 MB，静态链接零运行库依赖），冷启动毫秒级、常驻内存极低。
 - **一站式替代 5 款桌面工具** — 将自动跟焦录屏演播室、屏边垂落画廊、贴图直选字、智能滚动长图、可缩放剪贴板历史、流式截图秒译与离线 OCR / 公式融于一套液态玻璃工作流。
 - **本机优先，无账号无订阅** — 录屏合成、剪贴板历史、Apple 离线翻译、Windows `PP-OCRv5` 与 LaTeX 公式识别默认全部在本地运行，100% 开源免费。
 - **macOS & Windows 深度同步** — 共享统一的交互节奏与视觉质感，双端核心体验齐平，详见 [Windows 版说明](windows/README.md)。
@@ -136,7 +136,7 @@
 - **极速截图与像素取色** — 支持区域、窗口智能吸附、`1:1` 比例锁定、延时截图、双击修饰键抓窗及 `Tab`/滚轮切换嵌套控件层级；内置 **7 大选区边框风格**（极光流动、液态玻璃等）与多格式像素取色器。
 - **截图秒译（5 套风格 · 流式提速）** — 框选松手即译，内置极简分块卡片、语义胶囊、聚光取词、原地双语高亮与灵动岛气泡 5 套浮卡风格；支持 Apple 离线、Google、百度、DeepL、微软、腾讯、有道、Qwen-MT、DeepSeek 与本机 Ollama，浮卡内随时切引擎，原图覆译按住 `Space` 透视对比。
 - **本地剪贴板历史（`⌘⇧H` · `50%–1000%` 缩放看图）** — 双栏瞬时检索本地文本与图片历史，常用片段点图钉防清空；右侧大图预览支持滚轮 / 双指 `50%–1000%` 无级缩放、拖拽平移与双击复位。
-- **离线 OCR / 公式 & 辅助隐私打码** — Windows 内置 `PP-OCRv5` 离线中文识别，双端支持极速静默取字、Markdown 还原、表格 CSV 与离线 LaTeX 公式识别；另附本机敏感信息辅助打码与 6 款不可逆马赛克样式，方便截图分享前快速遮盖。
+- **离线 OCR / 公式 & 辅助隐私打码** — Windows 支持应用内一键按需安装 `PP-OCRv5`（Mobile / Server 双档位，支持 2× 小图超分、深色模式自适应与视觉行聚类）离线中文识别，双端支持极速静默取字、Markdown 还原、表格 CSV 与离线 LaTeX 公式识别；另附本机敏感信息辅助打码与 6 款不可逆马赛克样式，方便截图分享前快速遮盖。
 
 > [!NOTE]
 > 上述核心能力已同步覆盖 **macOS 14+** 与 **Windows 11**。Windows 端安装说明与平台差异详见 [windows/README.md](windows/README.md)。
@@ -218,7 +218,7 @@
 直接前往 **[GitHub Releases](https://github.com/Hsenn1015/TapSnap/releases/latest)** 下载最新正式版：
 
 - **macOS（Apple Silicon，macOS 14+）**：提供 `.pkg` 安装向导与 `.dmg` 镜像，安装后可在菜单栏「检查更新…」自动升级。
-- **Windows（Windows 11，x64 / ARM64）**：提供 `-Setup.exe` 安装向导与便携版 `.zip`，已内置完整 .NET 运行时与 `PP-OCRv5` 模型，开箱即用。
+- **Windows（Windows 11，x64 / ARM64）**：提供 `-Setup.exe` 安装向导与便携版 `.zip`（原生 Rust 构建，仅约 2.4 MB，无需 .NET 或 VC++ 运行库，开箱即用）；高精度离线 `PP-OCRv5` 组件可在设置中心或托盘菜单一键安装。
 
 > [!TIP]
 > **macOS 权限提示**：首次截图需在「系统设置 → 隐私与安全性」授予**屏幕录制**权限；若希望全局快捷键、双击抓窗与录屏点击跟焦正常工作，建议一并开启**辅助功能**权限。正式版采用固定签名证书，后续应用内覆盖更新可保留已有授权。
@@ -233,9 +233,11 @@ open dist/TapSnap.app
 ```
 
 ```powershell
-# Windows（需要 .NET 10 SDK，详见 windows/README.md）
-dotnet build windows/TapSnap.Windows.slnx -c Release
-dotnet run --project windows/TapSnap.Windows -c Release
+# Windows（需要 Rust stable MSVC 工具链，详见 windows/README.md）
+cd windows/native
+cargo +stable test --locked -- --test-threads=1
+cargo +stable build --locked --release
+.\target\release\TapSnap.exe
 ```
 
 <br />

@@ -38,7 +38,8 @@ const TRIGGERS: &[&str] = &[
 ];
 const OUTPUTS: &[&str] = &["Copy", "Pin", "Edit", "Save"];
 const RUN: *const u16 = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const STARTUP: *const u16 = w!("TapSnap Rust Preview");
+const STARTUP: *const u16 = w!("TapSnap");
+const LEGACY_PREVIEW_STARTUP: *const u16 = w!("TapSnap Rust Preview");
 
 unsafe fn launch_at_login() -> bool {
     let mut bytes = 0;
@@ -54,6 +55,8 @@ unsafe fn launch_at_login() -> bool {
 }
 
 unsafe fn set_startup(enable: bool) -> Result<(), String> {
+    // Clean up any leftover preview auto-start value so the user never gets duplicate launches.
+    let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, LEGACY_PREVIEW_STARTUP);
     let status = if enable {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let value = wide(&format!("\"{}\"", exe.display()));

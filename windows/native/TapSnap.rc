@@ -1,9 +1,9 @@
-1 ICON "../TapSnap.Windows/TapSnap.ico"
-1 24 "../TapSnap.Windows/app.manifest"
+1 ICON "../shared/TapSnap.ico"
+1 24 "../shared/app.manifest"
 
 1 VERSIONINFO
-FILEVERSION 0,3,2,1
-PRODUCTVERSION 0,3,2,1
+FILEVERSION 0,3,2,0
+PRODUCTVERSION 0,3,2,0
 FILEOS 0x40004
 FILETYPE 1
 BEGIN
@@ -12,12 +12,12 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "CompanyName", "TapSnap contributors"
-      VALUE "FileDescription", "TapSnap Windows Rust Preview"
-      VALUE "FileVersion", "0.3.2-rust.1"
+      VALUE "FileDescription", "TapSnap for Windows"
+      VALUE "FileVersion", "0.3.2.0"
       VALUE "InternalName", "TapSnap"
       VALUE "OriginalFilename", "TapSnap.exe"
-      VALUE "ProductName", "TapSnap Rust Preview"
-      VALUE "ProductVersion", "0.3.2-rust.1"
+      VALUE "ProductName", "TapSnap"
+      VALUE "ProductVersion", "0.3.2"
     END
   END
   BLOCK "VarFileInfo"

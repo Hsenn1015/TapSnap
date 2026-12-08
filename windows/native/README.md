@@ -1,14 +1,14 @@
-# TapSnap Windows Rust 预览版
+# TapSnap Windows 原生版（Rust）
 
-独立的 Windows 桌面程序，使用 Win32、Windows Graphics Capture、Windows Imaging Component 和 Media Foundation。基础包静态链接 Visual C++ 运行库。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。正式版仍使用同仓库的 C# / WPF 工程。
+TapSnap Windows 正式版采用纯原生 Rust 实现，基于 Win32、Direct2D / DirectWrite、DWM、Windows Graphics Capture、Windows Imaging Component、UI Automation 和 Media Foundation。基础包静态链接 Visual C++ 运行库（约 2.4 MB，零外部运行库依赖）。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。
 
-## 安装和试用
+## 安装和使用
 
-打开独立分支的 [Windows Rust 构建记录](https://github.com/Hsenn1015/TapSnap/actions/workflows/windows-native.yml?query=branch%3Acodex%2Fwindows-rust-native)，选择通过的运行，在 Artifacts 下载对应架构的 `TapSnap-Rust-windows-*`。解开 GitHub 的外层 ZIP 后，可以运行其中的 Setup.exe，或解压里面的便携 ZIP 并运行 TapSnap.exe。
+从 [GitHub Releases](https://github.com/Hsenn1015/TapSnap/releases/latest)（或分支 CI 的 [Windows Rust 构建记录](https://github.com/Hsenn1015/TapSnap/actions/workflows/windows-native.yml?query=branch%3Acodex%2Fwindows-rust-native)）下载对应架构的安装包 `Setup.exe` 或便携 `.zip`。
 
-开始菜单和卸载列表中的名称是 **TapSnap Rust Preview**。先从托盘退出正在运行的 TapSnap，再启动预览版。两版共用单实例锁，各自有开机启动项。只给希望随 Windows 启动的版本开启「开机启动」。预览版读写当前 Windows 用户已有的 TapSnap 设置、历史和贴图。
+开始菜单和卸载列表中的名称是 **TapSnap**。从旧版 C# / WPF 安装覆盖升级时，安装程序会自动清理旧版 `.NET` 残留文件并保留用户设置、剪贴板历史、贴图会话及手动安装的离线 OCR 组件。
 
-默认按 **Ctrl+1** 框选截图，按 **A** 画箭头，按 **Enter** 确认，按 **Esc** 取消。从系统托盘右键菜单可打开图片编辑器、管理贴图、录屏、修改快捷键以及识别和翻译设置。屏幕上与选区有关的坐标使用物理像素。
+默认按 **Ctrl+1** 框选截图，按 **A** 画箭头，按 **Enter** 确认，按 **Esc** 取消。从系统托盘右键菜单可打开 **设置中心**、图片编辑器、管理贴图、长截图、录屏、修改快捷键以及识别和翻译设置。屏幕上与选区有关的坐标使用物理像素。
 
 托盘中的「编辑最近截图」可在本次运行中继续修改上次截图的标注。编辑器的「更多」菜单支持按宽度、高度或最长边导出，也可以横向或纵向拼接两张图片。要调整框选按钮顺序或编辑快捷键，打开托盘的「框选工具栏设置」或「快捷键设置」。
 

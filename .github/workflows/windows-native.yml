@@ -3,7 +3,7 @@ name: Windows Rust
 on:
   push:
     branches: [codex/windows-rust-native]
-    paths: ['windows/native/**', 'windows/installer/**', '.github/workflows/windows-native.yml']
+    paths: ['windows/native/**', 'windows/shared/**', 'windows/installer/**', '.github/workflows/windows-native.yml']
   workflow_dispatch:
 
 permissions:

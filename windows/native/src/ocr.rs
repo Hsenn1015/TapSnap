@@ -227,7 +227,7 @@ pub fn formula(frame: &Frame) -> Result<String, String> {
     command
         .args([
             "-c",
-            include_str!("../../TapSnap.Windows/Recognition/formula_recognize.py"),
+            include_str!("../../shared/Recognition/formula_recognize.py"),
         ])
         .env("PYTHONUTF8", "1");
     let bytes =

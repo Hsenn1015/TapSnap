@@ -241,198 +241,162 @@ jobs:
           retention-days: 14
 
   windows:
-    name: Windows x64 and ARM64
+    name: Windows ${{ matrix.arch }} (Rust Native)
     needs: version
-    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: windows/native
     env:
       TAPSNAP_VERSION: ${{ needs.version.outputs.windows }}
-      BUILD_INSTALLER: ${{ needs.version.outputs.is_release == 'true' || needs.version.outputs.dev_preview == 'true' }}
       TAPSNAP_NUMERIC_VERSION: ${{ needs.version.outputs.macos }}
       PACKAGE_LABEL: ${{ needs.version.outputs.label }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 10.0.x
-      - name: Build and run the regression programs
-        shell: pwsh
+      - name: Set up Rust
         run: |
-          dotnet build windows/TapSnap.Windows.slnx -c Release
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($suite in 'SelectionTests', 'LongShotTests', 'PrivacyTests', 'ImageFormatTests') {
-            dotnet run --project "windows/Tests/$suite" -c Release --no-build
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable ${{ matrix.target }}
+      - name: Test native components on Windows
+        run: cargo +stable test --locked --target ${{ matrix.target }} -- --test-threads=1 --show-output
+      - name: Build portable Windows executable
+        id: build
+        if: ${{ !cancelled() }}
+        run: cargo +stable build --locked --release --target ${{ matrix.target }}
+      - name: Verify desktop workflow and package
+        id: package
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          try {
+            $exe = (Resolve-Path "target/${{ matrix.target }}/release/TapSnap.exe").Path
+            ./verify-desktop.ps1 -Executable $exe
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4)
+            $expected = @{'x64'=0x8664; 'arm64'=0xAA64}['${{ matrix.arch }}']
+            if ($machine -ne $expected) { throw "Unexpected PE machine: $machine" }
+            $fileVersion = if ($env:TAPSNAP_NUMERIC_VERSION) { "$($env:TAPSNAP_NUMERIC_VERSION).0" } else { '0.0.0.0' }
+            $dist = [IO.Directory]::CreateDirectory((Join-Path (Resolve-Path '../..').Path 'dist')).FullName
+            ./package.ps1 -Executable $exe -Architecture ${{ matrix.arch }} -Output $dist -Label $env:PACKAGE_LABEL -ProductName 'TapSnap' -Version $env:TAPSNAP_VERSION -FileVersion $fileVersion
+            $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapInstallCheck'
+            $setup = Join-Path $dist "TapSnap-$($env:PACKAGE_LABEL)-windows-${{ matrix.arch }}-Setup.exe"
+            $install = Start-Process $setup -ArgumentList "/S /D=$installDir" -PassThru -Wait
+            if ($install.ExitCode -or !(Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent install failed.' }
+            if ((Get-FileHash "$installDir/app/TapSnap.exe").Hash -ne (Get-FileHash $exe).Hash) { throw 'Installed executable differs from build.' }
+            $installed = (Get-ChildItem -LiteralPath $installDir -Recurse -File | Measure-Object Length -Sum).Sum
+            "Installed files including the uninstaller: $installed bytes"
+            "- Installed files (${{ matrix.arch }}): $installed bytes" >> $env:GITHUB_STEP_SUMMARY
+            $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
+            if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent uninstall failed.' }
+          } catch {
+            $msg = $_.Exception.Message -replace "`r?`n", ' '
+            Write-Host "::error::$msg"
+            throw
           }
-      - name: Check out the Windows GIF baseline
-        if: github.ref == 'refs/heads/verify/windows-editor-gif'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: v0.2.3
-          path: .baseline-windows
-          persist-credentials: false
-      - name: Verify Windows preview capture and export behavior
-        if: needs.version.outputs.dev_preview == 'true' || github.ref == 'refs/heads/codex/windows-capture-and-pins'
-        shell: pwsh
-        run: |
-          foreach ($suite in '--recording-orientation', '--capture-features') {
-            dotnet run --project windows/Tests/DesktopWorkflowTests -c Release --no-build -- $suite
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-      - name: Test native selection, clipboard filters, timed video edits and GIF exports
-        if: github.ref == 'refs/heads/verify/windows-editor-gif'
-        timeout-minutes: 8
-        shell: pwsh
-        run: |
-          dotnet build .baseline-windows/windows/TapSnap.Windows/TapSnap.Windows.csproj -c Release -o "$env:RUNNER_TEMP/tapsnap-old"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          dotnet run --project windows/Tests/DesktopWorkflowTests -c Release --no-build -- "$env:RUNNER_TEMP/tapsnap-old/TapSnap.dll" "$PWD/assets/readme/capture-overview.webp" "$PWD/windows-evidence"
-          exit $LASTEXITCODE
-      - name: Upload the recording samples and native interface screenshots
-        if: always() && github.ref == 'refs/heads/verify/windows-editor-gif'
+      - name: Upload the Windows preview installer
+        if: needs.version.outputs.dev_preview == 'true' && steps.package.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: windows-verification
-          path: windows-evidence/
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Locate NSIS for the Windows installation wizards
-        if: env.BUILD_INSTALLER == 'true'
-        shell: pwsh
-        run: |
-          if (Get-Command makensis.exe -ErrorAction SilentlyContinue) { exit 0 }
-          $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS'
-          $makensis = Join-Path $nsis 'makensis.exe'
-          if (!(Test-Path $makensis)) {
-            for ($attempt = 1; $attempt -le 2; $attempt++) {
-              choco install nsis --yes --no-progress
-              if ($LASTEXITCODE -eq 0 -and (Test-Path $makensis)) { break }
-              Start-Sleep -Seconds 5
-            }
-          }
-          if (!(Test-Path $makensis) -and (Get-Command winget -ErrorAction SilentlyContinue)) {
-            winget install --id NSIS.NSIS -e --silent --accept-package-agreements --accept-source-agreements
-          }
-          if (!(Test-Path $makensis)) {
-            $found = Get-Command makensis.exe -ErrorAction SilentlyContinue
-            if ($found) { exit 0 }
-            throw 'NSIS is missing.'
-          }
-          $nsis >> $env:GITHUB_PATH
-      - name: Download verified PP-OCRv5 Chinese OCR models
-        shell: pwsh
-        run: |
-          $ocrCache = Join-Path $env:RUNNER_TEMP 'rapidocr-v5'
-          & windows/TapSnap.Windows/Recognition/Install-RapidOcrModels.ps1 -Destination $ocrCache
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Publish and verify the Windows packages
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Path dist -Force | Out-Null
-          $architectures = @{ 'x64' = 0x8664; 'arm64' = 0xAA64 }
-          $tesseractLibraries = @('leptonica-1.82.0.dll', 'tesseract50.dll')
-          $ocrCache = Join-Path $env:RUNNER_TEMP 'rapidocr-v5'
-          foreach ($arch in 'x64', 'arm64') {
-            $publish = Join-Path $env:RUNNER_TEMP "tapsnap-$arch"
-            dotnet publish windows/TapSnap.Windows -c Release -r "win-$arch" --self-contained true "-p:Version=$env:TAPSNAP_VERSION" -o $publish
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-            $modelsV5 = Join-Path $publish 'models/v5'
-            New-Item -ItemType Directory -Path $modelsV5 -Force | Out-Null
-            Copy-Item -LiteralPath (Join-Path $ocrCache 'ch_PP-OCRv5_rec_mobile.onnx') -Destination (Join-Path $modelsV5 'ch_PP-OCRv5_rec_mobile.onnx') -Force
-            Copy-Item -LiteralPath (Join-Path $ocrCache 'ppocrv5_dict.txt') -Destination (Join-Path $modelsV5 'ppocrv5_dict.txt') -Force
-
-            $exe = [IO.File]::ReadAllBytes((Join-Path $publish 'TapSnap.exe'))
-            $header = [BitConverter]::ToInt32($exe, 0x3c)
-            if ([BitConverter]::ToUInt16($exe, $header + 4) -ne $architectures[$arch]) {
-              throw "TapSnap.exe architecture does not match $arch."
-            }
-
-            # The ARM64 OCR fallback invokes an external Tesseract executable.
-            $unusedOcrLibraries = foreach ($folder in ('x86', 'x64' | Where-Object { $_ -ne $arch })) {
-              foreach ($library in $tesseractLibraries) {
-                "$folder/$library"
-              }
-            }
-            foreach ($file in $unusedOcrLibraries) {
-              $path = Join-Path $publish $file
-              if (Test-Path -LiteralPath $path -PathType Leaf) {
-                Remove-Item -LiteralPath $path -ErrorAction Stop
-              }
-            }
-
-            $zip = Join-Path (Resolve-Path dist).Path "TapSnap-$($env:PACKAGE_LABEL)-windows-$arch.zip"
-            [IO.Compression.ZipFile]::CreateFromDirectory($publish, $zip, [IO.Compression.CompressionLevel]::SmallestSize, $false)
-            $archive = [IO.Compression.ZipFile]::OpenRead($zip)
-            try {
-              $entries = $archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') }
-              $required = @(
-                'TapSnap.exe', 'hostfxr.dll', 'onnxruntime.dll', 'libSkiaSharp.dll',
-                'models/v5/ch_PP-OCRv5_mobile_det.onnx',
-                'models/v5/ch_PP-LCNet_x0_25_textline_ori_cls_mobile.onnx',
-                'models/v5/ch_PP-OCRv5_rec_mobile.onnx',
-                'models/v5/ppocrv5_dict.txt',
-                'Licenses/RapidOcr.txt',
-                'tessdata/eng.traineddata', 'tessdata/chi_sim.traineddata',
-                'Recognition/Install-Formula.ps1', 'Recognition/Install-RapidOcrModels.ps1',
-                'Recognition/ocr-models.json', 'Recognition/KaTeX/katex.js'
-              )
-              if ($arch -eq 'x64') {
-                $required += $tesseractLibraries | ForEach-Object { "x64/$_" }
-              }
-              foreach ($file in $required) {
-                if ($file -notin $entries) { throw "$file is missing from $zip." }
-              }
-              foreach ($file in $unusedOcrLibraries) {
-                if ($file -in $entries) { throw "$file is unused on $arch and must be excluded from $zip." }
-              }
-            } finally {
-              $archive.Dispose()
-            }
-
-            if ($env:BUILD_INSTALLER -eq 'true') {
-              $setup = Join-Path (Resolve-Path dist).Path "TapSnap-$($env:PACKAGE_LABEL)-windows-$arch-Setup.exe"
-              makensis.exe /V2 "/DPAYLOAD=$publish" "/DOUTPUT=$setup" "/DARCH=$arch" "/DVERSION=$env:TAPSNAP_VERSION" "/DFILE_VERSION=$($env:TAPSNAP_NUMERIC_VERSION).0" windows/installer/TapSnap.nsi
-              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              if ((Get-Item -LiteralPath $setup).VersionInfo.ProductVersion -ne $env:TAPSNAP_VERSION) {
-                throw "Setup.exe product version does not match $env:TAPSNAP_VERSION."
-              }
-            }
-          }
-      - name: Upload the Windows x64 preview installer
-        if: needs.version.outputs.dev_preview == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TapSnap-${{ needs.version.outputs.label }}-windows-x64
-          path: dist/*-windows-x64-Setup.exe
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 14
-      - name: Upload the Windows ARM64 preview installer
-        if: needs.version.outputs.dev_preview == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: TapSnap-${{ needs.version.outputs.label }}-windows-arm64
-          path: dist/*-windows-arm64-Setup.exe
+          name: TapSnap-${{ needs.version.outputs.label }}-windows-${{ matrix.arch }}
+          path: dist/*-windows-${{ matrix.arch }}-Setup.exe
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         with:
-          name: windows-packages
+          name: windows-${{ matrix.arch }}-packages
           path: |
-            dist/*.zip
-            dist/*-Setup.exe
+            dist/TapSnap-${{ needs.version.outputs.label }}-windows-${{ matrix.arch }}.zip
+            dist/TapSnap-${{ needs.version.outputs.label }}-windows-${{ matrix.arch }}-Setup.exe
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
+  windows-ocr:
+    name: Windows ${{ matrix.arch }} Optional OCR
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and verify the optional PP-OCRv5 component
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./windows/native/rapid-ocr/package.ps1 -Arch ${{ matrix.arch }} -OutputDirectory dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-ocr-${{ matrix.arch }}-packages
+          path: dist/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  windows-packaged-ocr:
+    name: Windows ${{ matrix.arch }} Packaged OCR Verification
+    needs: [version, windows, windows-ocr]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: windows-2025
+          - arch: arm64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-${{ matrix.arch }}-packages
+          path: ${{ runner.temp }}/download
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-ocr-${{ matrix.arch }}-packages
+          path: ${{ runner.temp }}/download
+      - name: Verify screenshot OCR with both distributed packages
+        shell: pwsh
+        env:
+          PACKAGE_LABEL: ${{ needs.version.outputs.label }}
+        run: |
+          $app = Join-Path $env:RUNNER_TEMP 'portable'
+          Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-$($env:PACKAGE_LABEL)-windows-${{ matrix.arch }}.zip" $app
+          Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip" $app -Force
+          ./windows/native/verify-ocr.ps1 -Executable "$app/TapSnap.exe"
+
   release:
     name: Publish GitHub Release
     if: needs.version.outputs.is_release == 'true'
-    needs: [version, macos, windows]
+    needs: [version, macos, windows, windows-ocr, windows-packaged-ocr]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -495,6 +459,8 @@ jobs:
             "TapSnap-$tag-windows-x64-Setup.exe"
             "TapSnap-$tag-windows-arm64.zip"
             "TapSnap-$tag-windows-arm64-Setup.exe"
+            "TapSnap-Rust-OCR-windows-x64.zip"
+            "TapSnap-Rust-OCR-windows-arm64.zip"
           )
           if [[ "$PUBLISH_APPCAST" == true ]]; then
             files+=(appcast.xml)
@@ -538,7 +504,7 @@ jobs:
             if [[ -s "$notes" ]]; then
               flags+=(--notes-file "$notes")
             else
-              flags+=(--generate-notes --notes 'macOS 包使用 TapSnap 固定签名，尚未经过 Apple 公证。Windows 安装包和便携 ZIP 均包含 .NET 运行时。')
+              flags+=(--generate-notes --notes 'macOS 包使用 TapSnap 固定签名，尚未经过 Apple 公证。Windows 安装包和便携 ZIP 为原生 Rust 构建（约 2.4 MB，无需 .NET 或 VC++ 运行时），离线高精度 OCR 组件（PP-OCRv5）可在应用内一键安装或从 Release 附件手动下载。')
             fi
             gh release create "$tag" "${flags[@]}"
           fi

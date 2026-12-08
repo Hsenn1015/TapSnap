@@ -131,7 +131,7 @@ fn extract_zip_with_tar(zip_path: &Path, dest_dir: &Path) -> Result<(), String> 
 fn verify_mobile_models(models_dir: &Path) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let manifest: serde_json::Value =
-        serde_json::from_str(include_str!("../../TapSnap.Windows/Recognition/ocr-models.json"))
+        serde_json::from_str(include_str!("../../shared/Recognition/ocr-models.json"))
             .map_err(|_| "内置模型清单格式错误。")?;
     let files = manifest["files"]
         .as_array()

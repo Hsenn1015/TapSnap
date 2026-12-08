@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory)][ValidateSet('x64','arm64')][string]$Arch,
     [Parameter(Mandatory)][string]$OutputDirectory,
     [string]$NugetPackage,
@@ -9,7 +9,7 @@ $out = [IO.Directory]::CreateDirectory($OutputDirectory).FullName
 $temp = [IO.Directory]::CreateTempSubdirectory('tapsnap-rapid-')
 $target = @{x64='x86_64-pc-windows-msvc';arm64='aarch64-pc-windows-msvc'}[$Arch]
 $manifest = Join-Path $PSScriptRoot 'Cargo.toml'
-$recognition = Join-Path $PSScriptRoot '../../TapSnap.Windows/Recognition'
+$recognition = Join-Path $PSScriptRoot '../../shared/Recognition'
 try {
     cargo +stable build --locked --release --manifest-path $manifest --target $target
     if ($LASTEXITCODE) { throw "Rust OCR build failed ($LASTEXITCODE)." }
