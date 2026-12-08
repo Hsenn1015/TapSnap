@@ -56,7 +56,7 @@
 
 ## 为什么选择 TapSnap
 
-- **纯原生，零 Electron** — macOS 基于 Swift 6 + AppKit / CoreImage / AVFoundation，Windows 基于 Rust + Win32 / Direct2D / DirectWrite / Windows Graphics Capture（安装包仅 ~2.4 MB，静态链接零运行库依赖），冷启动毫秒级、常驻内存极低。
+- **纯原生，零 Electron** — macOS 基于 Swift 6 + AppKit / CoreImage / AVFoundation，Windows 基于 Rust + Win32 / Direct2D / DirectWrite / Windows Graphics Capture（核心程序静态链接、默认内置离线 PP-OCRv5 高精度 OCR），冷启动毫秒级、常驻内存极低。
 - **一站式替代 5 款桌面工具** — 将自动跟焦录屏演播室、屏边垂落画廊、贴图直选字、智能滚动长图、可缩放剪贴板历史、流式截图秒译与离线 OCR / 公式融于一套液态玻璃工作流。
 - **本机优先，无账号无订阅** — 录屏合成、剪贴板历史、Apple 离线翻译、Windows `PP-OCRv5` 与 LaTeX 公式识别默认全部在本地运行，100% 开源免费。
 - **macOS & Windows 深度同步** — 共享统一的交互节奏与视觉质感，双端核心体验齐平，详见 [Windows 版说明](windows/README.md)。
@@ -218,7 +218,7 @@
 直接前往 **[GitHub Releases](https://github.com/Hsenn1015/TapSnap/releases/latest)** 下载最新正式版：
 
 - **macOS（Apple Silicon，macOS 14+）**：提供 `.pkg` 安装向导与 `.dmg` 镜像，安装后可在菜单栏「检查更新…」自动升级。
-- **Windows（Windows 11，x64 / ARM64）**：提供 `-Setup.exe` 安装向导与便携版 `.zip`（原生 Rust 构建，仅约 2.4 MB，无需 .NET 或 VC++ 运行库，开箱即用）；高精度离线 `PP-OCRv5` 组件可在设置中心或托盘菜单一键安装。
+- **Windows（Windows 11，x64 / ARM64）**：提供 `-Setup.exe` 安装向导与便携版 `.zip`（原生 Rust 构建，默认内置离线高精度 `PP-OCRv5` 组件，无需 .NET 运行时，开箱即用）；可在设置中心或托盘菜单按需升级极致精度 `PP-OCRv5 Server` 模型。
 
 > [!TIP]
 > **macOS 权限提示**：首次截图需在「系统设置 → 隐私与安全性」授予**屏幕录制**权限；若希望全局快捷键、双击抓窗与录屏点击跟焦正常工作，建议一并开启**辅助功能**权限。正式版采用固定签名证书，后续应用内覆盖更新可保留已有授权。

@@ -112,16 +112,30 @@ Section "TapSnap"
     Call VerifyInstallDirectory
     !insertmacro WaitForTapSnap
     ; Clean up legacy .NET / previous app files on in-place upgrade while preserving
-    ; any manually installed optional OCR components under $INSTDIR\app\Components.
-    ${If} ${FileExists} "$INSTDIR\app\Components\*.*"
-        RMDir /r "$INSTDIR\_ComponentsBackup"
-        Rename "$INSTDIR\app\Components" "$INSTDIR\_ComponentsBackup"
+    ; any user-downloaded PP-OCRv5 Server models so bundled RapidOCR updates cleanly.
+    RMDir /r "$INSTDIR\_ServerModelsBackup"
+    ${If} ${FileExists} "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_server_det.onnx"
+    ${OrIf} ${FileExists} "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_rec_server_infer.onnx"
+        CreateDirectory "$INSTDIR\_ServerModelsBackup"
+        ${If} ${FileExists} "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_server_det.onnx"
+            Rename "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_server_det.onnx" "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_server_det.onnx"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_rec_server_infer.onnx"
+            Rename "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_rec_server_infer.onnx" "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_rec_server_infer.onnx"
+        ${EndIf}
     ${EndIf}
     RMDir /r "$INSTDIR\app"
     SetOutPath "$INSTDIR\app"
     File /r "${PAYLOAD}\*"
-    ${If} ${FileExists} "$INSTDIR\_ComponentsBackup\*.*"
-        Rename "$INSTDIR\_ComponentsBackup" "$INSTDIR\app\Components"
+    ${If} ${FileExists} "$INSTDIR\_ServerModelsBackup\*.*"
+        CreateDirectory "$INSTDIR\app\Components\RapidOCR\models\v5"
+        ${If} ${FileExists} "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_server_det.onnx"
+            Rename "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_server_det.onnx" "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_server_det.onnx"
+        ${EndIf}
+        ${If} ${FileExists} "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_rec_server_infer.onnx"
+            Rename "$INSTDIR\_ServerModelsBackup\ch_PP-OCRv5_rec_server_infer.onnx" "$INSTDIR\app\Components\RapidOCR\models\v5\ch_PP-OCRv5_rec_server_infer.onnx"
+        ${EndIf}
+        RMDir /r "$INSTDIR\_ServerModelsBackup"
     ${EndIf}
     WriteUninstaller "$INSTDIR\Uninstall.exe"
     CreateShortcut "$SMPROGRAMS\${PRODUCT_NAME}.lnk" "$INSTDIR\app\TapSnap.exe"

@@ -5,7 +5,9 @@ param(
     [string]$Label = 'Rust',
     [string]$ProductName = 'TapSnap',
     [string]$Version = '0.3.2',
-    [string]$FileVersion = '0.3.2.0'
+    [string]$FileVersion = '0.3.2.0',
+    [string]$OcrPackage = '',
+    [switch]$SkipOcr
 )
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $Executable).Path
@@ -36,6 +38,40 @@ try {
     if ($LASTEXITCODE) { throw 'Could not read dependency licenses.' }
     $licenses = [IO.Directory]::CreateDirectory((Join-Path $payload.FullName 'Licenses')).FullName
     & "$PSScriptRoot/package-licenses.ps1" -Metadata $metadata -Destination $licenses
+    if (-not $SkipOcr) {
+        $ocrArchive = $OcrPackage
+        $tempOcrDir = $null
+        try {
+            if ([string]::IsNullOrWhiteSpace($ocrArchive)) {
+                $tempOcrDir = [IO.Directory]::CreateTempSubdirectory('tapsnap-ocr-build-')
+                & "$PSScriptRoot/rapid-ocr/package.ps1" -Arch $Architecture -OutputDirectory $tempOcrDir.FullName
+                $ocrArchive = Join-Path $tempOcrDir.FullName "TapSnap-Rust-OCR-windows-$Architecture.zip"
+            }
+            $resolvedOcr = (Resolve-Path -LiteralPath $ocrArchive).Path
+            if (Test-Path -LiteralPath $resolvedOcr -PathType Container) {
+                $componentsSrc = if (Test-Path -LiteralPath (Join-Path $resolvedOcr 'Components')) {
+                    Join-Path $resolvedOcr 'Components'
+                } else {
+                    $resolvedOcr
+                }
+                Copy-Item -LiteralPath $componentsSrc -Destination $payload.FullName -Recurse -Force
+            } else {
+                Expand-Archive -LiteralPath $resolvedOcr -DestinationPath $payload.FullName -Force
+            }
+            foreach ($required in @(
+                'Components/RapidOCR/tapsnap-rapid-ocr.exe',
+                'Components/RapidOCR/onnxruntime.dll',
+                'Components/RapidOCR/models/v5/ch_PP-OCRv5_mobile_det.onnx',
+                'Components/RapidOCR/models/v5/ch_PP-OCRv5_rec_mobile.onnx'
+            )) {
+                if (!(Test-Path -LiteralPath (Join-Path $payload.FullName $required))) {
+                    throw "Bundled OCR component is missing required file: $required"
+                }
+            }
+        } finally {
+            if ($tempOcrDir) { $tempOcrDir.Delete($true) }
+        }
+    }
     $namePrefix = if ([string]::IsNullOrWhiteSpace($Label)) { "TapSnap-windows-$Architecture" } else { "TapSnap-$Label-windows-$Architecture" }
     $zip = Join-Path $outputDir "$namePrefix.zip"
     $setup = Join-Path $outputDir "$namePrefix-Setup.exe"

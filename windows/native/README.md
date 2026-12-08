@@ -1,6 +1,6 @@
 # TapSnap Windows 原生版（Rust）
 
-TapSnap Windows 正式版采用纯原生 Rust 实现，基于 Win32、Direct2D / DirectWrite、DWM、Windows Graphics Capture、Windows Imaging Component、UI Automation 和 Media Foundation。基础包静态链接 Visual C++ 运行库（约 2.4 MB，零外部运行库依赖）。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。
+TapSnap Windows 正式版采用纯原生 Rust 实现，基于 Win32、Direct2D / DirectWrite、DWM、Windows Graphics Capture、Windows Imaging Component、UI Automation 和 Media Foundation。主程序静态链接 Visual C++ 运行库，安装包与便携版默认内置离线高精度 PP-OCRv5 引擎与模型（开箱即用）。Windows 11 的 Intel / AMD 电脑选择 x64，ARM 电脑选择 arm64。
 
 ## 安装和使用
 
@@ -12,13 +12,13 @@ TapSnap Windows 正式版采用纯原生 Rust 实现，基于 Win32、Direct2D /
 
 托盘中的「编辑最近截图」可在本次运行中继续修改上次截图的标注。编辑器的「更多」菜单支持按宽度、高度或最长边导出，也可以横向或纵向拼接两张图片。要调整框选按钮顺序或编辑快捷键，打开托盘的「框选工具栏设置」或「快捷键设置」。
 
-## 可选高精度 OCR 组件
+## 内置高精度 OCR 组件
 
-基础包支持 Windows 系统 OCR、二维码和条码、表格识别，并可调用已安装的 Tesseract。Windows OCR 受系统版本、语言包和桌面应用支持情况影响。高精度 OCR（PP-OCRv5）模型和 ONNX Runtime 采用按需独立组件，以保持基础安装包 ~2 MB 的极致轻量。
+正式安装包与便携版默认内置 **PP-OCRv5 Mobile 离线 OCR 组件**（位于程序同级 `Components/RapidOCR` 目录），同时兼容 Windows 系统 OCR、二维码和条码、表格识别与已安装的 Tesseract。内置组件需要同架构的 Visual C++ v14 运行库（绝大多数 Windows 11 机器已预装；如缺失会自动回退至 Windows 系统 OCR）。
 
-### 应用内一键安装（推荐）
+### 升级极致精度模型与修复组件
 
-右键系统托盘图标 → **识别与隐私设置** → 点击 **「一键安装高精度 OCR 组件…」**，应用会自动下载并校验与当前架构一致的 PP-OCRv5 Mobile 组件包到 `%LOCALAPPDATA%\TapSnap\Components\RapidOCR`。安装完成后，还可在同一菜单中按需下载 **「极致精度模型（PP-OCRv5 Server）」** 以进一步提升小字号代码、深色模式和复杂排版的识别率。组件进程采用短时常驻模式（空闲 3 分钟自动退出释放内存），并内置小图 2× 超分、透明图自动铺底、行聚类排序和词级坐标输出。
+右键系统托盘图标 → **识别与隐私设置**（或打开 **设置中心 → OCR 与高精度模型**），可按需下载 **「极致精度模型（PP-OCRv5 Server）」** 以进一步提升小字号代码、深色模式和复杂排版的识别率；如组件意外缺失，也可在同一入口一键重新下载校验。组件进程采用短时常驻模式（空闲 3 分钟自动退出释放内存），并内置小图 2× 超分、透明图自动铺底、行聚类排序和词级坐标输出。
 
 ### 离线手动安装
 

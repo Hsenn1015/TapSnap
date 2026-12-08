@@ -43,9 +43,13 @@ jobs:
         id: build
         if: ${{ !cancelled() }}
         run: cargo +stable build --locked --release --target ${{ matrix.target }}
-      - name: Verify desktop workflow and package
-        id: package
+      - name: Build and verify bundled offline PP-OCRv5 component
+        id: ocr
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: ./rapid-ocr/package.ps1 -Arch ${{ matrix.arch }} -OutputDirectory $env:RUNNER_TEMP
+      - name: Verify desktop workflow and package with bundled OCR
+        id: package
+        if: ${{ !cancelled() && steps.ocr.outcome == 'success' }}
         run: |
           try {
             $exe = (Resolve-Path "target/${{ matrix.target }}/release/TapSnap.exe").Path
@@ -54,58 +58,48 @@ jobs:
             $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3c) + 4)
             $expected = @{'x64'=0x8664; 'arm64'=0xAA64}['${{ matrix.arch }}']
             if ($machine -ne $expected) { throw "Unexpected PE machine: $machine" }
-            ./package.ps1 -Executable $exe -Architecture ${{ matrix.arch }} -Output $env:RUNNER_TEMP
+            $ocrZip = Join-Path $env:RUNNER_TEMP "TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip"
+            ./package.ps1 -Executable $exe -Architecture ${{ matrix.arch }} -Output $env:RUNNER_TEMP -OcrPackage $ocrZip
             $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapRustInstallCheck'
             $setup = Join-Path $env:RUNNER_TEMP 'TapSnap-Rust-windows-${{ matrix.arch }}-Setup.exe'
             $install = Start-Process $setup -ArgumentList "/S /D=$installDir" -PassThru -Wait
             if ($install.ExitCode -or !(Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent install failed.' }
+            if (!(Test-Path "$installDir/app/Components/RapidOCR/tapsnap-rapid-ocr.exe")) { throw 'Bundled RapidOCR worker missing after install.' }
             if ((Get-FileHash "$installDir/app/TapSnap.exe").Hash -ne (Get-FileHash $exe).Hash) { throw 'Installed executable differs from build.' }
             $installed = (Get-ChildItem -LiteralPath $installDir -Recurse -File | Measure-Object Length -Sum).Sum
-            "Installed files including the uninstaller: $installed bytes"
+            "Installed files including bundled OCR and uninstaller: $installed bytes"
             "- Installed files: $installed bytes" >> $env:GITHUB_STEP_SUMMARY
-            $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
-            if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe")) { throw 'Silent uninstall failed.' }
           } catch {
             $msg = $_.Exception.Message -replace "`r?`n", ' '
             Write-Host "::error::$msg"
             throw
           }
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      - name: Verify bundled offline OCR in installed setup and uninstall
+        id: verify_setup_ocr
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
+        run: |
+          $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapRustInstallCheck'
+          ./verify-ocr.ps1 -Executable "$installDir/app/TapSnap.exe"
+          $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
+          if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe") -or (Test-Path "$installDir/app/Components")) { throw 'Silent uninstall failed.' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.verify_setup_ocr.outcome == 'success' }}
         with:
           name: TapSnap-Rust-windows-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/TapSnap-Rust-windows-${{ matrix.arch }}.zip
             ${{ runner.temp }}/TapSnap-Rust-windows-${{ matrix.arch }}-Setup.exe
           if-no-files-found: error
-
-  optional-ocr:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - arch: x64
-            runner: windows-2025
-          - arch: arm64
-            runner: windows-11-arm
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-      - name: Build and run the optional OCR component
-        shell: pwsh
-        run: |
-          rustup toolchain install stable --profile minimal
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./windows/native/rapid-ocr/package.ps1 -Arch ${{ matrix.arch }} -OutputDirectory $env:RUNNER_TEMP
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ !cancelled() && steps.verify_setup_ocr.outcome == 'success' }}
         with:
           name: TapSnap-Rust-OCR-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip
           if-no-files-found: error
 
   packaged-ocr:
-    needs: [windows, optional-ocr]
-    if: ${{ !cancelled() && needs.optional-ocr.result == 'success' }}
+    needs: [windows]
+    if: ${{ !cancelled() && needs.windows.result == 'success' }}
     strategy:
       fail-fast: false
       matrix:
@@ -119,16 +113,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: TapSnap-Rust-OCR-windows-${{ matrix.arch }}
-          path: ${{ runner.temp }}/download
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
-        with:
           name: TapSnap-Rust-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/download
-      - name: Verify screenshot OCR with both distributed packages
+      - name: Verify out-of-the-box offline OCR in portable ZIP
         shell: pwsh
         run: |
           $app = Join-Path $env:RUNNER_TEMP 'portable'
           Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-Rust-windows-${{ matrix.arch }}.zip" $app
-          Expand-Archive "$env:RUNNER_TEMP/download/TapSnap-Rust-OCR-windows-${{ matrix.arch }}.zip" $app -Force
           ./windows/native/verify-ocr.ps1 -Executable "$app/TapSnap.exe"
