@@ -651,7 +651,7 @@ pub unsafe fn draw_vector_mark(
     .unwrap_or(false)
 }
 
-/// Draws the polished selection border with 7 configurable themes + outer halo + 8 handles.
+/// Draws the polished selection border with 7 configurable themes (including animated Aurora flow) + outer halo + 8 handles.
 pub unsafe fn draw_selection_border(
     dc: SysHdc,
     canvas: SysRect,
@@ -659,12 +659,23 @@ pub unsafe fn draw_selection_border(
     dpi: u32,
     show_handles: bool,
     style: u8,
+    phase: f32,
 ) -> bool {
     let scale = dpi.max(96) as f32 / 96.0;
     let pad = (10.0 * scale).ceil() as i32;
     let clip = intersect_rect(canvas, expand_rect(r, pad));
     let (halo_color, primary_color, handle_fill) = match style % 7 {
-        1 => (rgba(147, 51, 234, 0.55), rgba(34, 211, 238, 0.98), rgba(240, 253, 255, 1.0)), // 极光流动
+        1 => {
+            // 极光流动：随时间相位在青蓝 -> 霓虹紫 -> 湖蓝之间平滑呼吸流动
+            let wave = (phase.sin() * 0.5 + 0.5).clamp(0.0, 1.0);
+            let pr = (34.0 * (1.0 - wave) + 168.0 * wave) as u8;
+            let pg = (211.0 * (1.0 - wave) + 85.0 * wave) as u8;
+            let pb = (238.0 * (1.0 - wave) + 247.0 * wave) as u8;
+            let hr = (147.0 * (1.0 - wave) + 14.0 * wave) as u8;
+            let hg = (51.0 * (1.0 - wave) + 165.0 * wave) as u8;
+            let hb = (234.0 * (1.0 - wave) + 233.0 * wave) as u8;
+            (rgba(hr, hg, hb, 0.58), rgba(pr, pg, pb, 0.98), rgba(240, 253, 255, 1.0))
+        }
         2 => (rgba(0, 0, 0, 0.42), rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0.95)),     // 液态玻璃
         3 => (rgba(0, 0, 0, 0.42), rgba(255, 159, 10, 0.98), rgba(255, 250, 240, 1.0)),       // 琥珀鎏金
         4 => (rgba(0, 0, 0, 0.40), rgba(48, 209, 88, 0.98), rgba(244, 255, 248, 1.0)),        // 翡翠青翠

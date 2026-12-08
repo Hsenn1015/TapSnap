@@ -73,6 +73,29 @@ const TRANSLATE_STYLES: &[&str] = &[
     "灵动岛",
 ];
 const LONGSHOT_OVERLAPS: &[&str] = &["宽松", "标准", "严格"];
+const CLICK_STYLES: &[&str] = &[
+    "双环水波",
+    "单环极简",
+    "光晕弥散",
+    "脉冲实心",
+    "十字准星",
+    "四角对焦",
+    "菱形星芒",
+    "放射射线",
+    "三圈涟漪",
+    "霓虹双色",
+    "圆角方框",
+    "虚线光圈",
+    "聚光微点",
+    "星形火花",
+];
+const SCROLL_STYLES: &[&str] = &[
+    "双折线箭头",
+    "流光单箭",
+    "三点轨迹",
+    "胶囊滚轮",
+    "极简方向条",
+];
 const OCR_ENGINES: &[&str] = &["自动", "高精度", "系统 OCR", "Tesseract"];
 const OCR_LANGS: &[(&str, &str)] = &[
     ("", "自动"),
@@ -91,6 +114,8 @@ enum HitAction {
     CyclePinFrame,
     CycleTranslateStyle,
     SetLongShotOverlap(u64),
+    CycleClickStyle,
+    CycleScrollStyle,
     ToggleRecBool(&'static str, bool),
     SetOcrEngine(u64),
     SetOcrLang(&'static str),
@@ -803,6 +828,47 @@ unsafe fn render_capture_media_tab(ui: &UiCanvas<'_>, state: &mut State, left: f
     draw_segmented(ui, state, ls_seg, LONGSHOT_OVERLAPS, overlap_sel, |idx| {
         HitAction::SetLongShotOverlap(idx as u64)
     });
+
+    y += ui.dp(68.0);
+    let fx_card = rect_f(left, y, right, y + ui.dp(56.0));
+    ui.draw_card(fx_card, 10.0);
+    ui.draw_text(
+        "鼠标动效预设（14 点击 + 5 滚轮）",
+        rect_f(left + ui.dp(16.0), y, left + ui.dp(240.0), y + ui.dp(56.0)),
+        12.5,
+        1,
+        Align::Left,
+        ui.palette.text,
+        false,
+    );
+    let cs = (state.general["RecordClickStyle"].as_u64().unwrap_or(0) as usize) % CLICK_STYLES.len();
+    let ss = (state.general["RecordScrollStyle"].as_u64().unwrap_or(0) as usize) % SCROLL_STYLES.len();
+    let b_scroll = rect_f(right - ui.dp(124.0), y + ui.dp(11.0), right - ui.dp(14.0), y + ui.dp(45.0));
+    let b_click = rect_f(b_scroll.left - ui.dp(124.0), y + ui.dp(11.0), b_scroll.left - ui.dp(8.0), y + ui.dp(45.0));
+    ui.draw_button(
+        b_click,
+        &format!("{} ▸", CLICK_STYLES[cs]),
+        ButtonTone::Secondary,
+        state.is_hovered(b_click),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: b_click,
+        action: HitAction::CycleClickStyle,
+        disabled: false,
+    });
+    ui.draw_button(
+        b_scroll,
+        &format!("{} ▸", SCROLL_STYLES[ss]),
+        ButtonTone::Secondary,
+        state.is_hovered(b_scroll),
+        false,
+    );
+    state.hits.push(HitTarget {
+        rect: b_scroll,
+        action: HitAction::CycleScrollStyle,
+        disabled: false,
+    });
 }
 
 unsafe fn render_privacy_translation_tab(ui: &UiCanvas<'_>, state: &mut State, left: f32, right: f32, mut y: f32) {
@@ -1063,6 +1129,20 @@ unsafe fn execute(hwnd: HWND, state: &mut State, action: HitAction) {
         HitAction::SetLongShotOverlap(mode) => floating::update_settings(|m| {
             m.insert("LongShotOverlap".to_owned(), Value::from(mode));
         }),
+        HitAction::CycleClickStyle => {
+            let next = (state.general["RecordClickStyle"].as_u64().unwrap_or(0) + 1)
+                % (CLICK_STYLES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("RecordClickStyle".to_owned(), Value::from(next));
+            })
+        }
+        HitAction::CycleScrollStyle => {
+            let next = (state.general["RecordScrollStyle"].as_u64().unwrap_or(0) + 1)
+                % (SCROLL_STYLES.len() as u64);
+            floating::update_settings(|m| {
+                m.insert("RecordScrollStyle".to_owned(), Value::from(next));
+            })
+        }
         HitAction::ToggleRecord60Fps => {
             let next = if state.general["RecordFrameRate"].as_u64() == Some(60) {
                 30

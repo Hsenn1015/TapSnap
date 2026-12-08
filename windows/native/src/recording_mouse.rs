@@ -13,6 +13,8 @@ pub struct Options {
     pub scrolls: bool,
     pub scale: f64,
     pub colors: ([u8; 3], [u8; 3]),
+    pub click_style: u8,
+    pub scroll_style: u8,
 }
 impl Options {
     pub fn from_settings(data: &serde_json::Value) -> Self {
@@ -32,6 +34,8 @@ impl Options {
                 .unwrap_or(1.0)
                 .clamp(0.75, 1.45),
             colors,
+            click_style: (data["RecordClickStyle"].as_u64().unwrap_or(0) % 14) as u8,
+            scroll_style: (data["RecordScrollStyle"].as_u64().unwrap_or(0) % 5) as u8,
         }
     }
 }
@@ -168,11 +172,169 @@ impl Drop for Mouse {
     }
 }
 
+fn click_intensity(dx: f64, dy: f64, radius: f64, t: f64, scale: f64, style: u8) -> (f64, bool) {
+    let d = dx.hypot(dy);
+    let ax = dx.abs();
+    let ay = dy.abs();
+    let ang = dy.atan2(dx);
+    match style % 14 {
+        // 0: 双环水波（默认）
+        0 => {
+            let hit = (d - radius).abs() < 2.2 * scale || (d - radius * 0.55).abs() < scale;
+            (if hit { 1.0 } else { 0.0 }, false)
+        }
+        // 1: 单环极简
+        1 => (if (d - radius).abs() < 2.0 * scale { 1.0 } else { 0.0 }, false),
+        // 2: 光晕弥散
+        2 => {
+            if d < radius {
+                ((1.0 - d / radius.max(1.0)).powf(1.4) * 0.85, false)
+            } else {
+                (0.0, false)
+            }
+        }
+        // 3: 脉冲实心
+        3 => {
+            let core = (6.5 * (1.0 - t * 0.65)) * scale;
+            if d <= core {
+                (1.0, false)
+            } else if (d - radius).abs() < 1.8 * scale {
+                (0.85, false)
+            } else {
+                (0.0, false)
+            }
+        }
+        // 4: 十字准星
+        4 => {
+            let cross = (ax < 1.3 * scale && ay <= radius && ay >= 4.0 * scale)
+                || (ay < 1.3 * scale && ax <= radius && ax >= 4.0 * scale);
+            let ring = (d - radius * 0.78).abs() < 1.4 * scale;
+            (if cross || ring { 1.0 } else { 0.0 }, false)
+        }
+        // 5: 四角对焦框
+        5 => {
+            let m = ax.max(ay);
+            let corner = ax.min(ay) > radius * 0.45 && (m - radius * 0.85).abs() < 1.9 * scale;
+            (if corner { 1.0 } else { 0.0 }, false)
+        }
+        // 6: 菱形星芒
+        6 => {
+            let manhattan = ax + ay;
+            let hit = (manhattan - radius * 1.15).abs() < 2.2 * scale;
+            (if hit { 1.0 } else { 0.0 }, false)
+        }
+        // 7: 放射射线（8 道星芒）
+        7 => {
+            let spoke = ((ang * 4.0).sin().abs()) < 0.16 && d > radius * 0.35 && d < radius * 1.05;
+            (if spoke { 1.0 } else { 0.0 }, false)
+        }
+        // 8: 三圈涟漪
+        8 => {
+            let hit = (d - radius).abs() < 1.6 * scale
+                || (d - radius * 0.68).abs() < 1.3 * scale
+                || (d - radius * 0.36).abs() < 1.1 * scale;
+            (if hit { 1.0 } else { 0.0 }, false)
+        }
+        // 9: 霓虹双色环
+        9 => {
+            if (d - radius).abs() < 2.0 * scale {
+                (1.0, false)
+            } else if (d - radius * 0.62).abs() < 1.8 * scale {
+                (0.95, true)
+            } else {
+                (0.0, false)
+            }
+        }
+        // 10: 圆角方框
+        10 => {
+            let q = (ax - radius * 0.65).max(0.0).hypot((ay - radius * 0.65).max(0.0));
+            let box_r = 4.0 * scale;
+            let hit = (q - box_r).abs() < 1.8 * scale && ax <= radius * 0.65 + box_r + 2.0 * scale && ay <= radius * 0.65 + box_r + 2.0 * scale;
+            (if hit { 1.0 } else { 0.0 }, false)
+        }
+        // 11: 虚线光圈（12 段旋转虚线）
+        11 => {
+            let dash = ((ang + t * 2.4) * 6.0).sin() > 0.15;
+            let hit = dash && (d - radius).abs() < 2.1 * scale;
+            (if hit { 1.0 } else { 0.0 }, false)
+        }
+        // 12: 聚光微点
+        12 => {
+            if d < 4.0 * scale {
+                (1.0, false)
+            } else if (d - radius * 0.92).abs() < 1.3 * scale {
+                (0.65, false)
+            } else {
+                (0.0, false)
+            }
+        }
+        // 13: 星形火花（4 尖星）
+        _ => {
+            let star = (ax.sqrt() + ay.sqrt()) - (radius * 1.1).sqrt();
+            (if star.abs() < 0.45 * scale.sqrt() { 1.0 } else { 0.0 }, false)
+        }
+    }
+}
+
+fn scroll_intensity(dx: f64, dy: f64, direction: i32, t: f64, scale: f64, style: u8) -> f64 {
+    let xx = dx.abs() / scale;
+    let yy = (dy * f64::from(direction)) / scale;
+    match style % 5 {
+        // 0: 双折线箭头（默认）
+        0 => {
+            if xx <= 9.0 && ((yy - (12.0 - xx)).abs() < 2.0 || (yy - (2.0 - xx)).abs() < 2.0) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        // 1: 流光单箭 + 尾迹
+        1 => {
+            let shift = (t - 0.5) * 8.0;
+            let y2 = yy - shift;
+            if (xx <= 10.0 && (y2 - (10.0 - xx)).abs() < 2.2) || (xx <= 1.8 && y2 >= -10.0 && y2 <= 9.0) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        // 2: 三点轨迹
+        2 => {
+            let phase = (t * 8.0) - 4.0;
+            let hit = [-7.0, 0.0, 7.0]
+                .iter()
+                .any(|&cy| xx.hypot(yy - (cy + phase)) < 2.8);
+            if hit { 1.0 } else { 0.0 }
+        }
+        // 3: 胶囊滚轮
+        3 => {
+            let outline = (xx <= 7.0 && (yy.abs() - 12.0).abs() < 1.6)
+                || (yy.abs() <= 12.0 && (xx - 7.0).abs() < 1.6);
+            let bead_y = (t - 0.5) * 14.0;
+            let bead = xx.hypot(yy - bead_y) < 3.0;
+            if outline || bead { 1.0 } else { 0.0 }
+        }
+        // 4: 极简方向条
+        _ => {
+            if (xx <= 2.4 && yy.abs() <= 11.0) || (xx <= 7.0 && (yy - (11.0 - xx)).abs() < 1.8) {
+                1.0
+            } else {
+                0.0
+            }
+        }
+    }
+}
+
 fn paint(frame: &mut Frame, x: i32, y: i32, gesture: Gesture, t: f64, options: Options) {
-    let [r, g, b] = if matches!(gesture, Gesture::Right) {
+    let primary = if matches!(gesture, Gesture::Right) {
         options.colors.1
     } else {
         options.colors.0
+    };
+    let secondary = if matches!(gesture, Gesture::Right) {
+        options.colors.0
+    } else {
+        options.colors.1
     };
     let scale = options.scale;
     let radius = (10.0 + 18.0 * (1.0 - (1.0 - t).powi(3))) * scale;
@@ -184,20 +346,31 @@ fn paint(frame: &mut Frame, x: i32, y: i32, gesture: Gesture, t: f64, options: O
             if px < 0 || py < 0 || px >= frame.width as i32 || py >= frame.height as i32 {
                 continue;
             }
-            let paint = match gesture {
-                Gesture::Left | Gesture::Right => {
-                    let d = f64::from(dx).hypot(f64::from(dy));
-                    (d - radius).abs() < 2.2 * scale || (d - (radius * 0.55)).abs() < scale
-                }
-                Gesture::Scroll(direction) => {
-                    let xx = f64::from(dx).abs() / scale;
-                    let yy = f64::from(dy * direction) / scale;
-                    xx <= 9.0 && ((yy - (12.0 - xx)).abs() < 2.0 || (yy - (2.0 - xx)).abs() < 2.0)
-                }
+            let (intensity, use_secondary) = match gesture {
+                Gesture::Left | Gesture::Right => click_intensity(
+                    f64::from(dx),
+                    f64::from(dy),
+                    radius,
+                    t,
+                    scale,
+                    options.click_style,
+                ),
+                Gesture::Scroll(direction) => (
+                    scroll_intensity(
+                        f64::from(dx),
+                        f64::from(dy),
+                        direction,
+                        t,
+                        scale,
+                        options.scroll_style,
+                    ),
+                    false,
+                ),
             };
-            if paint {
+            if intensity > 0.01 {
+                let [r, g, b] = if use_secondary { secondary } else { primary };
                 let i = (py as usize * frame.width as usize + px as usize) * 4;
-                let a = (1.0 - t).clamp(0.0, 1.0);
+                let a = ((1.0 - t) * intensity).clamp(0.0, 1.0);
                 for (dst, color) in frame.bgra[i..i + 3].iter_mut().zip([b, g, r]) {
                     *dst = (a * f64::from(color) + (1.0 - a) * f64::from(*dst)).round() as u8;
                 }
@@ -232,5 +405,32 @@ mod tests {
         assert_ne!(up, down);
         assert_ne!(left, source.bgra);
         assert_eq!(&left[..4], &[2, 3, 4, 255]);
+    }
+
+    #[test]
+    fn all_14_click_and_5_scroll_presets_render_within_bounds() {
+        let source = Frame {
+            x: 0,
+            y: 0,
+            width: 80,
+            height: 80,
+            bgra: [10, 12, 14, 255].repeat(80 * 80),
+        };
+        for cs in 0..14u8 {
+            let mut opt = Options::from_settings(&serde_json::json!({ "RecordClickStyle": cs }));
+            opt.click_style = cs;
+            let mut frame = source.clone();
+            paint(&mut frame, 40, 40, Gesture::Left, 0.25, opt);
+            assert_ne!(frame.bgra, source.bgra, "click preset {cs} drew nothing");
+            assert_eq!(&frame.bgra[..4], &[10, 12, 14, 255]);
+        }
+        for ss in 0..5u8 {
+            let mut opt = Options::from_settings(&serde_json::json!({ "RecordScrollStyle": ss }));
+            opt.scroll_style = ss;
+            let mut frame = source.clone();
+            paint(&mut frame, 40, 40, Gesture::Scroll(1), 0.25, opt);
+            assert_ne!(frame.bgra, source.bgra, "scroll preset {ss} drew nothing");
+            assert_eq!(&frame.bgra[..4], &[10, 12, 14, 255]);
+        }
     }
 }

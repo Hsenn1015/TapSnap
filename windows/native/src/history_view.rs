@@ -650,6 +650,59 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
             return DefWindowProcW(hwnd, msg, w, l);
         }
+        WM_CONTEXTMENU if view.gallery => {
+            let menu = CreatePopupMenu();
+            if !menu.is_null() {
+                let cur = (view.gallery_theme.get() % 7) as usize;
+                for (i, label) in [
+                    "现代卡片",
+                    "扭绞麻绳",
+                    "徕卡伞绳",
+                    "双轨垂绳",
+                    "编织宽带",
+                    "暗房胶片",
+                    "日光白胶片",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    AppendMenuW(
+                        menu,
+                        MF_STRING | if i == cur { MF_CHECKED } else { 0 },
+                        200 + i,
+                        wide(label).as_ptr(),
+                    );
+                }
+                let mut pt: POINT = zeroed();
+                GetCursorPos(&mut pt);
+                let picked = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                    pt.x,
+                    pt.y,
+                    0,
+                    hwnd,
+                    null(),
+                );
+                DestroyMenu(menu);
+                if (200..207).contains(&picked) {
+                    let next = (picked - 200) as u8;
+                    view.gallery_theme.set(next);
+                    if let Ok(d) = directory() {
+                        let path = d.join("settings.json");
+                        let mut cfg = read_json(&path).unwrap_or_else(|_| json!({}));
+                        if let Some(obj) = cfg.as_object_mut() {
+                            obj.insert("GalleryTheme".into(), json!(next));
+                            if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+                                let _ = fs::write(&path, text);
+                            }
+                        }
+                    }
+                    InvalidateRect(GetDlgItem(hwnd, LIST as i32), null(), 1);
+                }
+            }
+            return 0;
+        }
         WM_SIZE => {
             layout(hwnd, &view);
             Ok(())

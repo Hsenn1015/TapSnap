@@ -196,6 +196,7 @@ struct Session {
     hover: Option<POINT>,
     toolbar_hover: Option<Action>,
     border_style: u8,
+    aurora_phase: f32,
     undo: Vec<Edit>,
     undone: Vec<Edit>,
     style: Style,
@@ -485,6 +486,7 @@ unsafe fn open_with(
             .ok()
             .and_then(|v| v["SelectionBorderStyle"].as_u64())
             .unwrap_or(0) as u8,
+        aurora_phase: 0.0,
         tool: Tool::Select,
         busy: false,
         edit: None,
@@ -527,6 +529,9 @@ unsafe fn open_with(
     if window.is_null() {
         let error = std::io::Error::last_os_error().to_string();
         return Err(error);
+    }
+    if with_session(window, |s| !editing && s.border_style % 7 == 1) == Some(true) {
+        SetTimer(window, 77, 45, None);
     }
     if editing {
         crate::ui_theme::style_window(
@@ -1484,6 +1489,7 @@ unsafe fn paint(dc: HDC, s: &Session) {
                 s.dpi,
                 preview.is_none() && s.anchor.is_none(),
                 s.border_style,
+                s.aurora_phase,
             );
         if !drawn_d2d {
             let border = CreateSolidBrush(0x00ff840a);
@@ -2062,6 +2068,15 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
             return DefWindowProcW(window, msg, w, l);
         }
         WM_ERASEBKGND => return 1,
+        WM_TIMER if w == 77 => {
+            let needs_redraw = with_session(window, |s| {
+                s.aurora_phase = (s.aurora_phase + 0.14) % (std::f32::consts::TAU);
+                s.region.is_some() || s.assist.selected().is_some()
+            }) == Some(true);
+            if needs_redraw {
+                InvalidateRect(window, ptr::null(), 0);
+            }
+        }
         WM_PAINT => {
             let mut paint_state = mem::zeroed();
             let dc = BeginPaint(window, &mut paint_state);
@@ -2421,6 +2436,7 @@ mod tests {
             hover: None,
             toolbar_hover: None,
             border_style: 0,
+            aurora_phase: 0.0,
             busy: false,
             edit: None,
             mode: Mode::Capture,

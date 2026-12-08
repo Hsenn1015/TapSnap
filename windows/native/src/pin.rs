@@ -948,6 +948,34 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
         12,
         wide("鼠标穿透（在贴图分组内恢复操作）").as_ptr(),
     );
+    let frame_menu = CreatePopupMenu();
+    if !frame_menu.is_null() {
+        let cur_style = (pin.frame_style.get() % 6) as usize;
+        for (i, label) in [
+            "极简无框",
+            "磨砂画框",
+            "自适应取色溢光",
+            "暗夜悬浮",
+            "暖白相纸",
+            "霓虹强调",
+        ]
+        .iter()
+        .enumerate()
+        {
+            AppendMenuW(
+                frame_menu,
+                MF_STRING | if i == cur_style { MF_CHECKED } else { 0 },
+                50 + i,
+                wide(label).as_ptr(),
+            );
+        }
+        AppendMenuW(
+            menu,
+            MF_POPUP,
+            frame_menu as usize,
+            wide("画框质感").as_ptr(),
+        );
+    }
     let groups = store::read()
         .map(|data| group_editor::names(&data))
         .unwrap_or_default();
@@ -999,6 +1027,24 @@ unsafe fn menu(hwnd: HWND, position: LPARAM, pin: &Pin) {
             6..=10 | 12 => report(hwnd, change_view(hwnd, pin, command)),
             11 => {
                 SendMessageW(hwnd, WM_COMMAND, READ_IMAGE_TEXT, 0);
+            }
+            50..=55 => {
+                let next = (command - 50) as u8;
+                pin.frame_style.set(next);
+                if let Ok(dir) = crate::settings::directory() {
+                    let path = dir.join("settings.json");
+                    let mut cfg: Value = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_else(|| json!({}));
+                    if let Some(obj) = cfg.as_object_mut() {
+                        obj.insert("PinFrameStyle".into(), json!(next));
+                        if let Ok(text) = serde_json::to_string_pretty(&cfg) {
+                            let _ = fs::write(&path, text);
+                        }
+                    }
+                }
+                InvalidateRect(hwnd, null(), 0);
             }
             i if i >= 100 => {
                 if let Some(group) = groups.get((i - 100) as usize) {

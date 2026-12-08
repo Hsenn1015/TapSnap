@@ -43,6 +43,14 @@ const EASING: usize = 119;
 const ASPECT: usize = 120;
 const SCRUB: usize = 121;
 const MASK_FROM: usize = 201;
+
+#[derive(Clone, Copy)]
+enum TimelineDrag {
+    MarkStart(usize),
+    MarkEnd(usize),
+    MarkMove(usize, f64),
+    Scrub,
+}
 const MASK_TO: usize = 202;
 
 struct Review {
@@ -60,6 +68,7 @@ struct Review {
     kind: trim::Kind,
     marks: Vec<trim::Mark>,
     timeline_shots: Vec<super::zoom::Shot>,
+    timeline_drag: Option<TimelineDrag>,
     scrub_target: Option<f64>,
     rendered: bool,
     command: usize,
@@ -381,16 +390,41 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             0
         }
         WM_LBUTTONDOWN => {
-            // Interactive scrub on the bottom multi-track timeline strip
+            // Interactive drag/resize on the bottom multi-track timeline strip
             if state.info.seconds > 0.05
                 && x >= 22
                 && x <= 8 + VIEW_W - 14
                 && y >= 8 + VIEW_H - 24
                 && y <= 8 + VIEW_H
             {
-                let frac = (f64::from(x - 22) / f64::from((VIEW_W - 28).max(1))).clamp(0.0, 1.0);
-                state.scrub_target = Some(frac * state.info.seconds);
+                let bar_w = f64::from((VIEW_W - 28).max(1));
+                let t_click = ((f64::from(x - 22) / bar_w).clamp(0.0, 1.0)) * state.info.seconds;
+                let edge_tol = (8.0 / bar_w) * state.info.seconds;
+                let mut hit = None;
+                // Check Track 2 (marks) for left/right edge resize or body move
+                if y >= 8 + VIEW_H - 14 {
+                    for (idx, m) in state.marks.iter().enumerate().rev() {
+                        if (t_click - m.start).abs() <= edge_tol {
+                            hit = Some(TimelineDrag::MarkStart(idx));
+                            break;
+                        } else if (t_click - m.end).abs() <= edge_tol {
+                            hit = Some(TimelineDrag::MarkEnd(idx));
+                            break;
+                        } else if t_click >= m.start && t_click <= m.end {
+                            hit = Some(TimelineDrag::MarkMove(idx, t_click - m.start));
+                            break;
+                        }
+                    }
+                }
+                if let Some(drag) = hit {
+                    state.timeline_drag = Some(drag);
+                    SetCapture(window);
+                    return 0;
+                }
+                state.timeline_drag = Some(TimelineDrag::Scrub);
+                state.scrub_target = Some(t_click);
                 state.command = SCRUB;
+                SetCapture(window);
                 return 0;
             }
             let r = state.viewport();
@@ -413,6 +447,45 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             0
         }
+        WM_MOUSEMOVE if state.timeline_drag.is_some() => {
+            if let Some(drag) = state.timeline_drag {
+                let bar_w = f64::from((VIEW_W - 28).max(1));
+                let t = ((f64::from(x - 22) / bar_w).clamp(0.0, 1.0)) * state.info.seconds;
+                let min_span = 0.1_f64.min(state.info.seconds * 0.5);
+                match drag {
+                    TimelineDrag::Scrub => {
+                        state.scrub_target = Some(t);
+                        state.command = SCRUB;
+                    }
+                    TimelineDrag::MarkStart(idx) => {
+                        if let Some(m) = state.marks.get_mut(idx) {
+                            m.start = t.clamp(0.0, (m.end - min_span).max(0.0));
+                        }
+                    }
+                    TimelineDrag::MarkEnd(idx) => {
+                        if let Some(m) = state.marks.get_mut(idx) {
+                            m.end = t.clamp((m.start + min_span).min(state.info.seconds), state.info.seconds);
+                        }
+                    }
+                    TimelineDrag::MarkMove(idx, offset) => {
+                        if let Some(m) = state.marks.get_mut(idx) {
+                            let span = (m.end - m.start).max(min_span);
+                            let start = (t - offset).clamp(0.0, (state.info.seconds - span).max(0.0));
+                            m.start = start;
+                            m.end = (start + span).min(state.info.seconds);
+                        }
+                    }
+                }
+                InvalidateRect(window, null(), 0);
+            }
+            0
+        }
+        WM_LBUTTONUP if state.timeline_drag.is_some() => {
+            state.timeline_drag = None;
+            ReleaseCapture();
+            InvalidateRect(window, null(), 0);
+            0
+        }
         WM_MOUSEMOVE if state.anchor.is_some() => {
             state.drag(x, y);
             InvalidateRect(window, null(), 0);
@@ -427,6 +500,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         }
         WM_CAPTURECHANGED => {
             state.anchor = None;
+            state.timeline_drag = None;
             0
         }
         WM_COMMAND if wp >> 16 == BN_CLICKED as usize => {
@@ -584,6 +658,7 @@ pub fn show(
         kind: trim::Kind::Redact,
         marks: Vec::new(),
         timeline_shots: Vec::new(),
+        timeline_drag: None,
         scrub_target: None,
         rendered: false,
     });
