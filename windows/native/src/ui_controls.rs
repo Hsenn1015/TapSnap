@@ -31,12 +31,19 @@ use windows::{
     },
 };
 use windows_sys::Win32::{
-    Foundation::{LRESULT, RECT as SysRect, WPARAM},
+    Foundation::{HWND as SysHwnd, LPARAM, LRESULT, POINT as SysPoint, RECT as SysRect, WPARAM},
     Graphics::Gdi::{
         CreateSolidBrush, DeleteObject, FillRect, SetBkColor, SetBkMode, SetTextColor, HBRUSH,
         HDC as SysHdc, TRANSPARENT,
     },
-    UI::WindowsAndMessaging::{WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC},
+    UI::{
+        Controls::{DRAWITEMSTRUCT, ODS_DISABLED, ODS_SELECTED},
+        HiDpi::GetDpiForWindow,
+        WindowsAndMessaging::{
+            GetCursorPos, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, WM_CTLCOLORBTN,
+            WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
+        },
+    },
 };
 
 /// Adaptive Windows 11 Fluent / macOS Liquid Glass color tokens.
@@ -213,6 +220,64 @@ pub unsafe fn handle_ctlcolor(msg: u32, w: WPARAM) -> Option<LRESULT> {
 pub unsafe fn erase_canvas(dc: SysHdc, client: SysRect) {
     let (_, canvas, _) = brushes();
     FillRect(dc, &client, canvas);
+}
+
+/// Renders a `BS_OWNERDRAW` Win32 button via Direct2D as a modern rounded Apple/Fluent button
+/// (vibrant blue accent for `primary`, crisp card pill with subtle border for secondary) that
+/// looks clean on both Windows 10 and Windows 11.
+pub unsafe fn draw_owner_button(owner: SysHwnd, lparam: LPARAM, primary: bool) -> bool {
+    let d = &*(lparam as *const DRAWITEMSTRUCT);
+    if d.hDC.is_null() || d.hwndItem.is_null() {
+        return false;
+    }
+    let dpi = GetDpiForWindow(owner).max(96);
+    let len = GetWindowTextLengthW(d.hwndItem).max(0) as usize;
+    let mut buf = vec![0u16; len + 1];
+    let got = GetWindowTextW(d.hwndItem, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+    let label = String::from_utf16_lossy(&buf[..got]);
+    let disabled = (d.itemState & ODS_DISABLED) != 0;
+    let pressed = (d.itemState & ODS_SELECTED) != 0;
+    let mut hovered = pressed;
+    if !hovered && !disabled {
+        let mut cursor = SysPoint { x: 0, y: 0 };
+        let mut wr: SysRect = std::mem::zeroed();
+        if GetCursorPos(&mut cursor) != 0 && GetWindowRect(d.hwndItem, &mut wr) != 0 {
+            hovered = cursor.x >= wr.left
+                && cursor.x < wr.right
+                && cursor.y >= wr.top
+                && cursor.y < wr.bottom;
+        }
+    }
+    let w = (d.rcItem.right - d.rcItem.left).max(1) as f32;
+    let h = (d.rcItem.bottom - d.rcItem.top).max(1) as f32;
+    paint_d2d(d.hDC, d.rcItem, dpi, |ui| {
+        ui.fill_rect(
+            D2D_RECT_F {
+                left: 0.0,
+                top: 0.0,
+                right: w,
+                bottom: h,
+            },
+            ui.palette.canvas,
+        );
+        let inset = if pressed { 1.5 } else { 0.5 };
+        ui.draw_button(
+            D2D_RECT_F {
+                left: inset,
+                top: inset,
+                right: (w - inset).max(inset + 1.0),
+                bottom: (h - inset).max(inset + 1.0),
+            },
+            &label,
+            if primary {
+                ButtonTone::Primary
+            } else {
+                ButtonTone::Secondary
+            },
+            hovered,
+            disabled,
+        );
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -421,9 +486,14 @@ impl<'a> UiCanvas<'a> {
                 } else {
                     self.palette.card
                 };
+                let rim = if self.palette.dark {
+                    rgba(255, 255, 255, 0.15)
+                } else {
+                    rgba(18, 26, 45, 0.16)
+                };
                 (
                     c,
-                    Some(self.palette.card_border),
+                    Some(rim),
                     if disabled {
                         self.palette.muted
                     } else {

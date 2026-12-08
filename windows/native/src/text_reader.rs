@@ -137,6 +137,8 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
     if window.is_null() {
         return Err(std::io::Error::last_os_error().to_string());
     }
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(window).max(96);
+    let ui_font = crate::ui_theme::ui_font(dpi, 13, false);
     let control = |class: &str, id: i32, label: &str, style: u32, ex: u32| {
         let child = CreateWindowExW(
             ex,
@@ -152,29 +154,29 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
             module,
             ptr::null(),
         );
-        SendMessageW(
-            child,
-            WM_SETFONT,
-            GetStockObject(DEFAULT_GUI_FONT) as usize,
-            1,
-        );
+        let f = if ui_font.is_null() {
+            GetStockObject(DEFAULT_GUI_FONT) as usize
+        } else {
+            ui_font as usize
+        };
+        SendMessageW(child, WM_SETFONT, f, 1);
         child
     };
-    let multiline = WS_TABSTOP | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32;
+    let multiline = WS_TABSTOP | WS_VSCROLL | WS_BORDER | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32;
     let field = control(
         "EDIT",
         TEXT,
         waiting,
         multiline | ES_READONLY as u32,
-        WS_EX_CLIENTEDGE,
+        0,
     );
     if field.is_null() {
         DestroyWindow(window);
         return Err("无法创建结果窗口。".into());
     }
-    let copy = control("BUTTON", COPY, caption, WS_TABSTOP, 0);
+    let copy = control("BUTTON", COPY, caption, BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
     EnableWindow(copy, 0);
-    control("BUTTON", CLOSE, "关闭", WS_TABSTOP, 0);
+    control("BUTTON", CLOSE, "关闭", BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
     if matches!(task, Task::Text | Task::QuickText | Task::Translation) {
         let translate = control(
             "BUTTON",
@@ -184,7 +186,7 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
             } else {
                 "翻译选中文字"
             },
-            WS_TABSTOP,
+            BS_OWNERDRAW as u32 | WS_TABSTOP,
             0,
         );
         EnableWindow(translate, 0);
@@ -220,8 +222,8 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
             }
             set_language(window, id, &default);
         }
-        control("BUTTON", SWAP, "互换语言", WS_TABSTOP, 0);
-        control("BUTTON", COPY_SOURCE, "复制原文", WS_TABSTOP, 0);
+        control("BUTTON", SWAP, "互换语言", BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
+        control("BUTTON", COPY_SOURCE, "复制原文", BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
         let style = control(
             "COMBOBOX",
             STYLE,
@@ -245,7 +247,7 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
             .map(|p| p.destination())
             .unwrap_or_else(|e| e);
         control("STATIC", DESTINATION, &format!("翻译服务 · {target}"), 0, 0);
-        control("EDIT", SOURCE, "", multiline, WS_EX_CLIENTEDGE);
+        control("EDIT", SOURCE, "", multiline, 0);
     }
     layout(window);
     crate::ui_theme::modernize_dialog(window);
@@ -259,6 +261,13 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
 
 pub(super) unsafe fn start(task: Task, frame: Frame) -> Result<(), String> {
     let window = create(task)?;
+    if task == Task::Text {
+        // Show the captured image immediately inside the Direct2D preview card even while OCR is
+        // running or when no text is detected in the selected area.
+        let initial = views::format(frame.clone(), &[]);
+        VIEWS.with(|v| v.borrow_mut().insert(window as usize, initial));
+        workbench::repaint(window);
+    }
     if let Err(e) = work(window, Job::Recognize(task), move || {
         if task == Task::Text {
             let lines = crate::ocr::privacy_document(&frame)?;
@@ -315,90 +324,91 @@ unsafe fn work(
 unsafe fn layout(window: HWND) {
     let mut r = mem::zeroed();
     GetClientRect(window, &mut r);
-    let width = (r.right - 20).max(1);
-    let area = (r.bottom - 62).max(1);
+    let pad = 16;
+    let width = (r.right - pad * 2).max(1);
+    let area = (r.bottom - 78).max(1);
     let source = GetDlgItem(window, SOURCE);
     if !GetDlgItem(window, VIEW).is_null() {
         workbench::layout(window, r.right, r.bottom);
     } else if source.is_null() {
         let pick = GetDlgItem(window, VIEW);
         let top = if pick.is_null() {
-            10
+            pad
         } else {
-            MoveWindow(pick, 10, 8, 154, 120, 1);
-            42
+            MoveWindow(pick, pad, 12, 160, 120, 1);
+            50
         };
         MoveWindow(
             GetDlgItem(window, TEXT),
-            10,
+            pad,
             top,
             width,
-            (area - (top - 10)).max(1),
+            (area - (top - pad)).max(1),
             1,
         );
     } else {
         MoveWindow(
             GetDlgItem(window, DESTINATION),
-            10,
-            9,
-            (width - 167).max(1),
+            pad,
+            14,
+            (width - 172).max(1),
             24,
             1,
         );
         MoveWindow(
             GetDlgItem(window, STYLE),
-            (r.right - 162).max(1),
-            5,
-            151,
+            (r.right - pad - 156).max(1),
+            10,
+            156,
             170,
             1,
         );
         for (id, x, w) in [
-            (SRC_LANG, 10, 105),
-            (SWAP, 121, 84),
-            (DST_LANG, 210, 105),
-            (COPY_SOURCE, 320, 94),
+            (SRC_LANG, pad, 108),
+            (SWAP, pad + 116, 88),
+            (DST_LANG, pad + 212, 108),
+            (COPY_SOURCE, pad + 328, 96),
         ] {
             MoveWindow(
                 GetDlgItem(window, id),
                 x,
-                36,
+                44,
                 w,
                 if id == SRC_LANG || id == DST_LANG {
                     250
                 } else {
-                    27
+                    30
                 },
                 1,
             );
         }
-        let h = ((area - 65) / 2).max(1);
-        MoveWindow(source, 10, 70, width, h, 1);
+        let h = ((area - 72) / 2).max(1);
+        MoveWindow(source, pad, 84, width, h, 1);
         MoveWindow(
             GetDlgItem(window, TEXT),
-            10,
-            75 + h,
+            pad,
+            92 + h,
             width,
-            (area - h - 64).max(1),
+            (area - h - 72).max(1),
             1,
         );
     }
-    let y = (r.bottom - 42).max(0);
-    MoveWindow(GetDlgItem(window, TRANSLATE), 10, y, 125, 30, 1);
+    let y = (r.bottom - 48).max(0);
+    MoveWindow(GetDlgItem(window, TRANSLATE), pad, y, 132, 34, 1);
     MoveWindow(
         GetDlgItem(window, COPY),
-        (r.right - 212).max(0),
+        (r.right - pad - 208).max(0),
         y,
-        100,
-        30,
+        108,
+        34,
         1,
     );
     MoveWindow(
         GetDlgItem(window, CLOSE),
-        (r.right - 102).max(0),
+        (r.right - pad - 92).max(0),
         y,
-        90,
-        30,
+        92,
+        34,
         1,
     );
 }
@@ -629,6 +639,13 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_DRAWITEM if w as i32 == workbench::IMAGE => {
             workbench::paint(window, l);
             return 1;
+        }
+        WM_DRAWITEM => {
+            let id = w as i32;
+            let primary = id == COPY || (id == TRANSLATE && !GetDlgItem(window, SOURCE).is_null());
+            if crate::ui_controls::draw_owner_button(window, l, primary) {
+                return 1;
+            }
         }
         WM_COMMAND if workbench::command(window, w) => {}
         message if message == workbench::LOCATE => workbench::locate_caret(window),

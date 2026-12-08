@@ -26,17 +26,17 @@ pub(super) unsafe fn add(h: HWND, control: &impl Fn(&str, i32, &str, u32, u32) -
         IMAGE,
         "原图",
         BS_OWNERDRAW as u32 | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
+        0,
     );
     control(
         "EDIT",
         SEARCH,
         "",
-        ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
+        ES_AUTOHSCROLL as u32 | WS_BORDER | WS_TABSTOP,
+        0,
     );
-    control("BUTTON", NEXT, "查找下一个", WS_TABSTOP, 0);
-    control("BUTTON", ZOOM, "原图 1:1", WS_TABSTOP, 0);
+    control("BUTTON", NEXT, "查找下一个", BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
+    control("BUTTON", ZOOM, "原图 1:1", BS_OWNERDRAW as u32 | WS_TABSTOP, 0);
     control("STATIC", COUNTER, "", 0, 0);
     static SYSTEM_RICH: OnceLock<usize> = OnceLock::new();
     let rich = *SYSTEM_RICH.get_or_init(|| {
@@ -50,8 +50,8 @@ pub(super) unsafe fn add(h: HWND, control: &impl Fn(&str, i32, &str, u32, u32) -
         if rich != 0 { "RICHEDIT50W" } else { "EDIT" },
         RICH,
         "",
-        ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | WS_TABSTOP,
-        WS_EX_CLIENTEDGE,
+        ES_MULTILINE as u32 | ES_READONLY as u32 | WS_VSCROLL | WS_BORDER | WS_TABSTOP,
+        0,
     );
     ShowWindow(c, SW_HIDE);
     SendMessageW(
@@ -62,18 +62,28 @@ pub(super) unsafe fn add(h: HWND, control: &impl Fn(&str, i32, &str, u32, u32) -
     );
 }
 pub(super) unsafe fn layout(h: HWND, w: i32, height: i32) {
-    let side = (w / 3).clamp(64, 365);
-    let left = side + 15;
-    let remain = (w - left - 10).max(1);
+    let pad = 16;
+    let gap = 12;
+    let top_y = 14;
+    let body_y = 54;
+    let body_h = (height - body_y - 60).max(1);
+    let side = ((w - pad * 2 - gap) / 3).clamp(120, 380);
+    let left = pad + side + gap;
+    let remain = (w - left - pad).max(1);
+    let next_w = 96;
+    let view_w = 136;
+    let search_x = left + view_w + 8;
+    let search_w = (remain - view_w - next_w - 16).clamp(60, 260);
+    let next_x = (search_x + search_w + 8).min(w - pad - next_w);
     for (id, x, y, width, hh) in [
-        (IMAGE, 8, 43, side, (height - 96).max(1)),
-        (ZOOM, 8, 8, 90, 27),
-        (VIEW, left, 8, 132, 150),
-        (SEARCH, left + 137, 8, (remain - 230).clamp(30, 210), 26),
-        (NEXT, (w - 101).min(left + 350), 8, 90, 26),
-        (COUNTER, 107, 14, (side - 106).max(1), 22),
-        (TEXT, left, 43, remain, (height - 96).max(1)),
-        (RICH, left, 43, remain, (height - 96).max(1)),
+        (IMAGE, pad, body_y, side, body_h),
+        (ZOOM, pad, top_y, 92, 30),
+        (COUNTER, pad + 102, top_y + 6, (side - 102).max(1), 22),
+        (VIEW, left, top_y + 2, view_w, 160),
+        (SEARCH, search_x, top_y + 1, search_w, 28),
+        (NEXT, next_x, top_y, next_w, 30),
+        (TEXT, left, body_y, remain, body_h),
+        (RICH, left, body_y, remain, body_h),
     ] {
         MoveWindow(GetDlgItem(h, id), x, y, width, hh, 1);
     }

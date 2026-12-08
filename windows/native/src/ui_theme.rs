@@ -17,10 +17,18 @@ use windows_sys::{
                 CreateFontW, CLEARTYPE_QUALITY, DEFAULT_CHARSET, FW_NORMAL, FW_SEMIBOLD, HFONT,
             },
         },
-        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        System::{
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+            Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD},
+        },
         UI::{
             HiDpi::GetDpiForWindow,
-            WindowsAndMessaging::{EnumChildWindows, SendMessageW, WM_SETFONT},
+            WindowsAndMessaging::{
+                EnumChildWindows, GetClassNameW, GetWindowLongPtrW, SendMessageW,
+                SetWindowLongPtrW, SetWindowPos, GWL_EXSTYLE, GWL_STYLE, SWP_FRAMECHANGED,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_SETFONT, WS_BORDER,
+                WS_EX_CLIENTEDGE,
+            },
         },
     },
 };
@@ -157,7 +165,8 @@ pub unsafe fn ui_font(dpi: u32, size_dip: i32, bold: bool) -> HFONT {
 }
 
 /// Upgrades a native Win32 dialog/window and all of its child controls to modern DPI-scaled
-/// `Microsoft YaHei UI` typography and Windows 11 rounded corners + dark titlebar.
+/// `Microsoft YaHei UI` typography, ComCtl32 Explorer/DarkMode themes, flat borders, and
+/// Windows 11 rounded corners + dark titlebar.
 pub unsafe fn modernize_dialog(hwnd: HWND) {
     if hwnd.is_null() {
         return;
@@ -165,13 +174,87 @@ pub unsafe fn modernize_dialog(hwnd: HWND) {
     style_window(hwnd, CornerStyle::Round, Backdrop::None);
     let dpi = GetDpiForWindow(hwnd).max(96);
     let font = ui_font(dpi, 13, false);
-    if font.is_null() {
-        return;
+    if !font.is_null() {
+        SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
     }
-    SendMessageW(hwnd, WM_SETFONT, font as usize, 1);
+
+    type SetWindowThemeFn = unsafe extern "system" fn(HWND, *const u16, *const u16) -> i32;
+    let set_theme: Option<SetWindowThemeFn> = {
+        let ux = LoadLibraryW(w!("uxtheme.dll"));
+        if !ux.is_null() {
+            GetProcAddress(ux, b"SetWindowTheme\0".as_ptr()).map(|f| std::mem::transmute(f))
+        } else {
+            None
+        }
+    };
+
+    struct Ctx {
+        font: HFONT,
+        dark: bool,
+        margin: usize,
+        set_theme: Option<SetWindowThemeFn>,
+    }
+    let pad = dip_to_px(10, dpi).clamp(4, 24) as usize;
+    let mut ctx = Ctx {
+        font,
+        dark: is_dark_mode(),
+        margin: (pad << 16) | pad,
+        set_theme,
+    };
+
     unsafe extern "system" fn apply_child(child: HWND, param: LPARAM) -> BOOL {
-        SendMessageW(child, WM_SETFONT, param as usize, 1);
+        let ctx = &*(param as *const Ctx);
+        if !ctx.font.is_null() {
+            SendMessageW(child, WM_SETFONT, ctx.font as usize, 1);
+        }
+        let mut cls = [0u16; 48];
+        let len = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        let class_name = String::from_utf16_lossy(&cls[..len]);
+        let is_edit = class_name.eq_ignore_ascii_case("Edit")
+            || class_name.eq_ignore_ascii_case("RICHEDIT50W");
+        let is_combo = class_name.eq_ignore_ascii_case("ComboBox");
+        let is_list = class_name.eq_ignore_ascii_case("ListBox");
+
+        // Strip legacy 1995 3D sunken client-edge bevels and replace with crisp flat borders.
+        let ex = GetWindowLongPtrW(child, GWL_EXSTYLE) as u32;
+        if (ex & WS_EX_CLIENTEDGE) != 0 {
+            SetWindowLongPtrW(child, GWL_EXSTYLE, (ex & !WS_EX_CLIENTEDGE) as isize);
+            if is_edit || is_list {
+                let st = GetWindowLongPtrW(child, GWL_STYLE) as u32;
+                SetWindowLongPtrW(child, GWL_STYLE, (st | WS_BORDER) as isize);
+            }
+            SetWindowPos(
+                child,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        if is_edit {
+            // EM_SETMARGINS (0x00D3), EC_LEFTMARGIN | EC_RIGHTMARGIN = 3
+            SendMessageW(child, 0x00D3, 3, ctx.margin as isize);
+        }
+        if let Some(f) = ctx.set_theme {
+            if is_combo {
+                let theme = if ctx.dark {
+                    w!("DarkMode_CFD")
+                } else {
+                    w!("CFD")
+                };
+                let _ = f(child, theme, ptr::null());
+            } else if is_edit || is_list || class_name.eq_ignore_ascii_case("Button") {
+                let theme = if ctx.dark {
+                    w!("DarkMode_Explorer")
+                } else {
+                    w!("Explorer")
+                };
+                let _ = f(child, theme, ptr::null());
+            }
+        }
         1
     }
-    EnumChildWindows(hwnd, Some(apply_child), font as isize);
+    EnumChildWindows(hwnd, Some(apply_child), (&mut ctx as *mut Ctx) as isize);
 }
