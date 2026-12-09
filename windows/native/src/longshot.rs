@@ -324,6 +324,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_NCDESTROY {
+        crate::webview_host::detach(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Rc::from_raw(raw));
         return DefWindowProcW(hwnd, msg, w, l);
@@ -431,6 +432,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             GetClientRect(hwnd, &mut client);
             crate::ui_controls::erase_canvas(w as HDC, client);
             return 1;
+        }
+        WM_SIZE if crate::webview_host::has_host(hwnd) => {
+            crate::webview_host::resize(hwnd);
+        }
+        WM_PAINT if session.finished.get() && crate::webview_host::has_host(hwnd) => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            BeginPaint(hwnd, &mut ps);
+            EndPaint(hwnd, &ps);
         }
         WM_PAINT if session.finished.get() => review::paint(hwnd, &session),
         WM_PAINT if !session.finished.get() => paint_live(hwnd, &session),

@@ -72,6 +72,7 @@ struct Review {
     scrub_target: Option<f64>,
     rendered: bool,
     command: usize,
+    web_queue: std::collections::VecDeque<serde_json::Value>,
 }
 
 impl Review {
@@ -385,6 +386,16 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             crate::ui_controls::handle_ctlcolor(msg, wp)
                 .unwrap_or_else(|| DefWindowProcW(window, msg, wp, lp))
         }
+        WM_SIZE if crate::webview_host::has_host(window) => {
+            crate::webview_host::resize(window);
+            0
+        }
+        WM_PAINT if crate::webview_host::has_host(window) => {
+            let mut ps = std::mem::zeroed();
+            BeginPaint(window, &mut ps);
+            EndPaint(window, &ps);
+            0
+        }
         WM_PAINT => {
             state.paint(window);
             0
@@ -522,6 +533,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             0
         }
         WM_NCDESTROY => {
+            crate::webview_host::detach(window);
             SetWindowLongPtrW(window, GWLP_USERDATA, 0);
             DefWindowProcW(window, msg, wp, lp)
         }
@@ -640,6 +652,9 @@ pub fn show(
     gif: bool,
     clicks: &[super::zoom::Click],
 ) -> Result<(), String> {
+    if crate::webview_host::is_available() {
+        return show_web(src, dest, gif, clicks);
+    }
     let info = trim::info(src, gif)?;
     let first = trim::thumbnail(src, gif, 0.0, info)?;
     let mut state = Box::new(Review {
@@ -661,6 +676,7 @@ pub fn show(
         timeline_drag: None,
         scrub_target: None,
         rendered: false,
+        web_queue: std::collections::VecDeque::new(),
     });
     unsafe {
         let class = w!("TapSnapNativeRecordingReview");
@@ -1187,6 +1203,714 @@ pub fn show(
                         w!("TapSnap 录屏"),
                         MB_OK | MB_ICONERROR,
                     );
+                }
+            }
+        }
+        KillTimer(window, 1);
+    }
+    Ok(())
+}
+
+fn kind_from_index(i: usize) -> trim::Kind {
+    match i {
+        1 => trim::Kind::Outline,
+        2 => trim::Kind::Underline,
+        3 => trim::Kind::Highlight,
+        4 => trim::Kind::Arrow,
+        5 => trim::Kind::Ellipse,
+        6 => trim::Kind::Line,
+        7 => trim::Kind::Text,
+        8 => trim::Kind::Pen,
+        _ => trim::Kind::Redact,
+    }
+}
+
+fn backdrop_from_index(i: usize) -> super::studio::Backdrop {
+    match i {
+        1 => super::studio::Backdrop::Slate,
+        2 => super::studio::Backdrop::Light,
+        3 => super::studio::Backdrop::Dark,
+        4 => super::studio::Backdrop::Aurora,
+        5 => super::studio::Backdrop::Sunset,
+        6 => super::studio::Backdrop::Ocean,
+        _ => super::studio::Backdrop::None,
+    }
+}
+
+fn aspect_from_index(i: usize) -> super::studio::AspectRatio {
+    match i {
+        1 => super::studio::AspectRatio::Wide16x9,
+        2 => super::studio::AspectRatio::Square1x1,
+        3 => super::studio::AspectRatio::Vertical9x16,
+        _ => super::studio::AspectRatio::Original,
+    }
+}
+
+fn easing_from_index(i: usize) -> super::zoom::Easing {
+    match i {
+        1 => super::zoom::Easing::Snappy,
+        2 => super::zoom::Easing::Spring,
+        _ => super::zoom::Easing::Cinema,
+    }
+}
+
+fn compose_frame_data_url(state: &Review) -> Option<String> {
+    let mut composed = state.frame.clone();
+    if !state.rendered {
+        for mark in state
+            .marks
+            .iter()
+            .chain(state.draft().ok().flatten().as_ref())
+        {
+            if !(mark.start <= state.displayed && state.displayed < mark.end)
+                && !(state.mask.is_some() && state.kind == mark.kind)
+            {
+                continue;
+            }
+            let project = |v: i32, n: u32, total: u32| {
+                (i64::from(v) * i64::from(n) / i64::from(total)) as i32
+            };
+            let r = mark.rect;
+            let rect = Rect {
+                left: project(r.left, composed.width, state.info.width),
+                right: project(r.right, composed.width, state.info.width),
+                top: project(r.top, composed.height, state.info.height),
+                bottom: project(r.bottom, composed.height, state.info.height),
+            };
+            mark.paint(
+                rect,
+                &mut composed.bgra,
+                composed.width,
+                composed.height,
+                true,
+            );
+        }
+    }
+    use base64::Engine as _;
+    if let Ok(jpg) = crate::capture::encode_image(&composed, "jpg") {
+        return Some(format!(
+            "data:image/jpeg;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(jpg)
+        ));
+    }
+    let png = crate::capture::encode_png(&composed).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png)
+    ))
+}
+
+unsafe fn push_web_frame(window: HWND, state: &Review) {
+    if let Some(url) = compose_frame_data_url(state) {
+        crate::webview_host::post_json(
+            window,
+            &serde_json::json!({
+                "type": "frame",
+                "imageDataUrl": url,
+                "displayed": state.displayed,
+            }),
+        );
+    }
+}
+
+fn show_web(
+    src: &Path,
+    dest: &Path,
+    gif: bool,
+    clicks: &[super::zoom::Click],
+) -> Result<(), String> {
+    let info = trim::info(src, gif)?;
+    let first = trim::thumbnail(src, gif, 0.0, info)?;
+    let mut state = Box::new(Review {
+        info,
+        frame: first,
+        anchor: None,
+        mask: None,
+        mask_time: (0.0, info.seconds),
+        points: Vec::new(),
+        ink: Default::default(),
+        text: "标注".into(),
+        displayed: 0.0,
+        picking_focus: false,
+        focus: (0.5, 0.5),
+        command: 0,
+        kind: trim::Kind::Redact,
+        marks: Vec::new(),
+        timeline_shots: Vec::new(),
+        timeline_drag: None,
+        scrub_target: None,
+        rendered: false,
+        web_queue: std::collections::VecDeque::new(),
+    });
+    unsafe {
+        let class = w!("TapSnapNativeRecordingReview");
+        let registration = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: GetModuleHandleW(null()),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class,
+            hbrBackground: (COLOR_BTNFACE + 1) as _,
+            ..std::mem::zeroed()
+        };
+        if RegisterClassW(&registration) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let window = CreateWindowExW(
+            0,
+            class,
+            w!("TapSnap · 录屏演播室与剪辑"),
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1080.min(GetSystemMetrics(SM_CXSCREEN)),
+            720.min(GetSystemMetrics(SM_CYSCREEN)),
+            null_mut(),
+            null_mut(),
+            registration.hInstance,
+            (&mut *state as *mut Review).cast(),
+        );
+        if window.is_null() {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let _window = ReviewWindow(window);
+        crate::ui_theme::style_window(
+            window,
+            crate::ui_theme::CornerStyle::Round,
+            crate::ui_theme::Backdrop::None,
+        );
+        let theme = if crate::ui_theme::is_dark_mode() {
+            "dark"
+        } else {
+            "light"
+        };
+        let html = include_str!("ui_web/recording_review.html")
+            .replace("__THEME__", theme)
+            .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+        if !crate::webview_host::attach(
+            window,
+            html,
+            Box::new(|win, raw| {
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) else {
+                    return;
+                };
+                let ptr = GetWindowLongPtrW(win, GWLP_USERDATA) as *mut Review;
+                if !ptr.is_null() {
+                    (*ptr).web_queue.push_back(val);
+                    PostMessageW(win, WM_NULL, 0, 0);
+                }
+            }),
+        ) {
+            return Err("无法初始化录屏预览界面。".into());
+        }
+
+        let mut trim_start = 0.0_f64;
+        let mut trim_end = info.seconds;
+        let mut speed = 1.0_f64;
+        let mut backdrop_idx = 0usize;
+        let mut aspect_idx = 0usize;
+        let mut easing_idx = 0usize;
+        let mut zoom_scale = 1.5_f64;
+        let mut auto_zoom = false;
+        let mut volume = 100u16;
+        let mut mono = false;
+        let mut mute = false;
+        let mut shots = Vec::<super::zoom::Shot>::new();
+        let mut auto_shots = Vec::<super::zoom::Shot>::new();
+        let mut status_text = String::from("就绪");
+        let mut preview_path = None::<tempfile::TempPath>;
+        let mut play = None::<Playback>;
+        let mut gif_play = None::<(Instant, trim::GifPlayback, f64, f64, f64)>;
+        let mut frame_times = None::<Vec<f64>>;
+
+        let push_state = |win: HWND,
+                          st: &Review,
+                          trim_start: f64,
+                          trim_end: f64,
+                          speed: f64,
+                          backdrop_idx: usize,
+                          aspect_idx: usize,
+                          easing_idx: usize,
+                          zoom_scale: f64,
+                          auto_zoom: bool,
+                          volume: u16,
+                          mono: bool,
+                          mute: bool,
+                          shots: &[super::zoom::Shot],
+                          auto_shots: &[super::zoom::Shot],
+                          status_text: &str| {
+            let marks_json: Vec<serde_json::Value> = st
+                .marks
+                .iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "label": m.kind.label(),
+                        "start": m.start,
+                        "end": m.end,
+                    })
+                })
+                .collect();
+            let shots_json: Vec<serde_json::Value> = st
+                .timeline_shots
+                .iter()
+                .map(|s| serde_json::json!({ "start": s.start, "end": s.end, "scale": s.scale }))
+                .collect();
+            crate::webview_host::post_json(
+                win,
+                &serde_json::json!({
+                    "type": "state",
+                    "state": {
+                        "gif": gif,
+                        "width": info.width,
+                        "height": info.height,
+                        "seconds": info.seconds,
+                        "displayed": st.displayed,
+                        "trimStart": trim_start,
+                        "trimEnd": trim_end,
+                        "markStart": st.mask_time.0,
+                        "markEnd": st.mask_time.1,
+                        "text": st.text,
+                        "hasDraft": st.mask.is_some(),
+                        "marks": marks_json,
+                        "shots": shots_json,
+                        "manualShotCount": shots.len(),
+                        "autoShotCount": auto_shots.len(),
+                        "speed": speed,
+                        "backdrop": backdrop_idx,
+                        "aspect": aspect_idx,
+                        "easing": easing_idx,
+                        "zoomScale": zoom_scale,
+                        "autoZoom": auto_zoom,
+                        "volume": volume,
+                        "mono": mono,
+                        "mute": mute,
+                        "status": status_text,
+                    }
+                }),
+            );
+        };
+
+        push_web_frame(window, &state);
+        push_state(
+            window,
+            &state,
+            trim_start,
+            trim_end,
+            speed,
+            backdrop_idx,
+            aspect_idx,
+            easing_idx,
+            zoom_scale,
+            auto_zoom,
+            volume,
+            mono,
+            mute,
+            &shots,
+            &auto_shots,
+            &status_text,
+        );
+        ShowWindow(window, SW_SHOWNORMAL);
+        SetForegroundWindow(window);
+        SetTimer(window, 1, 70, None);
+
+        'outer: loop {
+            let mut message = std::mem::zeroed();
+            if GetMessageW(&mut message, null_mut(), 0, 0) <= 0 {
+                break;
+            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+            if play.as_ref().is_some_and(|p| IsWindow(p.surface.0) == 0) {
+                play.take();
+            }
+            if state.command == CANCEL {
+                break;
+            }
+            if message.message == WM_TIMER && gif_play.is_some() {
+                let (started, playback, offset, duration, sp) = gif_play.as_mut().unwrap();
+                let sec = started.elapsed().as_secs_f64();
+                if sec >= *duration {
+                    gif_play = None;
+                } else if let Ok(Some(frame)) = playback.advance_to(sec) {
+                    state.rendered = true;
+                    state.frame = frame;
+                    state.displayed = sec * *sp + *offset;
+                    push_web_frame(window, &state);
+                }
+            }
+            while let Some(msg) = state.web_queue.pop_front() {
+                let kind_str = msg["type"].as_str().unwrap_or("");
+                let action = (|| -> Result<bool, String> {
+                    match kind_str {
+                        "cancel" => return Ok(true),
+                        "seek" => {
+                            gif_play = None;
+                            let sec = msg["sec"]
+                                .as_f64()
+                                .unwrap_or(0.0)
+                                .clamp(0.0, (info.seconds - 0.001).max(0.0));
+                            state.rendered = false;
+                            state.frame = trim::thumbnail(src, gif, sec, info)?;
+                            state.displayed = sec;
+                            push_web_frame(window, &state);
+                        }
+                        "step" => {
+                            gif_play = None;
+                            let dir = msg["dir"].as_i64().unwrap_or(1);
+                            if frame_times.is_none() {
+                                frame_times = Some(trim::frame_times(src, gif)?);
+                            }
+                            let times = frame_times.as_deref().unwrap();
+                            let entered = state.displayed;
+                            let next = if dir >= 0 {
+                                times
+                                    .get(times.partition_point(|&t| t <= entered + 0.0005))
+                                    .or(times.last())
+                                    .copied()
+                            } else {
+                                times
+                                    .get(
+                                        times
+                                            .partition_point(|&t| t < entered - 0.0005)
+                                            .saturating_sub(1),
+                                    )
+                                    .copied()
+                            }
+                            .unwrap_or(0.0);
+                            let sec = next.clamp(0.0, (info.seconds - 0.001).max(0.0));
+                            state.rendered = false;
+                            state.frame = trim::thumbnail(src, gif, sec, info)?;
+                            state.displayed = sec;
+                            push_web_frame(window, &state);
+                        }
+                        "setTrim" => {
+                            trim_start = msg["start"].as_f64().unwrap_or(trim_start);
+                            trim_end = msg["end"].as_f64().unwrap_or(trim_end);
+                        }
+                        "setKind" => {
+                            state.ink.get_mut().take();
+                            state.kind = kind_from_index(msg["kind"].as_u64().unwrap_or(0) as usize);
+                            push_web_frame(window, &state);
+                        }
+                        "setText" => {
+                            state.ink.get_mut().take();
+                            state.text = msg["text"].as_str().unwrap_or("").to_owned();
+                            push_web_frame(window, &state);
+                        }
+                        "setMarkTime" => {
+                            state.mask_time = (
+                                msg["start"].as_f64().unwrap_or(0.0),
+                                msg["end"].as_f64().unwrap_or(info.seconds),
+                            );
+                            push_web_frame(window, &state);
+                        }
+                        "setDraft" => {
+                            if state.rendered {
+                                gif_play = None;
+                                state.frame = trim::thumbnail(src, gif, state.displayed, info)?;
+                                state.rendered = false;
+                            }
+                            state.ink.get_mut().take();
+                            state.points.clear();
+                            if let Some(arr) = msg["points"].as_array() {
+                                for pt in arr {
+                                    if let Some(pair) = pt.as_array() {
+                                        let nx = pair.first().and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let ny = pair.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                        let px = ((nx.clamp(0.0, 1.0) * f64::from(info.width)).round() as i32)
+                                            .min(info.width as i32 - 1);
+                                        let py = ((ny.clamp(0.0, 1.0) * f64::from(info.height)).round() as i32)
+                                            .min(info.height as i32 - 1);
+                                        state.points.push((px, py));
+                                    }
+                                }
+                            }
+                            if let Some(&(x0, y0)) = state.points.first() {
+                                let mut rect = Rect {
+                                    left: x0,
+                                    top: y0,
+                                    right: x0,
+                                    bottom: y0,
+                                };
+                                for &(px, py) in &state.points {
+                                    rect.left = rect.left.min(px);
+                                    rect.right = rect.right.max(px);
+                                    rect.top = rect.top.min(py);
+                                    rect.bottom = rect.bottom.max(py);
+                                }
+                                if state.kind.ink_tool().is_some() {
+                                    rect.right = (rect.right + 1).min(info.width as i32);
+                                    rect.bottom = (rect.bottom + 1).min(info.height as i32);
+                                }
+                                state.mask =
+                                    (rect.right > rect.left && rect.bottom > rect.top).then_some(rect);
+                            } else {
+                                state.mask = None;
+                            }
+                            push_web_frame(window, &state);
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "addMark" => {
+                            let mut mark = state.draft()?.ok_or("请先在预览图中拖动框选。")?;
+                            mark.start = state.mask_time.0;
+                            mark.end = state.mask_time.1;
+                            trim::Edit {
+                                style: Default::default(),
+                                start: 0.0,
+                                end: info.seconds,
+                                marks: vec![mark.clone()],
+                            }
+                            .validate(info.seconds)?;
+                            state.marks.push(mark);
+                            state.mask = None;
+                            status_text = format!("已添加 {} 条标注", state.marks.len());
+                            push_web_frame(window, &state);
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "undoMark" => {
+                            if state.mask.take().is_none() {
+                                state.marks.pop();
+                            }
+                            status_text = format!("剩余 {} 条标注", state.marks.len());
+                            push_web_frame(window, &state);
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "deleteMark" => {
+                            let idx = msg["index"].as_u64().unwrap_or(usize::MAX as u64) as usize;
+                            if idx < state.marks.len() {
+                                state.marks.remove(idx);
+                            }
+                            push_web_frame(window, &state);
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "setStudio" => {
+                            speed = msg["speed"].as_f64().unwrap_or(speed).clamp(0.25, 4.0);
+                            backdrop_idx = msg["backdrop"].as_u64().unwrap_or(backdrop_idx as u64) as usize;
+                            aspect_idx = msg["aspect"].as_u64().unwrap_or(aspect_idx as u64) as usize;
+                            easing_idx = msg["easing"].as_u64().unwrap_or(easing_idx as u64) as usize;
+                            zoom_scale = msg["zoomScale"].as_f64().unwrap_or(zoom_scale).clamp(1.15, 2.6);
+                            auto_zoom = msg["autoZoom"].as_bool().unwrap_or(auto_zoom);
+                            volume = msg["volume"].as_u64().unwrap_or(u64::from(volume)).min(200) as u16;
+                            mono = msg["mono"].as_bool().unwrap_or(mono);
+                            mute = msg["mute"].as_bool().unwrap_or(mute);
+                            auto_shots = if auto_zoom {
+                                super::zoom::automatic(clicks, info.seconds, zoom_scale)
+                            } else {
+                                Vec::new()
+                            };
+                            if auto_zoom && auto_shots.is_empty() {
+                                status_text = "当前录屏没有可自动聚焦的点击".into();
+                            } else {
+                                status_text = format!(
+                                    "{} 个自动镜头 · {} 个手动镜头",
+                                    auto_shots.len(),
+                                    shots.len()
+                                );
+                            }
+                            state.timeline_shots = {
+                                let mut all = shots.clone();
+                                all.extend(auto_shots.iter().copied().filter(|a| {
+                                    !shots.iter().any(|m| m.start < a.end && a.start < m.end)
+                                }));
+                                all
+                            };
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "pickFocus" => {
+                            let fx = msg["fx"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0);
+                            let fy = msg["fy"].as_f64().unwrap_or(0.5).clamp(0.0, 1.0);
+                            shots.push(super::zoom::manual(
+                                state.displayed,
+                                info.seconds,
+                                &shots,
+                                zoom_scale,
+                                fx,
+                                fy,
+                            )?);
+                            state.timeline_shots = {
+                                let mut all = shots.clone();
+                                all.extend(auto_shots.iter().copied().filter(|a| {
+                                    !shots.iter().any(|m| m.start < a.end && a.start < m.end)
+                                }));
+                                all
+                            };
+                            status_text = format!("已添加手动焦点镜头（共 {} 个）", shots.len());
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                            crate::webview_host::post_json(
+                                window,
+                                &serde_json::json!({ "type": "toast", "message": status_text }),
+                            );
+                        }
+                        "undoZoom" => {
+                            shots.pop();
+                            state.timeline_shots = {
+                                let mut all = shots.clone();
+                                all.extend(auto_shots.iter().copied().filter(|a| {
+                                    !shots.iter().any(|m| m.start < a.end && a.start < m.end)
+                                }));
+                                all
+                            };
+                            status_text = format!("手动镜头剩余 {} 个", shots.len());
+                            push_state(
+                                window, &state, trim_start, trim_end, speed, backdrop_idx,
+                                aspect_idx, easing_idx, zoom_scale, auto_zoom, volume, mono, mute,
+                                &shots, &auto_shots, &status_text,
+                            );
+                        }
+                        "play" | "export" => {
+                            if kind_str == "play" && gif_play.is_some() {
+                                gif_play = None;
+                                return Ok(false);
+                            }
+                            let mode = msg["mode"].as_str().unwrap_or("play");
+                            let choice = trim::Edit {
+                                style: super::studio::Style {
+                                    speed,
+                                    easing: easing_from_index(easing_idx),
+                                    shots: {
+                                        let mut all = shots.clone();
+                                        all.extend(auto_shots.iter().copied().filter(|a| {
+                                            !shots
+                                                .iter()
+                                                .any(|m| m.start < a.end && a.start < m.end)
+                                        }));
+                                        all
+                                    },
+                                    audio: if gif {
+                                        Default::default()
+                                    } else {
+                                        super::studio::AudioEdits { volume, mono, mute }
+                                    },
+                                    backdrop: backdrop_from_index(backdrop_idx),
+                                    aspect: aspect_from_index(aspect_idx),
+                                    motion_blur: true,
+                                },
+                                start: trim_start,
+                                end: trim_end,
+                                marks: {
+                                    let mut marks = state.marks.clone();
+                                    if let Some(mut draft) = state.draft()? {
+                                        draft.start = state.mask_time.0;
+                                        draft.end = state.mask_time.1;
+                                        marks.push(draft);
+                                    }
+                                    marks
+                                },
+                            };
+                            choice.validate(info.seconds)?;
+                            play.take();
+                            gif_play.take();
+                            preview_path.take();
+                            if matches!(mode, "gifSave" | "gifCopy") {
+                                if gif {
+                                    return Err("请打开 MP4 录屏以转换 GIF。".into());
+                                }
+                                let fps = msg["gifFps"].as_u64().unwrap_or(15).clamp(1, 60) as u32;
+                                let edge = msg["gifEdge"].as_u64().unwrap_or(1280).min(65535) as u32;
+                                let target = if mode == "gifSave" {
+                                    let Some(path) = choose_output(
+                                        window,
+                                        "TapSnap-录屏",
+                                        "GIF 动图\0*.gif\0\0",
+                                        "gif",
+                                    )?
+                                    else {
+                                        return Ok(false);
+                                    };
+                                    Some(path)
+                                } else {
+                                    None
+                                };
+                                let directory = target
+                                    .as_deref()
+                                    .and_then(Path::parent)
+                                    .map(Path::to_owned)
+                                    .unwrap_or_else(std::env::temp_dir);
+                                let animation = tempfile::Builder::new()
+                                    .prefix("TapSnap-")
+                                    .suffix(".gif")
+                                    .tempfile_in(directory)
+                                    .map_err(|e| e.to_string())?
+                                    .into_temp_path();
+                                gif_export::convert(src, &animation, fps, edge, &choice)?;
+                                if let Some(target) = target {
+                                    animation.persist(target).map_err(|e| e.to_string())?;
+                                    status_text = "GIF 已保存".into();
+                                } else {
+                                    copy_file(&animation, window)?;
+                                    animation.keep().map_err(|e| e.to_string())?;
+                                    status_text = "GIF 已复制".into();
+                                }
+                                crate::webview_host::post_json(
+                                    window,
+                                    &serde_json::json!({ "type": "toast", "message": status_text }),
+                                );
+                                return Ok(false);
+                            }
+                            let output = tempfile::Builder::new()
+                                .suffix(if gif { ".gif" } else { ".mp4" })
+                                .tempfile_in(dest.parent().unwrap_or(Path::new(".")))
+                                .map_err(|e| e.to_string())?
+                                .into_temp_path();
+                            trim::export(src, &output, gif, info, &choice)?;
+                            if kind_str == "play" {
+                                if gif {
+                                    gif_play = Some((
+                                        Instant::now(),
+                                        trim::GifPlayback::new(&output)?,
+                                        choice.start,
+                                        (choice.end - choice.start) / choice.style.speed,
+                                        choice.style.speed,
+                                    ));
+                                } else {
+                                    play = Some(Playback::open(&output, window)?);
+                                }
+                                preview_path = Some(output);
+                            } else {
+                                output.persist(dest).map_err(|e| e.to_string())?;
+                                if mode == "copy" {
+                                    copy_file(dest, window)?;
+                                }
+                                return Ok(true);
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(false)
+                })();
+                match action {
+                    Ok(true) => break 'outer,
+                    Ok(false) => {}
+                    Err(error) => {
+                        gif_play = None;
+                        crate::webview_host::post_json(
+                            window,
+                            &serde_json::json!({ "type": "toast", "message": error, "error": true }),
+                        );
+                    }
                 }
             }
         }

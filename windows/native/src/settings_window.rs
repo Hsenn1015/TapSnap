@@ -356,6 +356,7 @@ unsafe fn push_web_state(hwnd: HWND) {
 
     let preset_list = presets::list().unwrap_or_default();
     let pin_groups = pin::group_list_json().unwrap_or_else(|_| json!([]));
+    let toolbar_state = overlay::selection_commands::toolbar_state_json(&general);
 
     crate::webview_host::post_json(
         hwnd,
@@ -392,6 +393,7 @@ unsafe fn push_web_state(hwnd: HWND) {
                 "global": global_shortcuts,
                 "local": local_shortcuts,
             },
+            "toolbar": toolbar_state,
             "presets": preset_list,
             "pinGroups": pin_groups,
         }),
@@ -793,6 +795,19 @@ unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
             let r = pin::restore_group_interaction(msg["name"].as_str().unwrap_or(""));
             if r.is_ok() {
                 toast_msg = Some("已恢复该分组内贴图的鼠标操作".into());
+            }
+            r
+        }
+        "saveToolbar" => {
+            let ids = msg["ids"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            });
+            let r = overlay::selection_commands::save_toolbar_ids(ids);
+            if r.is_ok() {
+                toast_msg = Some("框选工具栏布局已保存".into());
             }
             r
         }

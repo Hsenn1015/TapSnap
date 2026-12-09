@@ -1,0 +1,824 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+__THEME_CSS__
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.topbar-left { display: flex; align-items: center; gap: 10px; }
+.topbar h1 { font-size: 14.5px; font-weight: 700; }
+
+.workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.main-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 14px 10px;
+  gap: 10px;
+}
+
+.video-stage {
+  flex: 1;
+  min-height: 0;
+  border-radius: var(--radius-md);
+  background: #0d1017;
+  border: 1px solid var(--border-strong);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+  box-shadow: var(--shadow-md);
+}
+.video-stage.pick-focus { cursor: crosshair; }
+
+.frame-box {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  max-width: 100%;
+  max-height: 100%;
+}
+.frame-box img {
+  max-width: calc(100vw - 376px);
+  max-height: calc(100vh - 280px);
+  width: auto;
+  height: auto;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+.draw-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  cursor: crosshair;
+}
+
+.stage-hint {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  background: rgba(15, 23, 42, 0.76);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  font-size: 11px;
+  pointer-events: none;
+}
+
+.timeline-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+  box-shadow: var(--shadow-sm);
+}
+
+.transport {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.time-readout {
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+  margin-left: auto;
+}
+
+.tracks {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 0;
+  cursor: pointer;
+}
+.track-row {
+  position: relative;
+  height: 12px;
+  border-radius: 6px;
+  background: var(--sidebar);
+  overflow: hidden;
+}
+.track-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 5px;
+}
+.track-trim { background: rgba(10, 132, 255, 0.28); border: 1px solid var(--accent); }
+.track-zoom { background: var(--accent); opacity: 0.88; }
+.track-mark { background: var(--warning); opacity: 0.9; }
+.playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2.5px;
+  background: #ef4444;
+  border-radius: 2px;
+  pointer-events: none;
+  box-shadow: 0 0 6px rgba(239, 68, 68, 0.65);
+}
+.track-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 4px;
+}
+
+.inspector {
+  width: 324px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.insp-tabs {
+  padding: 10px 12px 8px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  justify-content: center;
+}
+.insp-tabs .segmented { width: 100%; }
+.insp-tabs .segmented button { flex: 1; }
+
+.insp-body {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 11px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.panel-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.two-col {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.field { display: flex; flex-direction: column; gap: 3px; }
+.field label { font-size: 11px; color: var(--text-secondary); }
+.field .input { width: 100%; height: 28px; padding: 0 8px; }
+
+.chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+.chip:hover { background: var(--surface-hover); color: var(--text); }
+.chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.mark-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  font-size: 11.5px;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 16px;
+  background: var(--sidebar);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.status-msg { font-size: 12px; color: var(--text-secondary); }
+.btn-danger {
+  color: var(--danger);
+  border-color: rgba(220, 38, 38, 0.25);
+  background: var(--danger-soft);
+}
+.toast.error { background: rgba(185, 28, 28, 0.94); }
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>录屏演播室与剪辑</h1>
+      <span id="info-badge" class="badge badge-accent">0×0 · 0.00s</span>
+      <span id="focus-badge" class="badge badge-warning hidden">请点击视频画面选择聚焦中心</span>
+    </div>
+    <span style="font-size:11.5px;color:var(--muted)">在画面上直接拖拽框选即可添加打码或矢量标注</span>
+  </header>
+
+  <div class="workspace">
+    <div class="main-col">
+      <div id="video-stage" class="video-stage">
+        <div class="frame-box">
+          <img id="frame-img" alt="" draggable="false" />
+          <canvas id="draw-layer" class="draw-layer"></canvas>
+        </div>
+        <div id="stage-hint" class="stage-hint">工具：实心打码 · 在画面上拖动框选</div>
+      </div>
+
+      <div class="timeline-card">
+        <div class="transport">
+          <button id="btn-prev" class="btn btn-sm">◀ 上一帧</button>
+          <button id="btn-play" class="btn btn-primary btn-sm">▶ 播放成片</button>
+          <button id="btn-next" class="btn btn-sm">下一帧 ▶</button>
+          <span id="time-readout" class="time-readout">0.000s / 0.000s</span>
+        </div>
+
+        <div id="tracks" class="tracks" title="点击或拖动时间轴跳转预览帧">
+          <div class="track-row" id="track-trim"></div>
+          <div class="track-row" id="track-zoom"></div>
+          <div class="track-row" id="track-marks"></div>
+          <div id="playhead" class="playhead" style="left:0%"></div>
+        </div>
+
+        <div class="track-legend">
+          <span><i class="legend-dot" style="background:var(--accent)"></i>自动/手动镜头</span>
+          <span><i class="legend-dot" style="background:var(--warning)"></i>时间轴标注/打码</span>
+          <span style="margin-left:auto">点击时间轴任意位置快速定位预览帧</span>
+        </div>
+      </div>
+    </div>
+
+    <aside class="inspector">
+      <div class="insp-tabs">
+        <div class="segmented" id="insp-seg">
+          <button class="active" data-tab="0">剪辑标注</button>
+          <button data-tab="1">镜头画布</button>
+          <button data-tab="2">音频/GIF</button>
+        </div>
+      </div>
+      <div id="insp-body" class="insp-body"></div>
+    </aside>
+  </div>
+
+  <footer class="footer">
+    <div id="status-msg" class="status-msg">就绪</div>
+    <div style="display:flex;gap:8px">
+      <button id="btn-cancel" class="btn">取消</button>
+      <button id="btn-save" class="btn">保存</button>
+      <button id="btn-copy" class="btn btn-primary">保存并复制</button>
+    </div>
+  </footer>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const send = (p) => {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify(p));
+  }
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+const KINDS = ['实心打码', '红色矩形', '下划线', '黄色高亮', '箭头', '椭圆', '直线', '文字', '自由画笔'];
+const BACKDROPS = [
+  ['无背景', 'transparent'],
+  ['蓝灰圆角', '#3e5171'],
+  ['浅色圆角', '#edeff3'],
+  ['深色圆角', '#181a20'],
+  ['极光渐变', 'linear-gradient(135deg,#38bdf8,#8b5cf6)'],
+  ['暮光暖橙', 'linear-gradient(135deg,#fb923c,#ec4899)'],
+  ['深海微光', 'linear-gradient(135deg,#0f172a,#0e7490)'],
+];
+const ASPECTS = ['原比例', '16:9', '1:1', '9:16'];
+const EASINGS = ['电影缓动', '快速缓动', '弹性缓动'];
+const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
+
+let st = {
+  gif: false,
+  width: 1,
+  height: 1,
+  seconds: 1,
+  displayed: 0,
+  trimStart: 0,
+  trimEnd: 1,
+  markStart: 0,
+  markEnd: 1,
+  kind: 0,
+  text: '标注',
+  hasDraft: false,
+  marks: [],
+  shots: [],
+  manualShotCount: 0,
+  autoShotCount: 0,
+  speed: 1,
+  backdrop: 0,
+  aspect: 0,
+  easing: 0,
+  zoomScale: 1.5,
+  autoZoom: false,
+  volume: 100,
+  mono: false,
+  mute: false,
+  gifFps: 15,
+  gifEdge: 1280,
+  pickingFocus: false,
+  status: '就绪',
+};
+
+let inspTab = 0;
+let drawing = false;
+let drawPts = [];
+let scrubbing = false;
+let toastTimer = null;
+
+function showToast(msg, isError = false) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.toggle('error', !!isError);
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), isError ? 2600 : 1600);
+}
+
+function renderTimeline() {
+  const dur = Math.max(0.001, st.seconds);
+  document.getElementById('info-badge').textContent = `${st.width}×${st.height} · ${st.seconds.toFixed(2)}s`;
+  document.getElementById('time-readout').textContent = `${st.displayed.toFixed(3)}s / ${st.seconds.toFixed(3)}s`;
+  document.getElementById('playhead').style.left = `${Math.max(0, Math.min(100, st.displayed / dur * 100)).toFixed(2)}%`;
+
+  const ts = Math.max(0, Math.min(100, st.trimStart / dur * 100));
+  const te = Math.max(ts, Math.min(100, st.trimEnd / dur * 100));
+  document.getElementById('track-trim').innerHTML =
+    `<div class="track-bar track-trim" style="left:${ts.toFixed(2)}%;width:${Math.max(1, te - ts).toFixed(2)}%"></div>`;
+
+  document.getElementById('track-zoom').innerHTML = (st.shots || []).map(s => {
+    const l = Math.max(0, Math.min(100, s.start / dur * 100));
+    const w = Math.max(1.2, Math.min(100 - l, (s.end - s.start) / dur * 100));
+    return `<div class="track-bar track-zoom" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%"></div>`;
+  }).join('');
+
+  document.getElementById('track-marks').innerHTML = (st.marks || []).map(m => {
+    const l = Math.max(0, Math.min(100, m.start / dur * 100));
+    const w = Math.max(1.2, Math.min(100 - l, (m.end - m.start) / dur * 100));
+    return `<div class="track-bar track-mark" style="left:${l.toFixed(2)}%;width:${w.toFixed(2)}%"></div>`;
+  }).join('');
+
+  document.getElementById('status-msg').textContent = st.status || '就绪';
+  document.getElementById('focus-badge').classList.toggle('hidden', !st.pickingFocus);
+  document.getElementById('video-stage').classList.toggle('pick-focus', !!st.pickingFocus);
+  document.getElementById('stage-hint').textContent = st.pickingFocus
+    ? '聚焦模式：点击画面任意位置设置放大中心'
+    : `工具：${KINDS[st.kind] || '实心打码'} · 在画面上拖动框选`;
+}
+
+function renderInspector() {
+  const body = document.getElementById('insp-body');
+  if (inspTab === 0) {
+    body.innerHTML = `
+      <div class="panel">
+        <div class="panel-title"><span>保留时间区间（秒）</span><span style="color:var(--accent)">总长 ${st.seconds.toFixed(2)}s</span></div>
+        <div class="two-col">
+          <div class="field"><label>起始秒</label><input id="in-trim-s" class="input" type="number" step="0.1" min="0" max="${st.seconds}" value="${st.trimStart.toFixed(3)}" /></div>
+          <div class="field"><label>结束秒</label><input id="in-trim-e" class="input" type="number" step="0.1" min="0" max="${st.seconds}" value="${st.trimEnd.toFixed(3)}" /></div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>画面标注与隐私打码</span></div>
+        <div class="chip-grid">
+          ${KINDS.map((k, i) => `<button class="chip ${st.kind===i?'active':''}" data-kind="${i}">${k}</button>`).join('')}
+        </div>
+        ${st.kind === 7 ? `
+        <div class="field">
+          <label>标注文字内容</label>
+          <input id="in-mark-text" class="input" value="${esc(st.text)}" placeholder="输入标注文字" />
+        </div>` : ''}
+        <div class="two-col">
+          <div class="field"><label>生效起始（秒）</label><input id="in-ms" class="input" type="number" step="0.1" value="${st.markStart.toFixed(3)}" /></div>
+          <div class="field"><label>生效结束（秒）</label><input id="in-me" class="input" type="number" step="0.1" value="${st.markEnd.toFixed(3)}" /></div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="btn-add-mark" class="btn btn-primary btn-sm" style="flex:1" ${st.hasDraft?'':'disabled'}>添加到时间轴</button>
+          <button id="btn-undo-mark" class="btn btn-sm">撤销一条</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>已添加标注（${st.marks.length}）</span></div>
+        ${st.marks.length ? st.marks.map((m, idx) => `
+        <div class="mark-row">
+          <span><b>${esc(m.label)}</b> · ${m.start.toFixed(2)}s–${m.end.toFixed(2)}s</span>
+          <button class="btn btn-subtle btn-sm" style="height:22px;padding:0 7px" data-del-mark="${idx}">删除</button>
+        </div>`).join('') : `<div style="font-size:11.5px;color:var(--muted);text-align:center;padding:6px 0">在视频上拖拽绘制后点击「添加到时间轴」</div>`}
+      </div>`;
+
+    const syncTrim = () => {
+      st.trimStart = Math.max(0, Number(document.getElementById('in-trim-s').value) || 0);
+      st.trimEnd = Math.min(st.seconds, Number(document.getElementById('in-trim-e').value) || st.seconds);
+      renderTimeline();
+      send({ type: 'setTrim', start: st.trimStart, end: st.trimEnd });
+    };
+    document.getElementById('in-trim-s').addEventListener('change', syncTrim);
+    document.getElementById('in-trim-e').addEventListener('change', syncTrim);
+    body.querySelectorAll('[data-kind]').forEach(b => b.addEventListener('click', () => {
+      st.kind = Number(b.dataset.kind);
+      send({ type: 'setKind', kind: st.kind });
+      renderInspector();
+      renderTimeline();
+    }));
+    document.getElementById('in-mark-text')?.addEventListener('input', (e) => {
+      st.text = e.target.value;
+      send({ type: 'setText', text: st.text });
+    });
+    const syncMarkTime = () => {
+      st.markStart = Math.max(0, Number(document.getElementById('in-ms').value) || 0);
+      st.markEnd = Math.min(st.seconds, Number(document.getElementById('in-me').value) || st.seconds);
+      send({ type: 'setMarkTime', start: st.markStart, end: st.markEnd });
+    };
+    document.getElementById('in-ms').addEventListener('change', syncMarkTime);
+    document.getElementById('in-me').addEventListener('change', syncMarkTime);
+    document.getElementById('btn-add-mark').addEventListener('click', () => {
+      syncMarkTime();
+      send({ type: 'addMark' });
+    });
+    document.getElementById('btn-undo-mark').addEventListener('click', () => send({ type: 'undoMark' }));
+    body.querySelectorAll('[data-del-mark]').forEach(b => b.addEventListener('click', () => {
+      send({ type: 'deleteMark', index: Number(b.dataset.delMark) });
+    }));
+  } else if (inspTab === 1) {
+    body.innerHTML = `
+      <div class="panel">
+        <div class="panel-title"><span>成片倍速</span><span style="color:var(--accent)">${st.speed}×</span></div>
+        <div class="chip-grid">
+          ${SPEEDS.map(sp => `<button class="chip ${Math.abs(st.speed-sp)<0.01?'active':''}" data-speed="${sp}">${sp}×</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>演播室背景与比例</span></div>
+        <div class="chip-grid">
+          ${BACKDROPS.map(([name, col], i) => `<button class="chip ${st.backdrop===i?'active':''}" data-backdrop="${i}">${i>0?`<span class="dot" style="background:${col}"></span>`:''}${name}</button>`).join('')}
+        </div>
+        <div class="segmented" style="width:100%;margin-top:4px">
+          ${ASPECTS.map((a, i) => `<button style="flex:1" class="${st.aspect===i?'active':''}" data-aspect="${i}">${a}</button>`).join('')}
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>智能聚焦镜头</span><span>自动 ${st.autoShotCount} · 手动 ${st.manualShotCount}</span></div>
+        <div class="toggle-row">
+          <span>根据鼠标点击自动聚焦</span>
+          <button id="tg-autozoom" class="toggle ${st.autoZoom?'on':''}"></button>
+        </div>
+        <div class="field">
+          <label>放大倍率：<b>${st.zoomScale.toFixed(2)}×</b>（1.15–2.60）</label>
+          <input id="in-zscale" type="range" min="1.15" max="2.6" step="0.05" value="${st.zoomScale}" style="accent-color:var(--accent)" />
+        </div>
+        <div class="segmented" style="width:100%">
+          ${EASINGS.map((e, i) => `<button style="flex:1" class="${st.easing===i?'active':''}" data-easing="${i}">${e}</button>`).join('')}
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="btn-pick-focus" class="btn btn-primary btn-sm" style="flex:1">${st.pickingFocus ? '取消选点' : '在画面选手动焦点'}</button>
+          <button id="btn-undo-zoom" class="btn btn-sm">撤销镜头</button>
+        </div>
+      </div>`;
+
+    const pushStudio = () => send({
+      type: 'setStudio',
+      speed: st.speed,
+      backdrop: st.backdrop,
+      aspect: st.aspect,
+      easing: st.easing,
+      zoomScale: st.zoomScale,
+      autoZoom: st.autoZoom,
+      volume: st.volume,
+      mono: st.mono,
+      mute: st.mute,
+    });
+    body.querySelectorAll('[data-speed]').forEach(b => b.addEventListener('click', () => {
+      st.speed = Number(b.dataset.speed);
+      pushStudio();
+      renderInspector();
+    }));
+    body.querySelectorAll('[data-backdrop]').forEach(b => b.addEventListener('click', () => {
+      st.backdrop = Number(b.dataset.backdrop);
+      pushStudio();
+      renderInspector();
+    }));
+    body.querySelectorAll('[data-aspect]').forEach(b => b.addEventListener('click', () => {
+      st.aspect = Number(b.dataset.aspect);
+      pushStudio();
+      renderInspector();
+    }));
+    body.querySelectorAll('[data-easing]').forEach(b => b.addEventListener('click', () => {
+      st.easing = Number(b.dataset.easing);
+      pushStudio();
+      renderInspector();
+    }));
+    document.getElementById('tg-autozoom').addEventListener('click', () => {
+      st.autoZoom = !st.autoZoom;
+      pushStudio();
+      renderInspector();
+    });
+    document.getElementById('in-zscale').addEventListener('input', (e) => {
+      st.zoomScale = Number(e.target.value);
+      pushStudio();
+      renderInspector();
+    });
+    document.getElementById('btn-pick-focus').addEventListener('click', () => {
+      st.pickingFocus = !st.pickingFocus;
+      renderTimeline();
+      renderInspector();
+    });
+    document.getElementById('btn-undo-zoom').addEventListener('click', () => send({ type: 'undoZoom' }));
+  } else {
+    body.innerHTML = st.gif ? `
+      <div class="panel">
+        <div class="panel-title"><span>GIF 录屏输出</span></div>
+        <div style="font-size:12px;color:var(--muted)">当前为 GIF 动图录屏，不含音轨。可直接在底部保存或保存并复制。</div>
+      </div>` : `
+      <div class="panel">
+        <div class="panel-title"><span>音轨调节</span><span>${st.mute ? '已静音' : st.volume + '%'}</span></div>
+        <div class="field">
+          <label>音量增益（0–200%）</label>
+          <input id="in-vol" type="range" min="0" max="200" step="5" value="${st.volume}" style="accent-color:var(--accent)" />
+        </div>
+        <div class="toggle-row">
+          <span>混音为单声道</span>
+          <button id="tg-mono" class="toggle ${st.mono?'on':''}"></button>
+        </div>
+        <div class="toggle-row">
+          <span>静音输出</span>
+          <button id="tg-mute" class="toggle ${st.mute?'on':''}"></button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-title"><span>MP4 转导出高清 GIF</span></div>
+        <div class="two-col">
+          <div class="field"><label>GIF 帧率 (1–60)</label><input id="in-gfps" class="input" type="number" min="1" max="60" value="${st.gifFps}" /></div>
+          <div class="field"><label>最长边 (0=原尺寸)</label><input id="in-gedge" class="input" type="number" min="0" max="65535" value="${st.gifEdge}" /></div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button id="btn-gif-save" class="btn btn-sm" style="flex:1">另存 GIF…</button>
+          <button id="btn-gif-copy" class="btn btn-primary btn-sm" style="flex:1">复制 GIF</button>
+        </div>
+      </div>`;
+
+    if (!st.gif) {
+      const pushAudio = () => send({
+        type: 'setStudio',
+        speed: st.speed, backdrop: st.backdrop, aspect: st.aspect, easing: st.easing,
+        zoomScale: st.zoomScale, autoZoom: st.autoZoom,
+        volume: st.volume, mono: st.mono, mute: st.mute,
+      });
+      document.getElementById('in-vol').addEventListener('input', (e) => {
+        st.volume = Number(e.target.value);
+        pushAudio();
+        renderInspector();
+      });
+      document.getElementById('tg-mono').addEventListener('click', () => {
+        st.mono = !st.mono; pushAudio(); renderInspector();
+      });
+      document.getElementById('tg-mute').addEventListener('click', () => {
+        st.mute = !st.mute; pushAudio(); renderInspector();
+      });
+      const readGifOpts = () => ({
+        gifFps: Math.round(Number(document.getElementById('in-gfps').value) || 15),
+        gifEdge: Math.round(Number(document.getElementById('in-gedge').value) || 0),
+      });
+      document.getElementById('btn-gif-save').addEventListener('click', () => {
+        const o = readGifOpts(); st.gifFps = o.gifFps; st.gifEdge = o.gifEdge;
+        send({ type: 'export', mode: 'gifSave', ...o });
+      });
+      document.getElementById('btn-gif-copy').addEventListener('click', () => {
+        const o = readGifOpts(); st.gifFps = o.gifFps; st.gifEdge = o.gifEdge;
+        send({ type: 'export', mode: 'gifCopy', ...o });
+      });
+    }
+  }
+}
+
+// Drawing overlay on video canvas
+const canvas = document.getElementById('draw-layer');
+const ctx = canvas.getContext('2d');
+function syncCanvasSize() {
+  const img = document.getElementById('frame-img');
+  if (img.clientWidth > 0 && img.clientHeight > 0) {
+    canvas.width = img.clientWidth;
+    canvas.height = img.clientHeight;
+  }
+}
+function normPt(e) {
+  const r = canvas.getBoundingClientRect();
+  return [
+    Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width))),
+    Math.max(0, Math.min(1, (e.clientY - r.top) / Math.max(1, r.height))),
+  ];
+}
+function paintRubberBand() {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (drawPts.length < 2) return;
+  ctx.strokeStyle = '#0a84ff';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 3]);
+  if (st.kind === 8) {
+    ctx.beginPath();
+    drawPts.forEach(([nx, ny], i) => {
+      const px = nx * canvas.width, py = ny * canvas.height;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    });
+    ctx.stroke();
+  } else {
+    const [x0, y0] = drawPts[0];
+    const [x1, y1] = drawPts[drawPts.length - 1];
+    const rx = Math.min(x0, x1) * canvas.width;
+    const ry = Math.min(y0, y1) * canvas.height;
+    const rw = Math.abs(x1 - x0) * canvas.width;
+    const rh = Math.abs(y1 - y0) * canvas.height;
+    ctx.strokeRect(rx, ry, rw, rh);
+  }
+}
+
+canvas.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  syncCanvasSize();
+  const pt = normPt(e);
+  if (st.pickingFocus) {
+    st.pickingFocus = false;
+    send({ type: 'pickFocus', fx: pt[0], fy: pt[1] });
+    renderTimeline();
+    if (inspTab === 1) renderInspector();
+    return;
+  }
+  drawing = true;
+  drawPts = [pt];
+  if (st.kind === 7) {
+    // Text tool places at click point immediately
+    drawing = false;
+    send({ type: 'setDraft', points: [pt, [Math.min(1, pt[0] + 0.08), Math.min(1, pt[1] + 0.06)]] });
+  }
+});
+window.addEventListener('mousemove', (e) => {
+  if (!drawing) return;
+  const pt = normPt(e);
+  if (st.kind === 8) drawPts.push(pt);
+  else drawPts = [drawPts[0], pt];
+  paintRubberBand();
+});
+window.addEventListener('mouseup', () => {
+  if (!drawing) return;
+  drawing = false;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  if (drawPts.length >= 2) {
+    send({ type: 'setDraft', points: drawPts });
+  }
+  drawPts = [];
+});
+
+// Timeline scrubbing
+const tracksEl = document.getElementById('tracks');
+function scrubAt(e) {
+  const r = tracksEl.getBoundingClientRect();
+  const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / Math.max(1, r.width)));
+  const sec = ratio * st.seconds;
+  st.displayed = sec;
+  renderTimeline();
+  send({ type: 'seek', sec });
+}
+tracksEl.addEventListener('mousedown', (e) => { scrubbing = true; scrubAt(e); });
+window.addEventListener('mousemove', (e) => { if (scrubbing) scrubAt(e); });
+window.addEventListener('mouseup', () => { scrubbing = false; });
+
+document.querySelectorAll('#insp-seg button').forEach(btn => {
+  btn.addEventListener('click', () => {
+    inspTab = Number(btn.dataset.tab);
+    document.querySelectorAll('#insp-seg button').forEach(b => b.classList.toggle('active', b === btn));
+    renderInspector();
+  });
+});
+
+document.getElementById('btn-prev').addEventListener('click', () => send({ type: 'step', dir: -1 }));
+document.getElementById('btn-next').addEventListener('click', () => send({ type: 'step', dir: 1 }));
+document.getElementById('btn-play').addEventListener('click', () => send({ type: 'play' }));
+document.getElementById('btn-cancel').addEventListener('click', () => send({ type: 'cancel' }));
+document.getElementById('btn-save').addEventListener('click', () => send({ type: 'export', mode: 'save' }));
+document.getElementById('btn-copy').addEventListener('click', () => send({ type: 'export', mode: 'copy' }));
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') send({ type: 'cancel' });
+});
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener('message', (ev) => {
+    const msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+    if (msg.type === 'frame') {
+      const img = document.getElementById('frame-img');
+      img.src = msg.imageDataUrl || '';
+      img.onload = syncCanvasSize;
+      if (typeof msg.displayed === 'number') {
+        st.displayed = msg.displayed;
+        renderTimeline();
+      }
+    } else if (msg.type === 'state') {
+      Object.assign(st, msg.state || {});
+      renderTimeline();
+      renderInspector();
+    } else if (msg.type === 'toast') {
+      showToast(msg.message, !!msg.error);
+    }
+  });
+}
+</script>
+</body>
+</html>

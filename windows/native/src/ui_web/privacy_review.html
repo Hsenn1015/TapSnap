@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+__THEME_CSS__
+
+.shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 16px;
+  background: var(--sidebar);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.topbar-left { display: flex; align-items: center; gap: 10px; }
+.topbar h1 { font-size: 14.5px; font-weight: 700; }
+
+.body {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+}
+
+.stage {
+  flex: 1;
+  min-width: 0;
+  padding: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  position: relative;
+}
+
+.frame-wrap {
+  position: relative;
+  display: inline-block;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--border-strong);
+  line-height: 0;
+  background: var(--surface);
+}
+.frame-wrap img {
+  max-width: calc(100vw - 368px);
+  max-height: calc(100vh - 150px);
+  width: auto;
+  height: auto;
+  display: block;
+}
+
+.box {
+  position: absolute;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+.box.masked {
+  background: rgba(15, 23, 42, 0.92);
+  border: 1.5px solid rgba(255, 255, 255, 0.45);
+}
+.box.pending {
+  background: rgba(245, 158, 11, 0.24);
+  border: 2px dashed #f59e0b;
+}
+.box.ignored {
+  background: transparent;
+  border: 1.5px dashed rgba(148, 163, 184, 0.7);
+}
+.box.active {
+  box-shadow: 0 0 0 3px var(--accent), 0 0 14px rgba(10, 132, 255, 0.45);
+  z-index: 4;
+}
+
+.sidebar {
+  width: 320px;
+  flex-shrink: 0;
+  border-left: 1px solid var(--border);
+  background: var(--sidebar);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.side-head {
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cand-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cand-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+  box-shadow: var(--shadow-sm);
+}
+.cand-card:hover { background: var(--surface-hover); }
+.cand-card.active {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.cand-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.cand-title { font-size: 12.5px; font-weight: 600; }
+.cand-btns { display: flex; gap: 6px; }
+.cand-btns button { flex: 1; }
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 16px;
+  background: var(--sidebar);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.status-text { font-size: 12.5px; color: var(--text-secondary); }
+.footer-btns { display: flex; gap: 8px; }
+
+.spinner-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+}
+.spinner {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 3px solid var(--border-strong);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="topbar-left">
+      <h1>隐私敏感信息复核</h1>
+      <span id="summary-badge" class="badge badge-accent">正在本机扫描…</span>
+    </div>
+    <span style="font-size:11.5px;color:var(--muted)">点击画面红/黄框或右侧列表可逐项切换遮盖 / 忽略</span>
+  </header>
+
+  <div class="body">
+    <main id="stage" class="stage">
+      <div class="spinner-box">
+        <div class="spinner"></div>
+        <div>正在本机检测敏感信息（手机号、密钥、身份证、内网地址等）…</div>
+      </div>
+    </main>
+
+    <aside class="sidebar">
+      <div class="side-head">
+        <div style="font-size:12px;font-weight:600;color:var(--text-secondary)">检测项列表</div>
+        <button id="btn-mask-all" class="btn btn-primary btn-sm" disabled>一键遮盖全部待确认项</button>
+      </div>
+      <div id="cand-list" class="cand-list"></div>
+    </aside>
+  </div>
+
+  <footer class="footer">
+    <div id="status" class="status-text">正在本机检查图像…</div>
+    <div class="footer-btns">
+      <button id="btn-cancel" class="btn">返回编辑</button>
+      <button id="btn-ok" class="btn btn-primary" disabled>确认输出</button>
+    </div>
+  </footer>
+</div>
+
+<script>
+const send = (p) => {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify(p));
+  }
+};
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+let state = null;
+let imageUrl = '';
+let imgW = 1;
+let imgH = 1;
+
+function render() {
+  if (!state) return;
+  const cands = state.candidates || [];
+  const pendingCount = cands.filter(c => c.pending).length;
+  const badge = document.getElementById('summary-badge');
+  const statusEl = document.getElementById('status');
+  const okBtn = document.getElementById('btn-ok');
+  const allBtn = document.getElementById('btn-mask-all');
+
+  if (state.scanError) {
+    badge.className = 'badge badge-warning';
+    badge.textContent = '扫描未完成';
+    statusEl.textContent = `本机扫描未完成：${state.scanError} 请手动检查图像，或返回编辑。`;
+    okBtn.textContent = '已手动检查';
+  } else if (!state.ready) {
+    badge.className = 'badge badge-accent';
+    badge.textContent = '正在扫描…';
+    statusEl.textContent = '正在本机检查图像…';
+    okBtn.textContent = '确认输出';
+  } else if (!cands.length) {
+    badge.className = 'badge badge-success';
+    badge.textContent = '未发现敏感信息';
+    statusEl.textContent = '当前规则未识别到敏感区域，可直接确认输出。';
+    okBtn.textContent = '确认输出';
+  } else if (pendingCount > 0) {
+    badge.className = 'badge badge-warning';
+    badge.textContent = `共 ${cands.length} 项 · ${pendingCount} 项待确认`;
+    statusEl.textContent = `请先处理 ${pendingCount} 项待确认区域，或点击「一键遮盖全部待确认项」。`;
+    okBtn.textContent = '确认输出';
+  } else {
+    const masked = cands.filter(c => c.selected).length;
+    badge.className = 'badge badge-success';
+    badge.textContent = `已遮盖 ${masked} / ${cands.length} 项`;
+    statusEl.textContent = '所有检测项已复核完毕，可安全确认输出。';
+    okBtn.textContent = '确认输出';
+  }
+
+  okBtn.disabled = !(state.ready && pendingCount === 0);
+  allBtn.disabled = pendingCount === 0;
+
+  if (state.ready && imageUrl) {
+    const stage = document.getElementById('stage');
+    stage.innerHTML = `
+      <div class="frame-wrap">
+        <img src="${imageUrl}" alt="" />
+        ${cands.map((c, i) => {
+          const cls = c.pending ? 'pending' : (c.selected ? 'masked' : 'ignored');
+          const act = i === state.active ? 'active' : '';
+          const l = (c.left / imgW * 100).toFixed(3);
+          const t = (c.top / imgH * 100).toFixed(3);
+          const w = (Math.max(1, c.right - c.left) / imgW * 100).toFixed(3);
+          const h = (Math.max(1, c.bottom - c.top) / imgH * 100).toFixed(3);
+          return `<div class="box ${cls} ${act}" data-box="${i}" title="${esc(c.label)}" style="left:${l}%;top:${t}%;width:${w}%;height:${h}%"></div>`;
+        }).join('')}
+      </div>`;
+    stage.querySelectorAll('[data-box]').forEach(el => {
+      el.addEventListener('click', () => {
+        const i = Number(el.dataset.box);
+        const c = cands[i];
+        if (!c) return;
+        const nextMask = c.pending ? true : !c.selected;
+        send({ type: 'set', index: i, mask: nextMask });
+      });
+    });
+  }
+
+  const list = document.getElementById('cand-list');
+  if (!state.ready) {
+    list.innerHTML = '';
+  } else if (!cands.length) {
+    list.innerHTML = `<div style="padding:28px 12px;text-align:center;color:var(--muted);font-size:12.5px">未检测到需要打码的敏感信息</div>`;
+  } else {
+    list.innerHTML = cands.map((c, i) => {
+      const pill = c.pending
+        ? `<span class="badge badge-warning">待确认</span>`
+        : (c.selected ? `<span class="badge badge-accent">已遮盖</span>` : `<span class="badge" style="background:var(--sidebar);color:var(--muted)">已忽略</span>`);
+      return `
+      <div class="cand-card ${i === state.active ? 'active' : ''}" data-select="${i}">
+        <div class="cand-top">
+          <div class="cand-title">${i + 1}. ${esc(c.label)}</div>
+          ${pill}
+        </div>
+        <div class="cand-btns">
+          <button class="btn btn-sm ${!c.pending && c.selected ? 'btn-primary' : ''}" data-mask="${i}">遮盖</button>
+          <button class="btn btn-sm ${!c.pending && !c.selected ? 'btn-primary' : ''}" data-ignore="${i}">忽略</button>
+        </div>
+      </div>`;
+    }).join('');
+    list.querySelectorAll('[data-select]').forEach(el => {
+      el.addEventListener('click', () => send({ type: 'focus', index: Number(el.dataset.select) }));
+    });
+    list.querySelectorAll('[data-mask]').forEach(el => {
+      el.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'set', index: Number(el.dataset.mask), mask: true }); });
+    });
+    list.querySelectorAll('[data-ignore]').forEach(el => {
+      el.addEventListener('click', (e) => { e.stopPropagation(); send({ type: 'set', index: Number(el.dataset.ignore), mask: false }); });
+    });
+  }
+}
+
+document.getElementById('btn-mask-all').addEventListener('click', () => send({ type: 'maskAll' }));
+document.getElementById('btn-cancel').addEventListener('click', () => send({ type: 'cancel' }));
+document.getElementById('btn-ok').addEventListener('click', () => send({ type: 'confirm' }));
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') send({ type: 'cancel' });
+  else if (e.key === 'Enter' && !document.getElementById('btn-ok').disabled) send({ type: 'confirm' });
+});
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener('message', (ev) => {
+    const msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+    if (msg.type === 'image') {
+      imageUrl = msg.imageDataUrl || '';
+      imgW = msg.width || 1;
+      imgH = msg.height || 1;
+    } else if (msg.type === 'state') {
+      state = msg;
+      render();
+    }
+  });
+}
+</script>
+</body>
+</html>

@@ -59,8 +59,8 @@ struct Panel {
     folder: Option<PathBuf>,
 }
 fn preview(image: &Frame, check: &impl Fn() -> bool) -> Result<Frame, String> {
-    let scale = (430. / f64::from(image.width))
-        .min(160. / f64::from(image.height))
+    let scale = (720. / f64::from(image.width))
+        .min(360. / f64::from(image.height))
         .min(1.);
     let size = (
         (f64::from(image.width) * scale).round().max(1.) as u32,
@@ -168,6 +168,12 @@ unsafe fn change(h: HWND, p: &mut Panel) {
         }
     };
     SetDlgItemTextW(h, STATUS, wide(&msg).as_ptr());
+    if crate::webview_host::has_host(h) {
+        crate::webview_host::post_json(
+            h,
+            &serde_json::json!({ "type": "loading", "status": msg }),
+        );
+    }
     if SetTimer(h, REFRESH, 140, None) == 0 {
         SetDlgItemTextW(h, STATUS, wide("无法更新预览。").as_ptr());
     }
@@ -220,17 +226,55 @@ unsafe fn poll(h: HWND, p: &mut Panel) {
                 let (w, height) = result.size;
                 let msg = match &result.output {
                     Output::File { bytes, .. } => {
-                        format!("{w} × {height} px · {} 字节", bytes.len())
+                        let kb = bytes.len() as f64 / 1024.0;
+                        let size_str = if kb >= 1024.0 {
+                            format!("{:.2} MB", kb / 1024.0)
+                        } else {
+                            format!("{:.1} KB", kb)
+                        };
+                        format!("{w} × {height} px · 预计体积 {size_str}（{} 字节）", bytes.len())
                     }
-                    Output::Image(_) => format!("{w} × {height} px"),
+                    Output::Image(_) => format!("合成尺寸 {w} × {height} px"),
                 };
+                if crate::webview_host::has_host(h) {
+                    let data_url = capture::encode_png(&result.thumb)
+                        .ok()
+                        .map(|b| {
+                            use base64::Engine as _;
+                            format!(
+                                "data:image/png;base64,{}",
+                                base64::engine::general_purpose::STANDARD.encode(b)
+                            )
+                        });
+                    crate::webview_host::post_json(
+                        h,
+                        &serde_json::json!({
+                            "type": "preview",
+                            "imageDataUrl": data_url,
+                            "status": msg,
+                            "ready": true,
+                        }),
+                    );
+                }
                 p.product = Some(result);
                 SetDlgItemTextW(h, STATUS, wide(&msg).as_ptr());
                 EnableWindow(GetDlgItem(h, IDOK), 1);
-                InvalidateRect(h, ptr::null(), 1);
+                if !crate::webview_host::has_host(h) {
+                    InvalidateRect(h, ptr::null(), 1);
+                }
             }
             Err(e) => {
                 SetDlgItemTextW(h, STATUS, wide(&e).as_ptr());
+                if crate::webview_host::has_host(h) {
+                    crate::webview_host::post_json(
+                        h,
+                        &serde_json::json!({
+                            "type": "preview",
+                            "status": e,
+                            "ready": false,
+                        }),
+                    );
+                }
             }
         }
     }
@@ -281,45 +325,55 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
         );
         return 1;
     }
+    if msg == WM_NCDESTROY {
+        crate::webview_host::detach(h);
+        return DefWindowProcW(h, msg, w, l);
+    }
     let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Panel;
     if p.is_null() {
         return DefWindowProcW(h, msg, w, l);
     }
     match msg {
+        WM_SIZE if crate::webview_host::has_host(h) => {
+            crate::webview_host::resize(h);
+            0
+        }
         WM_PAINT => {
             let mut ps = mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
-            if let Some(prod) = &(*p).product {
-                let img = &prod.thumb;
-                let mut rect: RECT = mem::zeroed();
-                GetClientRect(h, &mut rect);
-                let mut info: BITMAPINFO = mem::zeroed();
-                info.bmiHeader = BITMAPINFOHEADER {
-                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: img.width as i32,
-                    biHeight: -(img.height as i32),
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB,
-                    ..mem::zeroed()
-                };
-                let x = (rect.right - img.width as i32) / 2;
-                let y = 58 + (160 - img.height as i32) / 2;
-                StretchDIBits(
-                    dc,
-                    x,
-                    y,
-                    img.width as i32,
-                    img.height as i32,
-                    0,
-                    0,
-                    img.width as i32,
-                    img.height as i32,
-                    img.bgra.as_ptr().cast(),
-                    &info,
-                    DIB_RGB_COLORS,
-                    SRCCOPY,
-                );
+            if !crate::webview_host::has_host(h) {
+                if let Some(prod) = &(*p).product {
+                    let img = &prod.thumb;
+                    let mut rect: RECT = mem::zeroed();
+                    GetClientRect(h, &mut rect);
+                    let mut info: BITMAPINFO = mem::zeroed();
+                    info.bmiHeader = BITMAPINFOHEADER {
+                        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: img.width as i32,
+                        biHeight: -(img.height as i32),
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB,
+                        ..mem::zeroed()
+                    };
+                    let x = (rect.right - img.width as i32) / 2;
+                    let y = 58 + (160 - img.height as i32) / 2;
+                    StretchDIBits(
+                        dc,
+                        x,
+                        y,
+                        img.width as i32,
+                        img.height as i32,
+                        0,
+                        0,
+                        img.width as i32,
+                        img.height as i32,
+                        img.bgra.as_ptr().cast(),
+                        &info,
+                        DIB_RGB_COLORS,
+                        SRCCOPY,
+                    );
+                }
             }
             EndPaint(h, &ps);
             0
@@ -371,7 +425,16 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESU
                                 DestroyWindow(h);
                             }
                             Ok(false) => {}
-                            Err(e) => report(h, &e),
+                            Err(e) => {
+                                if crate::webview_host::has_host(h) {
+                                    crate::webview_host::post_json(
+                                        h,
+                                        &serde_json::json!({ "type": "toast", "message": e, "error": true }),
+                                    );
+                                } else {
+                                    report(h, &e);
+                                }
+                            }
                         }
                     }
                 }
@@ -437,11 +500,11 @@ pub(super) unsafe fn show(
             "TapSnap · 按尺寸导出图片"
         })
         .as_ptr(),
-        WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        484,
-        341,
+        740,
+        540,
         owner,
         ptr::null_mut(),
         module,
@@ -563,12 +626,15 @@ pub(super) unsafe fn show(
         return Err("无法打开图片输出预览。".into());
     }
     p.ready = true;
-    change(h, &mut p);
     let restore = !owner.is_null() && EnableWindow(owner, 0) == 0;
     crate::ui_theme::modernize_dialog(h);
+    attach_webview(h, &p, combine, ext);
+    change(h, &mut p);
     ShowWindow(h, SW_SHOW);
     SetForegroundWindow(h);
-    SetFocus(GetDlgItem(h, AXIS));
+    if !crate::webview_host::has_host(h) {
+        SetFocus(GetDlgItem(h, AXIS));
+    }
     let mut msg: MSG = mem::zeroed();
     while IsWindow(h) != 0 {
         let status = GetMessageW(&mut msg, ptr::null_mut(), 0, 0);
@@ -579,7 +645,7 @@ pub(super) unsafe fn show(
             DestroyWindow(h);
             break;
         }
-        if IsDialogMessageW(h, &msg) == 0 {
+        if crate::webview_host::has_host(h) || IsDialogMessageW(h, &msg) == 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -597,6 +663,97 @@ pub(super) unsafe fn show(
         super::super::edit_image(f)?;
     }
     Ok(())
+}
+
+unsafe fn attach_webview(h: HWND, p: &Panel, combine: bool, ext: &str) {
+    let theme = if crate::ui_theme::is_dark_mode() {
+        "dark"
+    } else {
+        "light"
+    };
+    let html = include_str!("ui_web/image_output.html")
+        .replace("__THEME__", theme)
+        .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+    if !crate::webview_host::attach(
+        h,
+        html,
+        Box::new(|win, raw| handle_web_message(win, raw)),
+    ) {
+        return;
+    }
+    for id in [AXIS, TARGET, FORMAT, SWAP, STATUS, IDCANCEL, IDOK] {
+        let c = GetDlgItem(h, id);
+        if !c.is_null() {
+            ShowWindow(c, SW_HIDE);
+        }
+    }
+    let mut child = GetWindow(h, GW_CHILD);
+    while !child.is_null() {
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("STATIC") {
+            ShowWindow(child, SW_HIDE);
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    let fmt_idx = FORMATS
+        .iter()
+        .position(|f| f.eq_ignore_ascii_case(ext))
+        .unwrap_or(0);
+    crate::webview_host::post_json(
+        h,
+        &serde_json::json!({
+            "type": "init",
+            "combine": combine,
+            "origW": p.first.width,
+            "origH": p.first.height,
+            "axis": if combine { 0 } else { 2 },
+            "target": p.first.width.max(p.first.height),
+            "format": fmt_idx,
+        }),
+    );
+}
+
+unsafe fn handle_web_message(h: HWND, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Panel;
+    if p.is_null() {
+        return;
+    }
+    match msg["type"].as_str().unwrap_or("") {
+        "cancel" => {
+            DestroyWindow(h);
+        }
+        "confirm" => {
+            PostMessageW(h, WM_COMMAND, IDOK as usize, 0);
+        }
+        "setAxis" => {
+            let ax = msg["axis"].as_u64().unwrap_or(0) as usize;
+            SendDlgItemMessageW(h, AXIS, CB_SETCURSEL, ax, 0);
+            if let Some(t) = msg["target"].as_u64() {
+                SetDlgItemTextW(h, TARGET, wide(&t.to_string()).as_ptr());
+            }
+            change(h, &mut *p);
+        }
+        "setTarget" => {
+            if let Some(t) = msg["target"].as_u64() {
+                SetDlgItemTextW(h, TARGET, wide(&t.to_string()).as_ptr());
+                change(h, &mut *p);
+            }
+        }
+        "setFormat" => {
+            let f = (msg["format"].as_u64().unwrap_or(0) as usize).min(FORMATS.len() - 1);
+            SendDlgItemMessageW(h, FORMAT, CB_SETCURSEL, f, 0);
+            change(h, &mut *p);
+        }
+        "swap" => {
+            (*p).swapped = !(*p).swapped;
+            change(h, &mut *p);
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]

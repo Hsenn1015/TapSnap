@@ -201,6 +201,55 @@ impl Preferences {
     }
 }
 
+pub(in crate::desktop) fn toolbar_state_json(data: &Value) -> Value {
+    let current = Preferences::read(data);
+    let pinned_actions = current.pinned.unwrap_or_else(|| {
+        super::BUTTONS
+            .iter()
+            .copied()
+            .filter(|(a, _)| available().any(|(item, _, _)| item == *a))
+            .collect()
+    });
+    let pinned: Vec<Value> = pinned_actions
+        .iter()
+        .filter_map(|(p, _)| {
+            available()
+                .find(|(a, _, _)| a == p)
+                .map(|(_, id, title)| json!({ "id": id, "title": title }))
+        })
+        .collect();
+    let all: Vec<Value> = available()
+        .map(|(_, id, title)| {
+            json!({
+                "id": id,
+                "title": title,
+                "group": if id.starts_with("tool:") { "tool" } else { "action" },
+            })
+        })
+        .collect();
+    json!({ "pinned": pinned, "all": all })
+}
+
+pub(in crate::desktop) fn save_toolbar_ids(ids: Option<Vec<String>>) -> Result<(), String> {
+    let val = match ids {
+        None => Value::Null,
+        Some(list) => {
+            let mut valid = Vec::new();
+            for id in list {
+                if available().any(|(_, key, _)| key == id) && !valid.contains(&id) {
+                    valid.push(id);
+                }
+            }
+            json!(valid)
+        }
+    };
+    crate::desktop::floating::update_settings(|settings| {
+        settings.insert("SelectionToolbarActions".into(), val);
+    })?;
+    super::reload_commands();
+    Ok(())
+}
+
 pub(in crate::desktop) unsafe fn configure_toolbar(owner: HWND) -> Result<(), String> {
     let data = crate::desktop::floating::config().map_err(|e| e.to_string())?;
     let current = Preferences::read(&data);

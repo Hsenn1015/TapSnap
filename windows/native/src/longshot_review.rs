@@ -14,6 +14,7 @@ pub(super) struct Review {
     end: u32,
     detailed: bool,
     scroll: u32,
+    syncing: bool,
 }
 
 impl Review {
@@ -25,6 +26,7 @@ impl Review {
             end: 0,
             detailed: false,
             scroll: 0,
+            syncing: false,
         }
     }
     fn length(&self) -> u32 {
@@ -93,8 +95,14 @@ pub(super) unsafe fn show(hwnd: HWND, horizontal: bool) -> Result<(), String> {
         return Err(std::io::Error::last_os_error().to_string());
     }
     let area = info.rcWork;
-    let w = (area.right - area.left).min(700);
-    let h = (area.bottom - area.top).min(620);
+    let w = (area.right - area.left).min(900);
+    let h = (area.bottom - area.top).min(680);
+    let cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    SetWindowLongPtrW(
+        hwnd,
+        GWL_STYLE,
+        cur_style | (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_CLIPCHILDREN) as isize,
+    );
     SetWindowPos(
         hwnd,
         HWND_NOTOPMOST,
@@ -102,7 +110,7 @@ pub(super) unsafe fn show(hwnd: HWND, horizontal: bool) -> Result<(), String> {
         area.top + (area.bottom - area.top - h) / 2,
         w,
         h,
-        SWP_NOACTIVATE,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED,
     );
     let (start, end) = if horizontal {
         ("左侧裁切（px）", "右侧裁切（px）")
@@ -165,22 +173,236 @@ pub(super) unsafe fn show(hwnd: HWND, horizontal: bool) -> Result<(), String> {
         } // EM_SETLIMITTEXT
     }
     crate::ui_theme::modernize_dialog(hwnd);
+    attach_webview(hwnd);
     Ok(())
 }
 
+fn preview_frame_for_web(f: &Frame) -> Frame {
+    let max_dim = 2800.0_f64;
+    if f64::from(f.width) <= max_dim && f64::from(f.height) <= max_dim {
+        return f.clone();
+    }
+    let scale = (max_dim / f64::from(f.width)).min(max_dim / f64::from(f.height));
+    let nw = (f64::from(f.width) * scale).round().max(1.0) as u32;
+    let nh = (f64::from(f.height) * scale).round().max(1.0) as u32;
+    let mut bgra = Vec::with_capacity(nw as usize * nh as usize * 4);
+    for y in 0..nh {
+        let sy = ((f64::from(y) / scale) as u32).min(f.height - 1);
+        for x in 0..nw {
+            let sx = ((f64::from(x) / scale) as u32).min(f.width - 1);
+            let at = (sy as usize * f.width as usize + sx as usize) * 4;
+            bgra.extend_from_slice(&f.bgra[at..at + 4]);
+        }
+    }
+    Frame {
+        x: f.x,
+        y: f.y,
+        width: nw,
+        height: nh,
+        bgra,
+    }
+}
+
+unsafe fn attach_webview(hwnd: HWND) {
+    let theme = if crate::ui_theme::is_dark_mode() {
+        "dark"
+    } else {
+        "light"
+    };
+    let html = include_str!("ui_web/longshot_review.html")
+        .replace("__THEME__", theme)
+        .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+    if !crate::webview_host::attach(
+        hwnd,
+        html,
+        Box::new(|win, raw| handle_web_message(win, raw)),
+    ) {
+        return;
+    }
+    // Hide legacy Win32 child controls while keeping START(31) / END(32) alive for automation.
+    for id in [FINISH, CANCEL, COPY, SAVE, PIN, AUTO, SPEED, EDIT, SCALE, START, END, BLANK, RESET] {
+        let c = GetDlgItem(hwnd, id as i32);
+        if !c.is_null() {
+            ShowWindow(c, SW_HIDE);
+        }
+    }
+    let mut child = GetWindow(hwnd, GW_CHILD);
+    while !child.is_null() {
+        let mut cls = [0u16; 32];
+        let n = GetClassNameW(child, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+        if String::from_utf16_lossy(&cls[..n]).eq_ignore_ascii_case("STATIC") {
+            ShowWindow(child, SW_HIDE);
+        }
+        child = GetWindow(child, GW_HWNDNEXT);
+    }
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Session;
+    if raw.is_null() {
+        return;
+    }
+    let session = &*raw;
+    if let Some(view) = session.review.borrow().as_ref() {
+        let sample = preview_frame_for_web(&view.frame);
+        let data_url = crate::capture::encode_png(&sample)
+            .ok()
+            .map(|bytes| {
+                use base64::Engine as _;
+                format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                )
+            })
+            .unwrap_or_default();
+        crate::webview_host::post_json(
+            hwnd,
+            &serde_json::json!({
+                "type": "init",
+                "imageDataUrl": data_url,
+                "width": view.frame.width,
+                "height": view.frame.height,
+                "horizontal": view.horizontal,
+                "start": view.start,
+                "end": view.end,
+            }),
+        );
+    }
+}
+
+unsafe fn handle_web_message(hwnd: HWND, raw_msg: &str) {
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw_msg) else {
+        return;
+    };
+    let raw = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Session;
+    if raw.is_null() {
+        return;
+    }
+    Rc::increment_strong_count(raw);
+    let session = Rc::from_raw(raw);
+    match msg["type"].as_str().unwrap_or("") {
+        "crop" => {
+            let s_val = msg["start"].as_u64().unwrap_or(0) as u32;
+            let e_val = msg["end"].as_u64().unwrap_or(0) as u32;
+            let (s_clamped, e_clamped) = {
+                let mut guard = session.review.borrow_mut();
+                let Some(view) = guard.as_mut() else {
+                    return;
+                };
+                let max_len = view.length().saturating_sub(1);
+                view.start = s_val.min(max_len);
+                view.end = e_val.min(max_len.saturating_sub(view.start));
+                view.syncing = true;
+                (view.start, view.end)
+            };
+            SetWindowTextW(
+                GetDlgItem(hwnd, START as i32),
+                wide(&s_clamped.to_string()).as_ptr(),
+            );
+            SetWindowTextW(
+                GetDlgItem(hwnd, END as i32),
+                wide(&e_clamped.to_string()).as_ptr(),
+            );
+            if let Some(view) = session.review.borrow_mut().as_mut() {
+                view.syncing = false;
+            }
+            refresh(hwnd, &session);
+        }
+        "trimBlank" => {
+            let mut empty = false;
+            let end_val = {
+                let mut guard = session.review.borrow_mut();
+                let Some(view) = guard.as_mut() else {
+                    return;
+                };
+                let blank = view.blank_end();
+                if blank == 0 {
+                    empty = true;
+                } else {
+                    view.end += blank;
+                    view.syncing = true;
+                }
+                view.end
+            };
+            if empty {
+                crate::webview_host::post_json(
+                    hwnd,
+                    &serde_json::json!({
+                        "type": "toast",
+                        "message": "没有可去除的纯白或透明末端留白"
+                    }),
+                );
+            } else {
+                SetWindowTextW(
+                    GetDlgItem(hwnd, END as i32),
+                    wide(&end_val.to_string()).as_ptr(),
+                );
+                if let Some(view) = session.review.borrow_mut().as_mut() {
+                    view.syncing = false;
+                }
+                refresh(hwnd, &session);
+            }
+        }
+        "resetCrop" => {
+            {
+                let mut guard = session.review.borrow_mut();
+                let Some(view) = guard.as_mut() else {
+                    return;
+                };
+                view.start = 0;
+                view.end = 0;
+                view.syncing = true;
+            }
+            SetWindowTextW(GetDlgItem(hwnd, START as i32), wide("0").as_ptr());
+            SetWindowTextW(GetDlgItem(hwnd, END as i32), wide("0").as_ptr());
+            if let Some(view) = session.review.borrow_mut().as_mut() {
+                view.syncing = false;
+            }
+            refresh(hwnd, &session);
+        }
+        "action" => {
+            let cmd = match msg["cmd"].as_str().unwrap_or("") {
+                "copy" => Some(COPY),
+                "save" => Some(SAVE),
+                "pin" => Some(PIN),
+                "edit" => Some(EDIT),
+                "cancel" => Some(CANCEL),
+                _ => None,
+            };
+            if let Some(id) = cmd {
+                PostMessageW(hwnd, WM_COMMAND, id, 0);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(super) unsafe fn refresh(hwnd: HWND, session: &Session) {
-    let title_text = session.review.borrow().as_ref().map(|r| {
+    let info = session.review.borrow().as_ref().map(|r| {
         let rect = r.region();
-        format!(
-            "预览 · {} × {}",
-            rect.right - rect.left,
-            rect.bottom - rect.top
+        (
+            format!(
+                "预览 · {} × {}",
+                rect.right - rect.left,
+                rect.bottom - rect.top
+            ),
+            r.start,
+            r.end,
         )
     });
-    if let Some(text) = title_text {
+    if let Some((text, start, end)) = info {
         title(hwnd, &text);
+        if crate::webview_host::has_host(hwnd) {
+            crate::webview_host::post_json(
+                hwnd,
+                &serde_json::json!({
+                    "type": "state",
+                    "start": start,
+                    "end": end,
+                }),
+            );
+        }
     }
-    InvalidateRect(hwnd, null(), 1);
+    if !crate::webview_host::has_host(hwnd) {
+        InvalidateRect(hwnd, null(), 1);
+    }
 }
 
 pub(super) unsafe fn command(hwnd: HWND, session: &Session, id: usize, notification: usize) {
@@ -194,6 +416,9 @@ pub(super) unsafe fn command(hwnd: HWND, session: &Session, id: usize, notificat
         let Some(view) = guard.as_mut() else {
             return;
         };
+        if view.syncing {
+            return;
+        }
         match id {
             START | END
                 if notification == EN_CHANGE as usize || notification == EN_KILLFOCUS as usize =>

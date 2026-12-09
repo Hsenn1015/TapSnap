@@ -760,15 +760,36 @@ function render() {
     });
   } else if (activeTab === 5) {
     const sc = data.shortcuts || { global: [], local: [] };
+    const tb = data.toolbar || { pinned: [], all: [] };
+    const pinnedIds = new Set((tb.pinned || []).map(x => x.id));
+    const unpinned = (tb.all || []).filter(x => !pinnedIds.has(x.id));
     const isRec = (isGlobal, index) => recordingTarget && recordingTarget.isGlobal === isGlobal && recordingTarget.index === index;
     root.innerHTML = `
-      <div class="page-head"><h1>快捷键与工具栏</h1><p>点击任意快捷键胶囊即可实时录制新组合（按 Esc 取消），保存后立即生效</p></div>
-      <div class="section-title">截图工具栏</div>
+      <div class="page-head"><h1>快捷键与工具栏</h1><p>自定义框选悬浮工具栏按钮排序，点击任意快捷键胶囊即可实时录制</p></div>
+      <div class="section-title">
+        <span>框选工具栏已固定按钮（${(tb.pinned || []).length}）</span>
+        <button id="tb-reset" class="btn btn-subtle btn-sm">恢复默认布局</button>
+      </div>
       <div class="group">
-        <div class="row">
-          <div class="row-info"><div class="row-title">框选工具栏按钮布局</div><div class="row-desc">自定义底部悬浮矢量工具栏显示的按钮与排列顺序</div></div>
-          <button class="btn btn-sm" data-action='{"type":"open","target":"toolbar"}'>自定义布局…</button>
-        </div>
+        ${(tb.pinned || []).length ? (tb.pinned || []).map((it, idx) => `
+        <div class="row" style="padding:8px 14px">
+          <div class="row-info" style="display:flex;align-items:center;gap:8px">
+            <span class="badge badge-accent">${idx + 1}</span>
+            <span class="row-title">${esc(it.title)}</span>
+          </div>
+          <div class="item-actions">
+            <button class="btn btn-subtle btn-sm" data-tb-up="${idx}" ${idx === 0 ? 'disabled' : ''}>↑</button>
+            <button class="btn btn-subtle btn-sm" data-tb-down="${idx}" ${idx + 1 === tb.pinned.length ? 'disabled' : ''}>↓</button>
+            <button class="btn btn-subtle btn-sm" data-tb-del="${idx}">移入更多</button>
+          </div>
+        </div>`).join('') : `<div class="empty-hint">当前未固定任何按钮，可在下方点击添加</div>`}
+        ${unpinned.length ? `
+        <div class="row-col" style="background:var(--surface-subtle)">
+          <div class="row-desc">点击下方功能将其固定到框选工具栏：</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px">
+            ${unpinned.map(it => `<button class="chip" data-tb-add="${esc(it.id)}">+ ${esc(it.title)}</button>`).join('')}
+          </div>
+        </div>` : ''}
       </div>
 
       <div class="section-title">全局快捷键（${sc.global.length}）</div>
@@ -808,6 +829,32 @@ function render() {
           </div>`;
         }).join('')}
       </div>`;
+
+    const currentIds = () => (tb.pinned || []).map(x => x.id);
+    document.getElementById('tb-reset').addEventListener('click', () => {
+      send({ type: 'saveToolbar', ids: null });
+    });
+    root.querySelectorAll('[data-tb-up]').forEach(b => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.tbUp);
+      const list = currentIds();
+      if (idx > 0) { [list[idx - 1], list[idx]] = [list[idx], list[idx - 1]]; send({ type: 'saveToolbar', ids: list }); }
+    }));
+    root.querySelectorAll('[data-tb-down]').forEach(b => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.tbDown);
+      const list = currentIds();
+      if (idx + 1 < list.length) { [list[idx], list[idx + 1]] = [list[idx + 1], list[idx]]; send({ type: 'saveToolbar', ids: list }); }
+    }));
+    root.querySelectorAll('[data-tb-del]').forEach(b => b.addEventListener('click', () => {
+      const idx = Number(b.dataset.tbDel);
+      const list = currentIds();
+      list.splice(idx, 1);
+      send({ type: 'saveToolbar', ids: list });
+    }));
+    root.querySelectorAll('[data-tb-add]').forEach(b => b.addEventListener('click', () => {
+      const list = currentIds();
+      list.push(b.dataset.tbAdd);
+      send({ type: 'saveToolbar', ids: list });
+    }));
 
     root.querySelectorAll('[data-rec-global]').forEach(b => b.addEventListener('click', () => {
       recordingTarget = { isGlobal: true, index: Number(b.dataset.recGlobal) };

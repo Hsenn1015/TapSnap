@@ -453,7 +453,12 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         SELECTION_TOOLBAR => {
-            if let Err(error) = overlay::selection_commands::configure_toolbar(window) {
+            let res = if crate::webview_host::is_available() {
+                settings_window::show_tab(window, 5)
+            } else {
+                overlay::selection_commands::configure_toolbar(window)
+            };
+            if let Err(error) = res {
                 report(window, &error);
             }
         }
