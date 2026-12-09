@@ -22,7 +22,7 @@ use windows::{
 };
 use windows_sys::Win32::{
     Foundation::{HWND, RECT},
-    UI::WindowsAndMessaging::GetClientRect,
+    UI::WindowsAndMessaging::{GetClientRect, IsWindow},
 };
 
 struct HostEntry {
@@ -124,7 +124,8 @@ pub unsafe fn attach(
             let Some(env) = env else {
                 return Ok(());
             };
-            let alive = HOSTS.with(|map| map.borrow().contains_key(&key));
+            let alive =
+                IsWindow(key as HWND) != 0 && HOSTS.with(|map| map.borrow().contains_key(&key));
             if !alive {
                 return Ok(());
             }
@@ -135,7 +136,8 @@ pub unsafe fn attach(
                     let Some(ctrl) = ctrl else {
                         return Ok(());
                     };
-                    let still_alive = HOSTS.with(|map| map.borrow().contains_key(&key));
+                    let still_alive = IsWindow(key as HWND) != 0
+                        && HOSTS.with(|map| map.borrow().contains_key(&key));
                     if !still_alive {
                         let _ = ctrl.Close();
                         return Ok(());

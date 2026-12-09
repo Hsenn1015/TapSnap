@@ -210,7 +210,8 @@ public static class DesktopProbe {
     static void CheckRecentDraft(Process app,IntPtr tray,IntPtr fixture) {
         Send(tray,0x312,29,0,0); // The tray's Edit recent screenshot command.
         var editor=Wait(app,"TapSnap.Native.Selection",true);
-        if (!GetClientRect(editor,out Rect r)) throw new Exception("Cannot read editor size");
+        Rect r=new Rect();
+        Until("visible sized editor",()=>IsWindowVisible(editor) && GetClientRect(editor,out r) && r.right>=200 && r.bottom>=200);
         // A small source is shown 1:1 in the centre of the editor's image area.
         int x=r.right/2, y=r.bottom/2+18;
         Send(editor,0x100,0x45,0,0); // E selects the object eraser.

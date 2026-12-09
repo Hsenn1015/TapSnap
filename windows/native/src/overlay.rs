@@ -741,6 +741,12 @@ unsafe fn open_with(
     }
     with_session(window, |s| {
         s.dpi = GetDpiForWindow(window).max(96);
+        if let Some(v) = s.view.as_mut() {
+            let mut client: RECT = mem::zeroed();
+            if GetClientRect(window, &mut client) != 0 && client.right > 0 && client.bottom > 0 {
+                v.resize(client, s.screen.width, s.screen.height);
+            }
+        }
         if let Some(id) = restored {
             s.draft.id = draft::activate(id, window);
         }
