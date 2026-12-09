@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Executable)
+﻿param([Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
 # The caller extracts the portable app and the optional component into the same directory.
 Add-Type -AssemblyName System.Drawing
@@ -162,11 +162,31 @@ public static class OcrProbe {
                     string state=Result(reader);
                     string status=state.Contains("OCR") || state.Contains("组件") || state.Contains("选区") ? state.Substring(0,Math.Min(180,state.Length)) : "result length "+state.Length;
                     throw new Exception("Packaged app did not return expected Chinese and English OCR text ("+status+").");
-                }finally{if(!app.HasExited){app.Kill(true);app.WaitForExit(5000);}}
+                }finally{
+                    if(!app.HasExited){
+                        try {
+                            var tWin=FindWindow("TapSnap.Native.Tray",null);
+                            if(tWin!=IntPtr.Zero && GetWindowThreadProcessId(tWin,out uint tPid)!=0 && tPid==app.Id){
+                                PostMessage(tWin,0x10,IntPtr.Zero,IntPtr.Zero);
+                                app.WaitForExit(4000);
+                            }
+                        } catch {}
+                    }
+                    if(!app.HasExited){app.Kill(true);app.WaitForExit(5000);}
+                }
             }
         }finally{if(fixtureThread!=0)PostThreadMessage(fixtureThread,0x12,IntPtr.Zero,IntPtr.Zero);ui.Join(3000);DeleteObject(data);}
     }
 }
 '@
     [OcrProbe]::Run((Resolve-Path -LiteralPath $Executable).Path, $dir.FullName, $bitmap)
-} finally { $dir.Delete($true) }
+} finally {
+    for ($i = 0; $i -lt 15; $i++) {
+        try {
+            if ($dir.Exists) { $dir.Delete($true) }
+            break
+        } catch {
+            Start-Sleep -Milliseconds 300
+        }
+    }
+}

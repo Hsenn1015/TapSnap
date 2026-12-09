@@ -78,10 +78,17 @@ jobs:
         id: verify_setup_ocr
         if: ${{ !cancelled() && steps.package.outcome == 'success' }}
         run: |
-          $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapRustInstallCheck'
-          ./verify-ocr.ps1 -Executable "$installDir/app/TapSnap.exe"
-          $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
-          if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe") -or (Test-Path "$installDir/app/Components")) { throw 'Silent uninstall failed.' }
+          try {
+            $installDir = Join-Path $env:RUNNER_TEMP 'TapSnapRustInstallCheck'
+            ./verify-ocr.ps1 -Executable "$installDir/app/TapSnap.exe"
+            Start-Sleep -Milliseconds 500
+            $remove = Start-Process "$installDir/Uninstall.exe" -ArgumentList "/S _?=$installDir" -PassThru -Wait
+            if ($remove.ExitCode -or (Test-Path "$installDir/app/TapSnap.exe") -or (Test-Path "$installDir/app/Components")) { throw 'Silent uninstall failed.' }
+          } catch {
+            $msg = $_.Exception.Message -replace "`r?`n", ' '
+            Write-Host "::error::$msg"
+            throw
+          }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && steps.verify_setup_ocr.outcome == 'success' }}
         with:

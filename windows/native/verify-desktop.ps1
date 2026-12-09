@@ -1,4 +1,4 @@
-param([Parameter(Mandatory)][string]$Executable)
+﻿param([Parameter(Mandatory)][string]$Executable)
 $ErrorActionPreference = 'Stop'
 
 # Drive the shipped desktop executable and read the image it puts on the clipboard.
@@ -312,7 +312,13 @@ public static class DesktopProbe {
                         throw new Exception("Restored TapSnap session did not close");
                 } finally { if (!restored.HasExited) restored.Kill(); }
             }
-        } finally { DestroyWindow(fixture); profile.Delete(true); }
+        } finally {
+            DestroyWindow(fixture);
+            for (int i = 0; i < 15; i++) {
+                try { if (profile.Exists) profile.Delete(true); break; }
+                catch { Thread.Sleep(300); }
+            }
+        }
     }
 }
 '@
