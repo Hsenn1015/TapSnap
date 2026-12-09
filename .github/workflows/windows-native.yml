@@ -38,7 +38,15 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup target add --toolchain stable ${{ matrix.target }}
       - name: Test native components on Windows
-        run: cargo +stable test --locked --target ${{ matrix.target }} -- --test-threads=1 --show-output
+        run: |
+          $out = & cargo +stable test --locked --target ${{ matrix.target }} -- --test-threads=1 --show-output 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $failed = ($out | Where-Object { $_ -match 'FAILED|panicked at' } | Select-Object -First 8) -join ' | '
+            if ($failed) { Write-Host "::error::$failed" }
+            exit $code
+          }
       - name: Build portable Windows executable
         id: build
         if: ${{ !cancelled() }}
