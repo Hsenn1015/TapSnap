@@ -610,11 +610,13 @@ unsafe fn message_loop() -> Result<(), String> {
     loop {
         match GetMessageW(&mut message, ptr::null_mut(), 0, 0) {
             -1 => {
+                crate::webview_host::shutdown();
                 crate::ui_d2d::shutdown();
                 crate::ui_controls::shutdown();
                 return Err(std::io::Error::last_os_error().to_string());
             }
             0 => {
+                crate::webview_host::shutdown();
                 crate::ui_d2d::shutdown();
                 crate::ui_controls::shutdown();
                 return Ok(());

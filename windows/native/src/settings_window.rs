@@ -226,10 +226,141 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
         return Err("无法初始化设置中心".into());
     }
     style_window(hwnd, CornerStyle::Round, Backdrop::None);
+    attach_webview(hwnd);
     SetTimer(hwnd, PROGRESS_TIMER, 150, None);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     Ok(())
+}
+
+unsafe fn attach_webview(hwnd: HWND) {
+    let theme = if crate::ui_theme::is_dark_mode() {
+        "dark"
+    } else {
+        "light"
+    };
+    let html = include_str!("ui_web/settings.html")
+        .replace("__THEME__", theme)
+        .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+    if crate::webview_host::attach(
+        hwnd,
+        html,
+        Box::new(|win, raw| handle_web_message(win, raw)),
+    ) {
+        push_web_state(hwnd);
+    }
+}
+
+unsafe fn push_web_state(hwnd: HWND) {
+    if !crate::webview_host::has_host(hwnd) {
+        return;
+    }
+    let general = floating::config().unwrap_or_else(|_| json!({}));
+    let rec = ocr::preferences().unwrap_or_else(|_| json!({}));
+    let prog = ocr_installer::current_progress();
+    crate::webview_host::post_json(
+        hwnd,
+        &json!({
+            "type": "state",
+            "general": general,
+            "rec": rec,
+            "ocr": {
+                "installed": rapid::is_installed(),
+                "hasServer": rapid::has_server_models(),
+                "progress": {
+                    "active": prog.active,
+                    "label": prog.label,
+                    "downloaded": prog.downloaded,
+                    "total": prog.total.unwrap_or(0),
+                }
+            }
+        }),
+    );
+}
+
+unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let owner = {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<State>;
+        if ptr.is_null() {
+            hwnd
+        } else {
+            (*ptr).try_borrow().map(|s| s.owner).unwrap_or(hwnd)
+        }
+    };
+    let res: Result<(), String> = match msg["type"].as_str().unwrap_or("") {
+        "close" => {
+            DestroyWindow(hwnd);
+            return;
+        }
+        "setGeneral" => {
+            if let Some(key) = msg["key"].as_str() {
+                let val = msg["value"].clone();
+                floating::update_settings(|m| {
+                    m.insert(key.to_owned(), val);
+                })
+            } else {
+                Ok(())
+            }
+        }
+        "toggleGeneral" => {
+            if let Some(key) = msg["key"].as_str() {
+                let def = msg["def"].as_bool().unwrap_or(false);
+                floating::update_settings(|m| {
+                    let cur = m.get(key).and_then(Value::as_bool).unwrap_or(def);
+                    m.insert(key.to_owned(), Value::from(!cur));
+                })
+            } else {
+                Ok(())
+            }
+        }
+        "setRec" => {
+            if let Some(key) = msg["key"].as_str() {
+                let val = msg["value"].clone();
+                let r = update_recognition(|cfg| {
+                    cfg[key] = val;
+                });
+                if key == "OcrModelTier" {
+                    rapid::reset_worker();
+                }
+                r
+            } else {
+                Ok(())
+            }
+        }
+        "toggleRec" => {
+            if let Some(key) = msg["key"].as_str() {
+                let def = msg["def"].as_bool().unwrap_or(false);
+                update_recognition(|cfg| {
+                    let cur = cfg[key].as_bool().unwrap_or(def);
+                    cfg[key] = Value::from(!cur);
+                })
+            } else {
+                Ok(())
+            }
+        }
+        "installOcr" => ocr_installer::install_component_async(hwnd),
+        "installServer" => ocr_installer::install_server_models_async(hwnd),
+        "open" => match msg["target"].as_str().unwrap_or("") {
+            "shortcuts" => {
+                shortcut_window::show(owner);
+                Ok(())
+            }
+            "toolbar" => overlay::selection_commands::configure_toolbar(owner),
+            "presets" => presets::show(owner, None),
+            "pinGroups" => pin::groups(owner),
+            "privacy" => privacy_options::open(owner),
+            "translation" => translation_options::show(owner),
+            _ => Ok(()),
+        },
+        _ => Ok(()),
+    };
+    if let Err(err) = res {
+        report(hwnd, &err);
+    }
+    push_web_state(hwnd);
 }
 
 fn rect_f(left: f32, top: f32, right: f32, bottom: f32) -> D2D_RECT_F {
@@ -1207,6 +1338,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_NCDESTROY {
+        crate::webview_host::detach(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Rc::from_raw(raw));
         return DefWindowProcW(hwnd, msg, w, l);
@@ -1214,8 +1346,20 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     Rc::increment_strong_count(raw);
     let state_rc = Rc::from_raw(raw);
     match msg {
+        WM_SIZE => {
+            if crate::webview_host::has_host(hwnd) {
+                crate::webview_host::resize(hwnd);
+                return 0;
+            }
+        }
         WM_ERASEBKGND => return 1,
         WM_PAINT => {
+            if crate::webview_host::has_host(hwnd) {
+                let mut ps: PAINTSTRUCT = mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             let mut ps: PAINTSTRUCT = mem::zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
             let mut client: RECT = mem::zeroed();
@@ -1282,7 +1426,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
         }
         WM_TIMER if w == PROGRESS_TIMER => {
             if ocr_installer::current_progress().active {
-                InvalidateRect(hwnd, ptr::null(), 0);
+                if crate::webview_host::has_host(hwnd) {
+                    push_web_state(hwnd);
+                } else {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
             }
             return 0;
         }

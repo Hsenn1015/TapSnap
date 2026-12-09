@@ -252,18 +252,222 @@ unsafe fn create(task: Task) -> Result<HWND, String> {
     layout(window);
     crate::ui_theme::modernize_dialog(window);
     if task != Task::QuickText {
+        attach_webview(window, task, waiting, caption);
         ShowWindow(window, SW_SHOW);
         SetForegroundWindow(window);
-        SetFocus(field);
+        if !crate::webview_host::has_host(window) {
+            SetFocus(field);
+        }
     }
     Ok(window)
+}
+
+unsafe fn attach_webview(window: HWND, task: Task, waiting: &str, caption: &str) {
+    let theme = if crate::ui_theme::is_dark_mode() {
+        "dark"
+    } else {
+        "light"
+    };
+    let html = include_str!("ui_web/ocr_reader.html")
+        .replace("__THEME__", theme)
+        .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+    let attached = crate::webview_host::attach(
+        window,
+        html,
+        Box::new(|hwnd, raw| handle_web_message(hwnd, raw)),
+    );
+    if !attached {
+        return;
+    }
+    // Hide legacy Win32 child controls while keeping `TEXT` (id 1) alive for automation / `verify-ocr.ps1`.
+    for id in [
+        TEXT,
+        COPY,
+        CLOSE,
+        TRANSLATE,
+        SOURCE,
+        DESTINATION,
+        VIEW,
+        SRC_LANG,
+        DST_LANG,
+        SWAP,
+        COPY_SOURCE,
+        STYLE,
+        workbench::IMAGE,
+        32,
+        33,
+        34,
+        35,
+        36,
+    ] {
+        let child = GetDlgItem(window, id);
+        if !child.is_null() {
+            ShowWindow(child, SW_HIDE);
+        }
+    }
+    let (title, _, _) = task.labels();
+    let mode = match task {
+        Task::Text => "text",
+        Task::Translation => "translation",
+        _ => "simple",
+    };
+    let mut init = serde_json::json!({
+        "type": "init",
+        "mode": mode,
+        "title": title,
+        "waiting": waiting,
+        "copyCaption": caption,
+    });
+    if task == Task::Translation {
+        let langs: Vec<[&str; 2]> = LANGS.iter().map(|&(c, n)| [c, n]).collect();
+        let styles: Vec<&str> = STYLES.iter().map(|&(_, n, _, _)| n).collect();
+        let style_idx = SendDlgItemMessageW(window, STYLE, CB_GETCURSEL, 0, 0).max(0) as usize;
+        let dst = crate::translation::read_options()
+            .map(|o| o.target)
+            .unwrap_or_else(|_| "zh-Hans".into());
+        let dest_label = crate::translation::prepare()
+            .map(|p| format!("翻译服务 · {}", p.destination()))
+            .unwrap_or_else(|e| e);
+        init["langs"] = serde_json::json!(langs);
+        init["styles"] = serde_json::json!(styles);
+        init["srcLang"] = serde_json::json!("auto");
+        init["dstLang"] = serde_json::json!(dst);
+        init["styleIndex"] = serde_json::json!(style_idx);
+        init["destination"] = serde_json::json!(dest_label);
+    }
+    crate::webview_host::post_json(window, &init);
+}
+
+unsafe fn handle_web_message(window: HWND, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return;
+    };
+    match msg["type"].as_str().unwrap_or("") {
+        "syncText" => {
+            if let Some(t) = msg["text"].as_str() {
+                SetDlgItemTextW(window, TEXT, wide(t).as_ptr());
+            }
+        }
+        "copy" => {
+            if let Some(t) = msg["text"].as_str() {
+                let _ = crate::capture::copy_unicode(t, window);
+            }
+        }
+        "close" => {
+            DestroyWindow(window);
+        }
+        "openTranslate" => {
+            let selected = msg["text"].as_str().unwrap_or("").trim();
+            if selected.is_empty() {
+                return;
+            }
+            if let Ok(translator) = create(Task::Translation) {
+                SetDlgItemTextW(translator, SOURCE, wide(selected).as_ptr());
+                EnableWindow(GetDlgItem(translator, TRANSLATE), 1);
+                crate::webview_host::post_json(
+                    translator,
+                    &serde_json::json!({ "type": "translateSource", "text": selected }),
+                );
+                if let Err(error) = begin_translation(translator) {
+                    SetDlgItemTextW(translator, TEXT, wide(&error).as_ptr());
+                    crate::webview_host::post_json(
+                        translator,
+                        &serde_json::json!({ "type": "translateResult", "error": error }),
+                    );
+                }
+            }
+        }
+        "translate" => {
+            if let Some(t) = msg["text"].as_str() {
+                SetDlgItemTextW(window, SOURCE, wide(t).as_ptr());
+            }
+            if let Some(src) = msg["src"].as_str() {
+                set_language(window, SRC_LANG, src);
+            }
+            if let Some(dst) = msg["dst"].as_str() {
+                set_language(window, DST_LANG, dst);
+            }
+            if let Err(e) = begin_translation(window) {
+                crate::webview_host::post_json(
+                    window,
+                    &serde_json::json!({ "type": "translateResult", "error": e }),
+                );
+            }
+        }
+        "swap" => {
+            let text = msg["text"].as_str().unwrap_or("").to_owned();
+            SetDlgItemTextW(window, SOURCE, wide(&text).as_ptr());
+            if !text.trim().is_empty() && GetWindowLongPtrW(window, GWLP_USERDATA) == 0 {
+                let mut src = msg["src"].as_str().unwrap_or("auto").to_owned();
+                let mut dst = msg["dst"].as_str().unwrap_or("zh-Hans").to_owned();
+                if src == "auto" {
+                    src = crate::translation::detect_language(&text).to_owned();
+                }
+                if dst == "auto" {
+                    dst = if src.starts_with("zh") {
+                        "en".into()
+                    } else {
+                        "zh-Hans".into()
+                    };
+                }
+                set_language(window, SRC_LANG, &dst);
+                set_language(window, DST_LANG, &src);
+                crate::webview_host::post_json(
+                    window,
+                    &serde_json::json!({
+                        "type": "translateSource",
+                        "text": text,
+                        "src": dst,
+                        "dst": src,
+                    }),
+                );
+                if let Err(e) = begin_translation(window) {
+                    crate::webview_host::post_json(
+                        window,
+                        &serde_json::json!({ "type": "translateResult", "error": e }),
+                    );
+                }
+            }
+        }
+        "saveStyle" => {
+            let idx = msg["index"].as_u64().unwrap_or(0) as usize;
+            SendDlgItemMessageW(window, STYLE, CB_SETCURSEL, idx.min(STYLES.len() - 1), 0);
+            let _ = (|| -> Result<(), String> {
+                let mut cfg = crate::ocr::preferences()?;
+                if cfg.is_null() {
+                    cfg = serde_json::json!({});
+                }
+                cfg["Translation"]["QuickTranslateStyle"] = idx.into();
+                let path = crate::settings::directory()
+                    .map_err(|e| e.to_string())?
+                    .join("recognition.json");
+                crate::settings::write_json(&path, &cfg).map_err(|e| e.to_string())
+            })();
+        }
+        _ => {}
+    }
 }
 
 pub(super) unsafe fn start(task: Task, frame: Frame) -> Result<(), String> {
     let window = create(task)?;
     if task == Task::Text {
-        // Show the captured image immediately inside the Direct2D preview card even while OCR is
+        // Show the captured image immediately inside the preview pane even while OCR is
         // running or when no text is detected in the selected area.
+        if crate::webview_host::has_host(window) {
+            if let Ok(png) = crate::capture::encode_png(&frame) {
+                use base64::Engine as _;
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+                crate::webview_host::post_json(
+                    window,
+                    &serde_json::json!({
+                        "type": "image",
+                        "imageDataUrl": format!("data:image/png;base64,{encoded}"),
+                        "imgW": frame.width,
+                        "imgH": frame.height,
+                    }),
+                );
+            }
+        }
         let initial = views::format(frame.clone(), &[]);
         VIEWS.with(|v| v.borrow_mut().insert(window as usize, initial));
         workbench::repaint(window);
@@ -468,6 +672,13 @@ unsafe fn begin_translation(window: HWND) -> Result<(), String> {
     SetDlgItemTextW(window, TEXT, wide("正在翻译…").as_ptr());
     EnableWindow(GetDlgItem(window, COPY), 0);
     EnableWindow(GetDlgItem(window, TRANSLATE), 0);
+    crate::webview_host::post_json(
+        window,
+        &serde_json::json!({
+            "type": "translateLoading",
+            "destination": format!("翻译服务 · {target}"),
+        }),
+    );
     // Credential and transport failures are presented in the result field by the UI thread.
     let result = work(window, Job::Translate, move || {
         profile.translate(&text).map(Answer::from)
@@ -511,7 +722,24 @@ unsafe fn poll(window: HWND) {
     let quick = matches!(job, Job::Recognize(Task::QuickText));
     if let Ok(answer) = result {
         let text = &answer.text;
+        let mut auto_copied = false;
+        let mut web_texts: Option<[String; 3]> = None;
+        let mut web_rows: Vec<serde_json::Value> = Vec::new();
         if let Some(formats) = answer.formats {
+            web_texts = Some(formats.text.clone());
+            web_rows = formats
+                .rows
+                .iter()
+                .map(|(t, b)| {
+                    serde_json::json!({
+                        "text": t,
+                        "x": b.left,
+                        "y": b.top,
+                        "w": (b.right - b.left).max(1),
+                        "h": (b.bottom - b.top).max(1),
+                    })
+                })
+                .collect();
             VIEWS.with(|v| v.borrow_mut().insert(window as usize, formats));
             workbench::repaint(window);
             EnableWindow(GetDlgItem(window, VIEW), 1);
@@ -528,7 +756,9 @@ unsafe fn poll(window: HWND) {
                     } else {
                         text
                     };
-                    let _ = crate::capture::copy_unicode(output, window);
+                    if crate::capture::copy_unicode(output, window).is_ok() {
+                        auto_copied = true;
+                    }
                 }
             }
         }
@@ -543,6 +773,10 @@ unsafe fn poll(window: HWND) {
             SetDlgItemTextW(window, SOURCE, wide(text).as_ptr());
             SetDlgItemTextW(window, TEXT, ptr::null());
             EnableWindow(GetDlgItem(window, TRANSLATE), 1);
+            crate::webview_host::post_json(
+                window,
+                &serde_json::json!({ "type": "translateSource", "text": text }),
+            );
             let start = crate::translation::auto_translate_on_open().and_then(|enabled| {
                 if enabled {
                     begin_translation(window)
@@ -552,13 +786,45 @@ unsafe fn poll(window: HWND) {
             });
             if let Err(e) = start {
                 SetDlgItemTextW(window, TEXT, wide(&e).as_ptr());
+                crate::webview_host::post_json(
+                    window,
+                    &serde_json::json!({ "type": "translateResult", "error": e }),
+                );
             }
             return;
         }
         SetDlgItemTextW(window, TEXT, wide(text).as_ptr());
         EnableWindow(GetDlgItem(window, COPY), 1);
+        if matches!(job, Job::Translate) {
+            crate::webview_host::post_json(
+                window,
+                &serde_json::json!({ "type": "translateResult", "text": text }),
+            );
+        } else {
+            crate::webview_host::post_json(
+                window,
+                &serde_json::json!({
+                    "type": "ocrResult",
+                    "text": text,
+                    "texts": web_texts,
+                    "rows": web_rows,
+                    "autoCopied": auto_copied,
+                }),
+            );
+        }
     } else if let Err(error) = result {
         SetDlgItemTextW(window, TEXT, wide(&error).as_ptr());
+        if matches!(job, Job::Translate) {
+            crate::webview_host::post_json(
+                window,
+                &serde_json::json!({ "type": "translateResult", "error": error }),
+            );
+        } else {
+            crate::webview_host::post_json(
+                window,
+                &serde_json::json!({ "type": "ocrResult", "error": error }),
+            );
+        }
     }
     if matches!(
         job,
@@ -585,7 +851,13 @@ unsafe fn clear(window: HWND) {
 
 unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
-        WM_SIZE => layout(window),
+        WM_SIZE => {
+            if crate::webview_host::has_host(window) {
+                crate::webview_host::resize(window);
+            } else {
+                layout(window);
+            }
+        }
         WM_ERASEBKGND => {
             let mut client = mem::zeroed();
             GetClientRect(window, &mut client);
@@ -695,6 +967,7 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             DestroyWindow(window);
         }
         WM_NCDESTROY => {
+            crate::webview_host::detach(window);
             VIEWS.with(|all| all.borrow_mut().remove(&(window as usize)));
             clear(window);
             return DefWindowProcW(window, msg, w, l);

@@ -1,0 +1,584 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="__THEME__">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+__THEME_CSS__
+
+.layout {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  background: var(--bg);
+}
+
+.sidebar {
+  width: 214px;
+  flex-shrink: 0;
+  background: var(--sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  padding: 18px 12px 14px;
+  gap: 6px;
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px 14px;
+}
+
+.brand-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: linear-gradient(135deg, #0a84ff, #6366f1);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  box-shadow: 0 3px 10px rgba(10, 132, 255, 0.3);
+}
+
+.brand-title {
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.brand-sub {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+  text-align: left;
+}
+.nav-item:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.nav-item.active {
+  background: var(--accent);
+  color: #ffffff;
+  font-weight: 600;
+  box-shadow: 0 2px 8px rgba(10, 132, 255, 0.25);
+}
+.nav-item svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.sidebar-foot {
+  margin-top: auto;
+  padding: 8px 8px 0;
+  font-size: 11px;
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+.content {
+  flex: 1;
+  min-width: 0;
+  overflow-y: auto;
+  padding: 22px 26px 32px;
+}
+
+.page-head {
+  margin-bottom: 18px;
+}
+.page-head h1 {
+  font-size: 19px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+.page-head p {
+  margin-top: 3px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.section-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin: 18px 4px 8px;
+}
+
+.group {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.row:last-child {
+  border-bottom: none;
+}
+
+.row-info {
+  min-width: 0;
+}
+.row-title {
+  font-size: 13px;
+  font-weight: 500;
+}
+.row-desc {
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+.swatch-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+  max-width: 340px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+.chip:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+.chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.progress-wrap {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.progress-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 99px;
+  background: var(--sidebar);
+  overflow: hidden;
+}
+.progress-fill {
+  height: 100%;
+  border-radius: 99px;
+  background: linear-gradient(90deg, #0a84ff, #38bdf8);
+  transition: width 0.15s ease;
+}
+
+.action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.action-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 13px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+  box-shadow: var(--shadow-sm);
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+.action-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+.action-card:active {
+  transform: scale(0.985);
+}
+
+.hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="4"/><circle cx="12" cy="12" r="3.5"/></svg>
+      </div>
+      <div>
+        <div class="brand-title">TapSnap</div>
+        <div class="brand-sub">原生桌面影像工作台</div>
+      </div>
+    </div>
+
+    <button class="nav-item active" data-tab="0">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M9 3v18M3 9h18"/></svg>
+      常规与视觉
+    </button>
+    <button class="nav-item" data-tab="1">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M4 7V4h3M20 7V4h-3M4 17v3h3M20 17v3h-3M7 10h10M7 14h7"/></svg>
+      高精度 OCR
+    </button>
+    <button class="nav-item" data-tab="2">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor"/></svg>
+      长截图与录屏
+    </button>
+    <button class="nav-item" data-tab="3">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 2 4 5v6c0 5 3.4 9.7 8 11 4.6-1.3 8-6 8-11V5l-8-3Z"/></svg>
+      隐私与翻译
+    </button>
+    <button class="nav-item" data-tab="4">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+      快捷键与工具
+    </button>
+
+    <div class="sidebar-foot">TapSnap Native · Rust + WebView2</div>
+  </aside>
+
+  <main id="content" class="content"></main>
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+const send = (payload) => {
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage(JSON.stringify(payload));
+  }
+};
+
+let activeTab = 0;
+let data = null;
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 1600);
+}
+
+const BORDER_STYLES = [
+  ['经典蔚蓝', '#0a84ff'],
+  ['极光流动', 'linear-gradient(135deg,#22d3ee,#a855f7)'],
+  ['液态玻璃', '#e2e8f0'],
+  ['琥珀鎏金', '#f59e0b'],
+  ['翡翠青翠', '#22c55e'],
+  ['玫瑰绯红', '#f43f5e'],
+  ['高对比', '#eab308']
+];
+const GALLERY_THEMES = ['现代卡片', '扭绞麻绳', '徕卡伞绳', '双轨垂绳', '编织宽带', '暗房胶片', '日光白胶片'];
+const PIN_FRAMES = ['极简无框', '磨砂画框', '自适应溢光', '暗夜悬浮', '暖白相纸', '霓虹强调'];
+const TRANSLATE_STYLES = ['分块卡片', '语义胶囊', '聚光取词', '双语高亮', '灵动岛'];
+const CLICK_STYLES = ['双环水波','单环极简','光晕弥散','脉冲实心','十字准星','四角对焦','菱形星芒','放射射线','三圈涟漪','霓虹双色','圆角方框','虚线光圈','聚光微点','星形火花'];
+const SCROLL_STYLES = ['双折线箭头','流光单箭','三点轨迹','胶囊滚轮','极简方向条'];
+
+function toggleHtml(on, action) {
+  return `<button class="toggle ${on ? 'on' : ''}" data-action='${JSON.stringify(action)}'></button>`;
+}
+
+function render() {
+  if (!data) return;
+  const g = data.general || {};
+  const r = data.rec || {};
+  const ocr = data.ocr || {};
+  const root = document.getElementById('content');
+
+  if (activeTab === 0) {
+    const fmt = (g.SaveFormat || 'png').toLowerCase();
+    const borderIdx = Number(g.SelectionBorderStyle || 0) % BORDER_STYLES.length;
+    const pinIdx = Number(g.PinFrameStyle || 0) % PIN_FRAMES.length;
+    const galIdx = Number(g.GalleryTheme || 0) % GALLERY_THEMES.length;
+    root.innerHTML = `
+      <div class="page-head"><h1>常规与视觉</h1><p>定制截图保存格式、选区边框、贴图质感与侧边画廊样式</p></div>
+      <div class="section-title">基础偏好</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">默认保存格式</div><div class="row-desc">导出与自动保存截图时使用的图片编码</div></div>
+          <div class="segmented">
+            ${['png','jpg','webp','avif'].map(f => `<button class="${fmt===f?'active':''}" data-action='${JSON.stringify({type:'setGeneral',key:'SaveFormat',value:f})}'>${f.toUpperCase()}</button>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">截图时自动隐藏桌面图标</div><div class="row-desc">保持桌面清爽干净，截取完毕自动恢复</div></div>
+          ${toggleHtml(!!g.HideDesktopIcons, {type:'toggleGeneral',key:'HideDesktopIcons',def:false})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">选区实时显示尺寸胶囊</div><div class="row-desc">在框选左上角显示物理像素宽高</div></div>
+          ${toggleHtml(g.ShowSelectionSize !== false, {type:'toggleGeneral',key:'ShowSelectionSize',def:true})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">截屏完成自动写入剪贴板</div><div class="row-desc">按 Enter 确认后立即复制图片</div></div>
+          ${toggleHtml(g.CopyOnConfirm !== false, {type:'toggleGeneral',key:'CopyOnConfirm',def:true})}
+        </div>
+      </div>
+
+      <div class="section-title">视觉质感</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">选区边框风格</div><div class="row-desc">支持 7 套主题，极光流动带实时呼吸动效</div></div>
+          <div class="swatch-grid">
+            ${BORDER_STYLES.map(([name, col], i) => `<button class="chip ${borderIdx===i?'active':''}" data-action='${JSON.stringify({type:'setGeneral',key:'SelectionBorderStyle',value:i})}'><span class="dot" style="background:${col}"></span>${name}</button>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">贴图画框质感</div><div class="row-desc">支持贴图窗口右键实时切换</div></div>
+          <select class="select" data-select-general="PinFrameStyle">
+            ${PIN_FRAMES.map((n, i) => `<option value="${i}" ${pinIdx===i?'selected':''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">侧边画廊垂落材质</div><div class="row-desc">支持画廊面板右键实时切换</div></div>
+          <select class="select" data-select-general="GalleryTheme">
+            ${GALLERY_THEMES.map((n, i) => `<option value="${i}" ${galIdx===i?'selected':''}>${n}</option>`).join('')}
+          </select>
+        </div>
+      </div>`;
+  } else if (activeTab === 1) {
+    const eng = Number(r.OcrEngine || 0);
+    const lang = r.OcrLanguages || '';
+    const tier = r.OcrModelTier || 'mobile';
+    const prog = ocr.progress || {};
+    const pct = prog.total > 0 ? Math.min(100, Math.round(prog.downloaded / prog.total * 100)) : 35;
+    root.innerHTML = `
+      <div class="page-head"><h1>高精度 OCR 与离线模型</h1><p>本地离线 PP-OCRv5 引擎，无需联网、不依赖系统语言包</p></div>
+      <div class="section-title">离线引擎状态</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info">
+            <div class="row-title" style="display:flex;align-items:center;gap:8px">
+              PP-OCRv5 离线高精度引擎
+              <span class="badge ${ocr.installed ? 'badge-success' : 'badge-warning'}">${ocr.installed ? (ocr.hasServer ? 'Mobile + Server 已就绪' : 'Mobile 已就绪') : '未安装'}</span>
+            </div>
+            <div class="row-desc">${ocr.installed ? '已内置小图 2× 超分、透明底铺底、视觉行聚类与词级坐标输出' : '安装后离线识别精度大幅领先系统 OCR'}</div>
+            ${prog.active ? `<div class="progress-wrap"><div class="row-desc">${prog.label || '正在下载…'}</div><div class="progress-bar"><div class="progress-fill" style="width:${pct}%"></div></div></div>` : ''}
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0">
+            ${!ocr.installed ? `<button class="btn btn-primary btn-sm" ${prog.active?'disabled':''} data-action='{"type":"installOcr"}'>一键安装组件</button>` : ''}
+            ${ocr.installed && !ocr.hasServer ? `<button class="btn btn-sm" ${prog.active?'disabled':''} data-action='{"type":"installServer"}'>升级 Server 模型</button>` : ''}
+          </div>
+        </div>
+        ${ocr.installed ? `
+        <div class="row">
+          <div class="row-info"><div class="row-title">推理精度档位</div><div class="row-desc">Server 模型适合极小字号代码、复杂表格与深色界面</div></div>
+          <div class="segmented">
+            <button class="${tier!=='server'?'active':''}" data-action='{"type":"setRec","key":"OcrModelTier","value":"mobile"}'>标准 (Mobile)</button>
+            <button class="${tier==='server'?'active':''}" ${!ocr.hasServer?'disabled':''} data-action='{"type":"setRec","key":"OcrModelTier","value":"server"}'>极致 (Server)</button>
+          </div>
+        </div>` : ''}
+      </div>
+
+      <div class="section-title">识别行为</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">OCR 引擎优先级</div><div class="row-desc">自动模式优先使用离线 PP-OCRv5</div></div>
+          <div class="segmented">
+            ${['自动','高精度','系统 OCR','Tesseract'].map((n, i) => `<button class="${eng===i?'active':''}" data-action='${JSON.stringify({type:'setRec',key:'OcrEngine',value:i})}'>${n}</button>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">识别语种</div><div class="row-desc">默认自动支持中英混合识别</div></div>
+          <select class="select" data-select-rec="OcrLanguages">
+            ${[['','自动（中英混合）'],['zh-Hans','简体中文'],['zh-Hant','繁體中文'],['en-US','英语']].map(([v,n]) => `<option value="${v}" ${lang===v?'selected':''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">识别完成后自动复制文字</div><div class="row-desc">减少手动点击复制步骤</div></div>
+          ${toggleHtml(r.OcrAutoCopy !== false, {type:'toggleRec',key:'OcrAutoCopy',def:true})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">复制时将换行合并为空格</div><div class="row-desc">适合复制 PDF / 网页段落</div></div>
+          ${toggleHtml(!!r.OcrCollapseNewlines, {type:'toggleRec',key:'OcrCollapseNewlines',def:false})}
+        </div>
+      </div>`;
+  } else if (activeTab === 2) {
+    const overlap = Number(g.LongShotOverlap ?? 1);
+    const fps60 = Number(g.RecordFrameRate || 30) === 60;
+    const clickIdx = Number(g.RecordClickStyle || 0) % CLICK_STYLES.length;
+    const scrollIdx = Number(g.RecordScrollStyle || 0) % SCROLL_STYLES.length;
+    root.innerHTML = `
+      <div class="page-head"><h1>长截图与录屏演播室</h1><p>配置滚动长截图拼接策略与录屏帧率、点击/滚轮视觉动效</p></div>
+      <div class="section-title">滚动长截图</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">帧重叠匹配精度</div><div class="row-desc">严格模式适合高重复表格，宽松模式适合动态内容</div></div>
+          <div class="segmented">
+            ${['宽松','标准','严格'].map((n, i) => `<button class="${overlap===i?'active':''}" data-action='${JSON.stringify({type:'setGeneral',key:'LongShotOverlap',value:i})}'>${n}</button>`).join('')}
+          </div>
+        </div>
+      </div>
+
+      <div class="section-title">录屏与鼠标动效</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">高帧率录制 (60 FPS)</div><div class="row-desc">开启后画面更顺滑，导出文件稍大</div></div>
+          ${toggleHtml(fps60, {type:'setGeneral',key:'RecordFrameRate',value:fps60?30:60})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">录制时显示鼠标指针</div><div class="row-desc">教程演示推荐开启</div></div>
+          ${toggleHtml(g.RecordCursor !== false, {type:'toggleGeneral',key:'RecordCursor',def:true})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">鼠标点击动效预设</div><div class="row-desc">内置 14 套与 macOS 对齐的点击涟漪效果</div></div>
+          <select class="select" data-select-general="RecordClickStyle">
+            ${CLICK_STYLES.map((n, i) => `<option value="${i}" ${clickIdx===i?'selected':''}>${i+1}. ${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">滚轮指示动效预设</div><div class="row-desc">内置 5 套滚轮滚动方向提示</div></div>
+          <select class="select" data-select-general="RecordScrollStyle">
+            ${SCROLL_STYLES.map((n, i) => `<option value="${i}" ${scrollIdx===i?'selected':''}>${i+1}. ${n}</option>`).join('')}
+          </select>
+        </div>
+      </div>`;
+  } else if (activeTab === 3) {
+    const trIdx = Number(g.QuickTranslateStyle || 0) % TRANSLATE_STYLES.length;
+    root.innerHTML = `
+      <div class="page-head"><h1>隐私脱敏与截图翻译</h1><p>配置自动敏感信息扫描、脱敏规则与截图秒译样式</p></div>
+      <div class="section-title">隐私与安全</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">截图导出前自动扫描敏感信息</div><div class="row-desc">自动检测手机号、身份证、银行卡、密钥与内网 IP</div></div>
+          ${toggleHtml(!!r.ScanAutomatically, {type:'toggleRec',key:'ScanAutomatically',def:false})}
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">管理隐私脱敏规则与正则</div><div class="row-desc">自定义各类敏感字段的处理策略与 AI 补查</div></div>
+          <button class="btn btn-sm" data-action='{"type":"open","target":"privacy"}'>打开规则管理…</button>
+        </div>
+      </div>
+
+      <div class="section-title">截图翻译</div>
+      <div class="group">
+        <div class="row">
+          <div class="row-info"><div class="row-title">截图秒译浮卡风格</div><div class="row-desc">5 套毛玻璃浮卡视觉主题</div></div>
+          <select class="select" data-select-general="QuickTranslateStyle">
+            ${TRANSLATE_STYLES.map((n, i) => `<option value="${i}" ${trIdx===i?'selected':''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <div class="row-info"><div class="row-title">翻译服务与 API 密钥配置</div><div class="row-desc">配置 Google / DeepL / 百度 / DeepSeek / 通义千问 / Ollama</div></div>
+          <button class="btn btn-primary btn-sm" data-action='{"type":"open","target":"translation"}'>配置翻译引擎…</button>
+        </div>
+      </div>`;
+  } else {
+    root.innerHTML = `
+      <div class="page-head"><h1>快捷键与效率工具</h1><p>快速配置全局快捷键、截图工具栏按钮、截图预设与贴图分组</p></div>
+      <div class="action-grid">
+        <button class="action-card" data-action='{"type":"open","target":"shortcuts"}'>
+          <div><div class="row-title">全局快捷键</div><div class="row-desc">自定义截图、贴图、长截图、录屏、画廊等热键</div></div>
+          <span class="btn btn-sm">配置</span>
+        </button>
+        <button class="action-card" data-action='{"type":"open","target":"toolbar"}'>
+          <div><div class="row-title">框选工具栏布局</div><div class="row-desc">自定义底部矢量工具栏按钮与排序</div></div>
+          <span class="btn btn-sm">编辑</span>
+        </button>
+        <button class="action-card" data-action='{"type":"open","target":"presets"}'>
+          <div><div class="row-title">截图预设</div><div class="row-desc">固定区域、命名模板与快捷输出预设</div></div>
+          <span class="btn btn-sm">管理</span>
+        </button>
+        <button class="action-card" data-action='{"type":"open","target":"pinGroups"}'>
+          <div><div class="row-title">贴图分组</div><div class="row-desc">按项目归类、一键显隐桌面贴图集合</div></div>
+          <span class="btn btn-sm">管理</span>
+        </button>
+      </div>`;
+  }
+
+  root.querySelectorAll('[data-action]').forEach(el => {
+    el.addEventListener('click', () => {
+      const act = JSON.parse(el.dataset.action);
+      send(act);
+      if (act.type === 'setGeneral' || act.type === 'toggleGeneral' || act.type === 'setRec' || act.type === 'toggleRec') {
+        showToast('已保存设置');
+      }
+    });
+  });
+  root.querySelectorAll('[data-select-general]').forEach(el => {
+    el.addEventListener('change', () => {
+      send({ type: 'setGeneral', key: el.dataset.selectGeneral, value: Number(el.value) });
+      showToast('已保存设置');
+    });
+  });
+  root.querySelectorAll('[data-select-rec]').forEach(el => {
+    el.addEventListener('change', () => {
+      send({ type: 'setRec', key: el.dataset.selectRec, value: el.value });
+      showToast('已保存设置');
+    });
+  });
+}
+
+document.querySelectorAll('.nav-item').forEach(btn => {
+  btn.addEventListener('click', () => {
+    activeTab = Number(btn.dataset.tab);
+    document.querySelectorAll('.nav-item').forEach(b => b.classList.toggle('active', b === btn));
+    render();
+  });
+});
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') send({ type: 'close' });
+});
+
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener('message', (ev) => {
+    const msg = typeof ev.data === 'string' ? JSON.parse(ev.data) : ev.data;
+    if (msg.type === 'state') {
+      data = msg;
+      render();
+    }
+  });
+}
+</script>
+</body>
+</html>

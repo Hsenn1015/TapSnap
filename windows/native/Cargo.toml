@@ -29,6 +29,7 @@ ravif = { version = "0.13", default-features = false }
 rxing = { version = "=0.7.1", default-features = false }
 sha2 = "0.10"
 url = "2.5"
+webview2-com = "0.34"
 zeroize = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",

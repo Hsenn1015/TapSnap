@@ -46,6 +46,8 @@ mod ui_controls;
 mod ui_d2d;
 #[cfg(windows)]
 mod ui_theme;
+#[cfg(windows)]
+mod webview_host;
 
 #[cfg(windows)]
 fn main() {
