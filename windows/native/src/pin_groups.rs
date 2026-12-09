@@ -28,6 +28,159 @@ pub(super) fn names(data: &Value) -> Vec<String> {
     result
 }
 
+pub(super) fn list_json() -> Result<Value, String> {
+    let data = store::read()?;
+    let groups = names(&data);
+    let hidden: Vec<&str> = data["HiddenGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let open = data["Open"].as_array();
+    let list: Vec<Value> = groups
+        .into_iter()
+        .map(|name| {
+            let mut count = 0usize;
+            let mut click_through = 0usize;
+            if let Some(arr) = open {
+                for r in arr {
+                    if r["Group"].as_str() == Some(name.as_str()) {
+                        count += 1;
+                        if r["ClickThrough"] == true {
+                            click_through += 1;
+                        }
+                    }
+                }
+            }
+            json!({
+                "name": name,
+                "count": count,
+                "hidden": hidden.iter().any(|h| *h == name),
+                "clickThrough": click_through,
+            })
+        })
+        .collect();
+    Ok(Value::Array(list))
+}
+
+pub(super) fn add_group(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("请输入分组名称".into());
+    }
+    let mut data = store::read()?;
+    let mut groups = names(&data);
+    if groups.iter().any(|g| g == name) {
+        return Err("此分组名称已存在".into());
+    }
+    groups.push(name.to_owned());
+    data["Groups"] = json!(groups);
+    store::commit(&mut data)?;
+    refresh_visibility(&data);
+    Ok(())
+}
+
+pub(super) fn rename_group(old_name: &str, new_name: &str) -> Result<(), String> {
+    let new_name = new_name.trim();
+    if old_name == "默认" {
+        return Err("默认分组无法重命名".into());
+    }
+    if new_name.is_empty() {
+        return Err("请输入新的分组名称".into());
+    }
+    let mut data = store::read()?;
+    let mut groups = names(&data);
+    if groups.iter().any(|g| g == new_name) {
+        return Err("此分组名称已存在".into());
+    }
+    let mut hidden: Vec<String> = data["HiddenGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect();
+    if let Some(old) = groups.iter_mut().find(|g| g.as_str() == old_name) {
+        *old = new_name.to_owned();
+    }
+    for h in &mut hidden {
+        if h == old_name {
+            *h = new_name.to_owned();
+        }
+    }
+    reassign(&mut data, old_name, new_name);
+    data["Groups"] = json!(groups);
+    data["HiddenGroups"] = json!(hidden);
+    store::commit(&mut data)?;
+    refresh_visibility(&data);
+    Ok(())
+}
+
+pub(super) fn delete_group(group: &str) -> Result<(), String> {
+    if group == "默认" {
+        return Err("默认分组无法删除".into());
+    }
+    let mut data = store::read()?;
+    let mut groups = names(&data);
+    let mut hidden: Vec<String> = data["HiddenGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect();
+    groups.retain(|g| g != group);
+    hidden.retain(|g| g != group);
+    reassign(&mut data, group, "默认");
+    data["Groups"] = json!(groups);
+    data["HiddenGroups"] = json!(hidden);
+    store::commit(&mut data)?;
+    refresh_visibility(&data);
+    Ok(())
+}
+
+pub(super) fn toggle_group(group: &str) -> Result<(), String> {
+    let mut data = store::read()?;
+    let mut hidden: Vec<String> = data["HiddenGroups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect();
+    if hidden.iter().any(|g| g == group) {
+        hidden.retain(|g| g != group);
+    } else {
+        hidden.push(group.to_owned());
+    }
+    data["HiddenGroups"] = json!(hidden);
+    store::commit(&mut data)?;
+    refresh_visibility(&data);
+    Ok(())
+}
+
+pub(super) unsafe fn restore_interaction(group: &str) -> Result<(), String> {
+    let mut data = store::read()?;
+    let mut ids = Vec::new();
+    if let Some(arr) = data["Open"].as_array_mut() {
+        for row in arr {
+            if row["Group"] == group && row["ClickThrough"] == true {
+                row["ClickThrough"] = json!(false);
+                if let Some(id) = row["Id"].as_str() {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    store::commit(&mut data)?;
+    let windows = super::OPEN.with_borrow(Clone::clone);
+    for (id, pin) in windows {
+        if ids.contains(&id) {
+            let flags = GetWindowLongPtrW(pin, GWL_EXSTYLE);
+            SetWindowLongPtrW(pin, GWL_EXSTYLE, flags & !(WS_EX_TRANSPARENT as isize));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn move_pin(id: &str, group: &str) -> Result<(), String> {
     let mut data = store::read()?;
     if !names(&data).iter().any(|g| g == group) {

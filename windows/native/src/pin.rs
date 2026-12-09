@@ -31,6 +31,30 @@ pub fn groups(owner: HWND) -> Result<(), String> {
     group_editor::show(owner)
 }
 
+pub fn group_list_json() -> Result<Value, String> {
+    group_editor::list_json()
+}
+
+pub fn add_group(name: &str) -> Result<(), String> {
+    group_editor::add_group(name)
+}
+
+pub fn rename_group(old: &str, new: &str) -> Result<(), String> {
+    group_editor::rename_group(old, new)
+}
+
+pub fn delete_group(name: &str) -> Result<(), String> {
+    group_editor::delete_group(name)
+}
+
+pub fn toggle_group_visibility(name: &str) -> Result<(), String> {
+    group_editor::toggle_group(name)
+}
+
+pub unsafe fn restore_group_interaction(name: &str) -> Result<(), String> {
+    group_editor::restore_interaction(name)
+}
+
 const READ_IMAGE_TEXT: usize = 11;
 const WM_LIVE_TEXT_READY: u32 = WM_APP + 21;
 const TOAST_TIMER: usize = 2;

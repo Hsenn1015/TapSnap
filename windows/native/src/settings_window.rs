@@ -1,6 +1,11 @@
-use super::{floating, overlay, presets, privacy_options, report, shortcut_window, translation_options, wide};
+use super::{
+    floating, overlay, presets, privacy_options, report, shortcut_label, shortcut_window,
+    translation_options, wide, COMMANDS,
+};
 use crate::{
-    ocr, ocr_installer, pin, rapid, settings,
+    ocr, ocr_installer, pin,
+    privacy::{Mode as PrivacyMode, RULES as PRIVACY_RULES},
+    rapid, settings,
     ui_controls::{paint_d2d, Align, ButtonTone, UiCanvas},
     ui_theme::{style_window, Backdrop, CornerStyle},
 };
@@ -22,7 +27,10 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::GetDpiForWindow,
-        Input::KeyboardAndMouse::VK_ESCAPE,
+        Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_BACK, VK_DELETE, VK_ESCAPE, VK_F1,
+            VK_F24, VK_RETURN, VK_TAB,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -170,11 +178,30 @@ impl State {
 }
 
 pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
+    show_tab(owner, 0)
+}
+
+pub(super) unsafe fn show_tab(owner: HWND, tab: usize) -> Result<(), String> {
     let class = wide(CLASS);
     let existing = FindWindowW(class.as_ptr(), ptr::null());
     if !existing.is_null() {
         ShowWindow(existing, SW_RESTORE);
         SetForegroundWindow(existing);
+        if crate::webview_host::has_host(existing) {
+            push_web_state(existing);
+            crate::webview_host::post_json(
+                existing,
+                &json!({ "type": "selectTab", "tab": tab.min(6) }),
+            );
+        } else {
+            let raw = GetWindowLongPtrW(existing, GWLP_USERDATA) as *const RefCell<State>;
+            if !raw.is_null() {
+                if let Ok(mut s) = (*raw).try_borrow_mut() {
+                    s.tab = tab.min(TABS.len() - 1);
+                }
+                InvalidateRect(existing, ptr::null(), 0);
+            }
+        }
         return Ok(());
     }
     let module = GetModuleHandleW(ptr::null());
@@ -191,7 +218,7 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
     }
     let mut state = State {
         owner,
-        tab: 0,
+        tab: tab.min(TABS.len() - 1),
         hover_x: -1.0,
         hover_y: -1.0,
         hits: Vec::new(),
@@ -207,8 +234,8 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        820,
-        590,
+        920,
+        650,
         ptr::null_mut(),
         ptr::null_mut(),
         module,
@@ -226,14 +253,14 @@ pub(super) unsafe fn show(owner: HWND) -> Result<(), String> {
         return Err("无法初始化设置中心".into());
     }
     style_window(hwnd, CornerStyle::Round, Backdrop::None);
-    attach_webview(hwnd);
+    attach_webview(hwnd, tab.min(6));
     SetTimer(hwnd, PROGRESS_TIMER, 150, None);
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
     Ok(())
 }
 
-unsafe fn attach_webview(hwnd: HWND) {
+unsafe fn attach_webview(hwnd: HWND, initial_tab: usize) {
     let theme = if crate::ui_theme::is_dark_mode() {
         "dark"
     } else {
@@ -248,6 +275,12 @@ unsafe fn attach_webview(hwnd: HWND) {
         Box::new(|win, raw| handle_web_message(win, raw)),
     ) {
         push_web_state(hwnd);
+        if initial_tab > 0 {
+            crate::webview_host::post_json(
+                hwnd,
+                &json!({ "type": "selectTab", "tab": initial_tab }),
+            );
+        }
     }
 }
 
@@ -258,6 +291,72 @@ unsafe fn push_web_state(hwnd: HWND) {
     let general = floating::config().unwrap_or_else(|_| json!({}));
     let rec = ocr::preferences().unwrap_or_else(|_| json!({}));
     let prog = ocr_installer::current_progress();
+    let tr = crate::translation::read_options().unwrap_or(crate::translation::TranslationOptions {
+        provider: "Google".into(),
+        endpoint: String::new(),
+        model: String::new(),
+        target: "zh-Hans".into(),
+        app_id: String::new(),
+        region: String::new(),
+    });
+
+    let builtin_rules: Vec<Value> = PRIVACY_RULES
+        .iter()
+        .map(|(kind, label, _)| {
+            json!({
+                "key": format!("{kind:?}"),
+                "label": label,
+                "mode": kind.mode(&rec) as usize,
+            })
+        })
+        .collect();
+    let custom_rules: Vec<Value> = rec["CustomRules"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            json!({
+                "name": r["Name"].as_str().unwrap_or(""),
+                "pattern": r["Pattern"].as_str().unwrap_or(""),
+                "mode": PrivacyMode::read(&r["Mode"], PrivacyMode::Automatic) as usize,
+            })
+        })
+        .collect();
+
+    let global_shortcuts: Vec<Value> = COMMANDS
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            let (m, k) = settings::shortcut(cmd.key, cmd.default);
+            json!({
+                "index": i,
+                "key": cmd.key,
+                "label": cmd.label,
+                "display": shortcut_label(m, k),
+                "defaultDisplay": shortcut_label(cmd.default.0, cmd.default.1),
+                "mods": m,
+                "vk": k,
+            })
+        })
+        .collect();
+    let local_shortcuts: Vec<Value> = overlay::selection_commands::operations()
+        .enumerate()
+        .map(|(i, op)| {
+            let (m, k) = op.binding(&general).unwrap_or((0, 0));
+            json!({
+                "index": i,
+                "title": op.title,
+                "display": shortcut_label(m, k),
+                "defaultDisplay": shortcut_label(op.default.0, op.default.1),
+                "mods": m,
+                "vk": k,
+            })
+        })
+        .collect();
+
+    let preset_list = presets::list().unwrap_or_default();
+    let pin_groups = pin::group_list_json().unwrap_or_else(|_| json!([]));
+
     crate::webview_host::post_json(
         hwnd,
         &json!({
@@ -273,9 +372,109 @@ unsafe fn push_web_state(hwnd: HWND) {
                     "downloaded": prog.downloaded,
                     "total": prog.total.unwrap_or(0),
                 }
-            }
+            },
+            "translation": {
+                "provider": tr.provider,
+                "endpoint": tr.endpoint,
+                "model": tr.model,
+                "target": tr.target,
+                "appId": tr.app_id,
+                "region": tr.region,
+            },
+            "privacy": {
+                "builtinRules": builtin_rules,
+                "internalDomains": rec["InternalDomains"].as_str().unwrap_or(""),
+                "customRules": custom_rules,
+                "aiEndpoint": rec["AiEndpoint"].as_str().unwrap_or(""),
+                "aiModel": rec["AiModel"].as_str().unwrap_or(""),
+            },
+            "shortcuts": {
+                "global": global_shortcuts,
+                "local": local_shortcuts,
+            },
+            "presets": preset_list,
+            "pinGroups": pin_groups,
         }),
     );
+}
+
+unsafe fn bind_shortcut_from_web(
+    tray: HWND,
+    is_global: bool,
+    index: usize,
+    mods: u32,
+    vk: u32,
+) -> Result<String, String> {
+    let config = floating::config().map_err(|e| e.to_string())?;
+    let total_index = if is_global {
+        if index >= COMMANDS.len() {
+            return Err("无效的全局快捷键索引。".into());
+        }
+        index
+    } else {
+        if overlay::selection_commands::operations().nth(index).is_none() {
+            return Err("无效的操作快捷键索引。".into());
+        }
+        COMMANDS.len() + index
+    };
+    if !is_global && mods == 0 && (vk == u32::from(VK_BACK) || vk == u32::from(VK_DELETE)) {
+        if let Some(op) = overlay::selection_commands::operations().nth(index) {
+            op.save((0, 0))?;
+            return Ok("已清除该操作快捷键".into());
+        }
+    }
+    if !is_global && mods == 0 && (vk == u32::from(VK_RETURN) || vk == u32::from(VK_TAB)) {
+        return Err("回车和 Tab 用于确认和切换焦点，请换一个键位。".into());
+    }
+    if is_global && vk != 0 && mods == 0 && !(u32::from(VK_F1)..=u32::from(VK_F24)).contains(&vk) {
+        return Err("全局快捷键请搭配 Ctrl / Alt / Shift / Win，或单独使用 F1–F24。".into());
+    }
+    if vk != 0
+        && (COMMANDS
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != total_index && settings::shortcut(c.key, c.default) == (mods, vk))
+            || overlay::selection_commands::operations()
+                .enumerate()
+                .any(|(i, o)| COMMANDS.len() + i != total_index && o.binding(&config) == Some((mods, vk))))
+    {
+        return Err("此快捷键已由 TapSnap 的其他功能使用。".into());
+    }
+    if !is_global {
+        let op = overlay::selection_commands::operations()
+            .nth(index)
+            .ok_or("无效的操作快捷键。")?;
+        op.save((mods, vk))?;
+        return Ok(if vk == 0 {
+            "已清除快捷键".into()
+        } else {
+            format!("已更新为 {}", shortcut_label(mods, vk))
+        });
+    }
+    let command = &COMMANDS[index];
+    let original = settings::shortcut(command.key, command.default);
+    if original == (mods, vk) {
+        return Ok(format!("当前已为 {}", shortcut_label(mods, vk)));
+    }
+    let id = (index + 1) as i32;
+    UnregisterHotKey(tray, id);
+    let result = if vk != 0 && RegisterHotKey(tray, id, mods | MOD_NOREPEAT, vk) == 0 {
+        Err("Windows 无法注册此快捷键（可能已被其他软件占用），请换一个组合。".to_string())
+    } else {
+        settings::set_shortcut(command.key, mods, vk)
+    };
+    if let Err(error) = result {
+        UnregisterHotKey(tray, id);
+        if original.1 != 0 {
+            RegisterHotKey(tray, id, original.0 | MOD_NOREPEAT, original.1);
+        }
+        return Err(error);
+    }
+    Ok(if vk == 0 {
+        format!("已清除「{}」快捷键", command.label)
+    } else {
+        format!("「{}」已绑定为 {}", command.label, shortcut_label(mods, vk))
+    })
 }
 
 unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
@@ -290,6 +489,7 @@ unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
             (*ptr).try_borrow().map(|s| s.owner).unwrap_or(hwnd)
         }
     };
+    let mut toast_msg: Option<String> = None;
     let res: Result<(), String> = match msg["type"].as_str().unwrap_or("") {
         "close" => {
             DestroyWindow(hwnd);
@@ -343,6 +543,259 @@ unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
         }
         "installOcr" => ocr_installer::install_component_async(hwnd),
         "installServer" => ocr_installer::install_server_models_async(hwnd),
+        "loadTranslationProvider" => {
+            let provider = msg["provider"].as_str().unwrap_or("Google");
+            match crate::translation::read_provider_options(provider) {
+                Ok(p) => {
+                    crate::webview_host::post_json(
+                        hwnd,
+                        &json!({
+                            "type": "translationProvider",
+                            "provider": p.provider,
+                            "endpoint": p.endpoint,
+                            "model": p.model,
+                            "appId": p.app_id,
+                            "region": p.region,
+                        }),
+                    );
+                    return;
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "saveTranslation" => {
+            let opts = crate::translation::TranslationOptions {
+                provider: msg["provider"].as_str().unwrap_or("Google").to_owned(),
+                endpoint: msg["endpoint"].as_str().unwrap_or("").to_owned(),
+                model: msg["model"].as_str().unwrap_or("").to_owned(),
+                target: msg["target"].as_str().unwrap_or("zh-Hans").to_owned(),
+                app_id: msg["appId"].as_str().unwrap_or("").to_owned(),
+                region: msg["region"].as_str().unwrap_or("").to_owned(),
+            };
+            let key = zeroize::Zeroizing::new(msg["key"].as_str().unwrap_or("").to_owned());
+            let r = crate::translation::save_options(
+                &opts,
+                (!key.is_empty()).then_some(key.as_str()),
+            );
+            if r.is_ok() {
+                toast_msg = Some("翻译引擎配置已保存".into());
+            }
+            r
+        }
+        "setPrivacyMode" => {
+            let kind = msg["kind"].as_str().unwrap_or("");
+            let mode = msg["mode"].as_u64().unwrap_or(0).min(2);
+            if kind.is_empty() {
+                Ok(())
+            } else {
+                update_recognition(|cfg| {
+                    if !cfg["Modes"].is_object() {
+                        cfg["Modes"] = json!({});
+                    }
+                    cfg["Modes"][kind] = json!(mode);
+                })
+            }
+        }
+        "saveInternalDomains" => {
+            let domains = msg["domains"].as_str().unwrap_or("").to_owned();
+            let r = update_recognition(|cfg| {
+                cfg["InternalDomains"] = json!(domains);
+            });
+            if r.is_ok() {
+                toast_msg = Some("内部域名列表已保存".into());
+            }
+            r
+        }
+        "saveCustomRule" => {
+            let name = msg["name"].as_str().unwrap_or("").trim().to_owned();
+            let pattern = msg["pattern"].as_str().unwrap_or("").to_owned();
+            let mode = msg["mode"].as_u64().unwrap_or(0).min(2);
+            let index = msg["index"].as_u64().map(|n| n as usize);
+            if name.is_empty() || pattern.is_empty() {
+                Err("请输入规则名称和正则表达式。".into())
+            } else {
+                let mut cfg = ocr::preferences().unwrap_or_else(|_| json!({}));
+                if !cfg.is_object() {
+                    cfg = json!({});
+                }
+                if !cfg["CustomRules"].is_array() {
+                    cfg["CustomRules"] = json!([]);
+                }
+                if let Some(arr) = cfg["CustomRules"].as_array_mut() {
+                    let rule = json!({ "Name": name, "Pattern": pattern, "Mode": mode });
+                    if let Some(i) = index.filter(|&i| i < arr.len()) {
+                        arr[i] = rule;
+                    } else {
+                        arr.push(rule);
+                    }
+                }
+                let r = crate::privacy::validate_custom(&cfg).and_then(|_| {
+                    let path = settings::directory()
+                        .map_err(|e| e.to_string())?
+                        .join("recognition.json");
+                    settings::write_json(&path, &cfg).map_err(|e| e.to_string())
+                });
+                if r.is_ok() {
+                    toast_msg = Some("自定义脱敏规则已保存".into());
+                }
+                r
+            }
+        }
+        "deleteCustomRule" => {
+            let index = msg["index"].as_u64().map(|n| n as usize);
+            if let Some(i) = index {
+                let r = update_recognition(|cfg| {
+                    if let Some(arr) = cfg["CustomRules"].as_array_mut() {
+                        if i < arr.len() {
+                            arr.remove(i);
+                        }
+                    }
+                });
+                if r.is_ok() {
+                    toast_msg = Some("已删除自定义规则".into());
+                }
+                r
+            } else {
+                Ok(())
+            }
+        }
+        "savePrivacyAi" => {
+            let endpoint = msg["endpoint"].as_str().unwrap_or("");
+            let model = msg["model"].as_str().unwrap_or("");
+            let clear = msg["clearKey"].as_bool().unwrap_or(false);
+            let key = zeroize::Zeroizing::new(msg["key"].as_str().unwrap_or("").to_owned());
+            let r = crate::privacy::ai::configure(
+                endpoint,
+                model,
+                if !clear && !key.is_empty() {
+                    Some(key.as_str())
+                } else {
+                    None
+                },
+                clear,
+            );
+            if r.is_ok() {
+                toast_msg = Some(if clear {
+                    "已移除 AI 补查密钥".into()
+                } else {
+                    "AI 隐私补查配置已保存".into()
+                });
+            }
+            r
+        }
+        "bindShortcut" => {
+            let is_global = msg["isGlobal"].as_bool().unwrap_or(true);
+            let index = msg["index"].as_u64().unwrap_or(0) as usize;
+            let mods = msg["mods"].as_u64().unwrap_or(0) as u32;
+            let vk = msg["vk"].as_u64().unwrap_or(0) as u32;
+            match bind_shortcut_from_web(owner, is_global, index, mods, vk) {
+                Ok(m) => {
+                    toast_msg = Some(m);
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "restoreShortcut" => {
+            let is_global = msg["isGlobal"].as_bool().unwrap_or(true);
+            let index = msg["index"].as_u64().unwrap_or(0) as usize;
+            let default = if is_global {
+                COMMANDS.get(index).map(|c| c.default)
+            } else {
+                overlay::selection_commands::operations()
+                    .nth(index)
+                    .map(|o| o.default)
+            };
+            if let Some((mods, vk)) = default {
+                match bind_shortcut_from_web(owner, is_global, index, mods, vk) {
+                    Ok(m) => {
+                        toast_msg = Some(m);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(())
+            }
+        }
+        "savePreset" => {
+            let index = msg["index"].as_u64().map(|n| n as usize);
+            let r = presets::save_entry(index, &msg["preset"]).map(|_| ());
+            if r.is_ok() {
+                toast_msg = Some("截图预设已保存".into());
+            }
+            r
+        }
+        "deletePreset" => {
+            if let Some(i) = msg["index"].as_u64().map(|n| n as usize) {
+                let r = presets::delete_entry(i);
+                if r.is_ok() {
+                    toast_msg = Some("已删除截图预设".into());
+                }
+                r
+            } else {
+                Ok(())
+            }
+        }
+        "usePreset" => {
+            if let Some(i) = msg["index"].as_u64().map(|n| n as usize) {
+                let preset_res = presets::list().and_then(|rows| {
+                    rows.get(i)
+                        .ok_or_else(|| "未找到该预设。".to_string())
+                        .and_then(presets::from_value)
+                });
+                match preset_res {
+                    Ok(preset) => {
+                        DestroyWindow(hwnd);
+                        if let Err(e) = overlay::open_preset(preset) {
+                            report(owner, &e);
+                        }
+                        return;
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(())
+            }
+        }
+        "addPinGroup" => {
+            let r = pin::add_group(msg["name"].as_str().unwrap_or(""));
+            if r.is_ok() {
+                toast_msg = Some("已新建贴图分组".into());
+            }
+            r
+        }
+        "renamePinGroup" => {
+            let r = pin::rename_group(
+                msg["oldName"].as_str().unwrap_or(""),
+                msg["newName"].as_str().unwrap_or(""),
+            );
+            if r.is_ok() {
+                toast_msg = Some("已重命名贴图分组".into());
+            }
+            r
+        }
+        "deletePinGroup" => {
+            let r = pin::delete_group(msg["name"].as_str().unwrap_or(""));
+            if r.is_ok() {
+                toast_msg = Some("已删除分组（贴图已归入默认分组）".into());
+            }
+            r
+        }
+        "togglePinGroup" => {
+            let r = pin::toggle_group_visibility(msg["name"].as_str().unwrap_or(""));
+            if r.is_ok() {
+                toast_msg = Some("已切换分组显示状态".into());
+            }
+            r
+        }
+        "restorePinGroupInteraction" => {
+            let r = pin::restore_group_interaction(msg["name"].as_str().unwrap_or(""));
+            if r.is_ok() {
+                toast_msg = Some("已恢复该分组内贴图的鼠标操作".into());
+            }
+            r
+        }
         "open" => match msg["target"].as_str().unwrap_or("") {
             "shortcuts" => {
                 shortcut_window::show(owner);
@@ -358,7 +811,15 @@ unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
         _ => Ok(()),
     };
     if let Err(err) = res {
-        report(hwnd, &err);
+        crate::webview_host::post_json(
+            hwnd,
+            &json!({ "type": "toast", "message": err, "error": true }),
+        );
+    } else if let Some(ok_msg) = toast_msg {
+        crate::webview_host::post_json(
+            hwnd,
+            &json!({ "type": "toast", "message": ok_msg, "error": false }),
+        );
     }
     push_web_state(hwnd);
 }

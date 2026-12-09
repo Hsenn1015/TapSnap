@@ -21,12 +21,17 @@ const EDIT: usize = 48;
 const REMOVE: usize = 49;
 const CLEAR: usize = 50;
 const GALLERY: usize = 51;
+const OCR: usize = 52;
 const UPDATED: u32 = WM_APP + 62;
 
 struct Row {
     id: String,
     label: String,
     image: Option<String>,
+    pinned: bool,
+    date: String,
+    dims: String,
+    snippet: String,
 }
 struct View {
     folder: PathBuf,
@@ -36,6 +41,8 @@ struct View {
     rows: RefCell<Vec<Row>>,
     preview: RefCell<Option<Rc<Frame>>>,
     miniatures: RefCell<HashMap<String, Rc<Frame>>>,
+    thumb_b64: RefCell<HashMap<String, String>>,
+    syncing: Cell<bool>,
     zoom: Cell<f64>,
     pan: Cell<(f64, f64)>,
     drag: Cell<Option<(POINT, (f64, f64))>>,
@@ -98,11 +105,13 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
         rows: RefCell::new(Vec::new()),
         preview: RefCell::new(None),
         miniatures: RefCell::new(HashMap::new()),
+        thumb_b64: RefCell::new(HashMap::new()),
+        syncing: Cell::new(false),
         zoom: Cell::new(1.0),
         pan: Cell::new((0.0, 0.0)),
         drag: Cell::new(None),
     });
-    let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 790, 515);
+    let (mut x, mut y, mut width, mut height) = (CW_USEDEFAULT, CW_USEDEFAULT, 940, 620);
     if gallery {
         let mut cursor: POINT = zeroed();
         GetCursorPos(&mut cursor);
@@ -234,9 +243,179 @@ pub(super) unsafe fn open(owner: HWND, gallery: bool) -> Result<(), String> {
         return Err(e);
     }
     crate::ui_theme::modernize_dialog(hwnd);
+    if !gallery {
+        attach_webview(hwnd, &view);
+    }
     ShowWindow(hwnd, SW_SHOW);
     SetForegroundWindow(hwnd);
-    SetFocus(GetDlgItem(hwnd, if gallery { LIST } else { QUERY } as i32));
+    if !crate::webview_host::has_host(hwnd) {
+        SetFocus(GetDlgItem(hwnd, if gallery { LIST } else { QUERY } as i32));
+    }
+    Ok(())
+}
+
+unsafe fn attach_webview(hwnd: HWND, view: &View) {
+    let theme = if crate::ui_theme::is_dark_mode() {
+        "dark"
+    } else {
+        "light"
+    };
+    let html = include_str!("ui_web/history.html")
+        .replace("__THEME__", theme)
+        .replace("__THEME_CSS__", include_str!("ui_web/theme.css"));
+    if crate::webview_host::attach(
+        hwnd,
+        html,
+        Box::new(|win, raw| handle_web_message(win, raw)),
+    ) {
+        // Hide legacy Win32 child controls while keeping them alive & synced for
+        // automation compatibility (GetDlgItem / WM_CHAR / LB_GETCOUNT / WM_COMMAND).
+        for id in [QUERY, FILTER, LIST, TEXT, COPY, PIN, TOGGLE, EDIT, REMOVE, CLEAR, GALLERY] {
+            let child = GetDlgItem(hwnd, id as i32);
+            if !child.is_null() {
+                ShowWindow(child, SW_HIDE);
+            }
+        }
+        push_web_list(hwnd, view, "", 0);
+        let _ = preview(hwnd, view);
+    }
+}
+
+fn encode_data_url_png(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )
+}
+
+fn thumbnail_data_url(view: &View, filename: &str) -> Option<String> {
+    if let Some(cached) = view.thumb_b64.borrow().get(filename) {
+        return Some(cached.clone());
+    }
+    let path = view.folder.join(filename);
+    let thumb = crate::capture::thumbnail(&path, 160).ok()?;
+    let png = crate::capture::encode_png(&thumb).ok()?;
+    let url = encode_data_url_png(&png);
+    view.thumb_b64
+        .borrow_mut()
+        .insert(filename.to_owned(), url.clone());
+    Some(url)
+}
+
+fn preview_data_url(folder: &Path, filename: &str) -> Option<String> {
+    let path = folder.join(filename);
+    if let Ok(bytes) = fs::read(&path) {
+        if bytes.len() >= 24 && bytes.len() <= 6 * 1024 * 1024 && &bytes[..8] == b"\x89PNG\r\n\x1a\n" {
+            return Some(encode_data_url_png(&bytes));
+        }
+    }
+    let frame = crate::capture::thumbnail(&path, 1600).ok()?;
+    let png = crate::capture::encode_png(&frame).ok()?;
+    Some(encode_data_url_png(&png))
+}
+
+unsafe fn push_web_list(hwnd: HWND, view: &View, query: &str, filter: isize) {
+    if !crate::webview_host::has_host(hwnd) {
+        return;
+    }
+    let selected_id = selected(hwnd, view);
+    let items: Vec<Value> = view
+        .rows
+        .borrow()
+        .iter()
+        .map(|r| {
+            let thumb = r
+                .image
+                .as_deref()
+                .and_then(|name| thumbnail_data_url(view, name));
+            json!({
+                "id": r.id,
+                "isImage": r.image.is_some(),
+                "pinned": r.pinned,
+                "date": r.date,
+                "dims": r.dims,
+                "snippet": r.snippet,
+                "thumb": thumb,
+            })
+        })
+        .collect();
+    crate::webview_host::post_json(
+        hwnd,
+        &json!({
+            "type": "list",
+            "items": items,
+            "selectedId": selected_id,
+            "query": query,
+            "filter": filter,
+        }),
+    );
+}
+
+unsafe fn handle_web_message(hwnd: HWND, raw: &str) {
+    let Ok(msg) = serde_json::from_str::<Value>(raw) else {
+        return;
+    };
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const View;
+    if ptr.is_null() {
+        return;
+    }
+    Rc::increment_strong_count(ptr);
+    let view = Rc::from_raw(ptr);
+    let res: Result<(), String> = match msg["type"].as_str().unwrap_or("") {
+        "close" => {
+            DestroyWindow(hwnd);
+            return;
+        }
+        "search" => {
+            let q = msg["query"].as_str().unwrap_or("");
+            let f = msg["filter"].as_i64().unwrap_or(0).clamp(0, 3) as usize;
+            view.syncing.set(true);
+            SetWindowTextW(GetDlgItem(hwnd, QUERY as i32), wide(q).as_ptr());
+            SendDlgItemMessageW(hwnd, FILTER as i32, CB_SETCURSEL, f, 0);
+            view.syncing.set(false);
+            refresh(hwnd, &view)
+        }
+        "select" => {
+            if let Some(id) = msg["id"].as_str() {
+                let idx = view.rows.borrow().iter().position(|r| r.id == id);
+                if let Some(i) = idx {
+                    SendDlgItemMessageW(hwnd, LIST as i32, LB_SETCURSEL, i, 0);
+                }
+            }
+            preview(hwnd, &view)
+        }
+        "action" => {
+            if let Some(id) = msg["id"].as_str() {
+                let idx = view.rows.borrow().iter().position(|r| r.id == id);
+                if let Some(i) = idx {
+                    SendDlgItemMessageW(hwnd, LIST as i32, LB_SETCURSEL, i, 0);
+                }
+            }
+            match msg["cmd"].as_str().unwrap_or("") {
+                "copy" => action(hwnd, &view, COPY),
+                "pin" => action(hwnd, &view, PIN),
+                "toggle" => action(hwnd, &view, TOGGLE),
+                "edit" => action(hwnd, &view, EDIT),
+                "ocr" => action(hwnd, &view, OCR),
+                "remove" => action(hwnd, &view, REMOVE),
+                "gallery" => action(hwnd, &view, GALLERY),
+                "clear" => clear_unpinned(&view),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    };
+    if let Err(e) = res {
+        report(hwnd, &e);
+    }
+}
+
+unsafe fn clear_unpinned(view: &View) -> Result<(), String> {
+    let rows = load(&view.folder).map_err(|e| e.to_string())?;
+    let (kept, removed): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r["Pinned"] == true);
+    persist(&view.folder, kept, &removed).map_err(|e| e.to_string())?;
+    notify();
     Ok(())
 }
 
@@ -320,15 +499,20 @@ unsafe fn refresh(hwnd: HWND, view: &View) -> Result<(), String> {
             continue;
         }
         let date = row["Date"].as_str().unwrap_or("");
+        let clean_date = date.split('.').next().unwrap_or(date).replace('T', " ");
         let text = row["Text"].as_str().unwrap_or("");
-        let label = if let Some(name) = image.as_deref() {
-            let dim = dimensions(&view.folder.join(name))
-                .map(|(w, h)| format!("{w}×{h}"))
-                .unwrap_or_default();
-            format!(
-                "图片 {dim}  {}",
-                date.split('.').next().unwrap_or(date).replace('T', " ")
-            )
+        let dims = image
+            .as_deref()
+            .and_then(|name| dimensions(&view.folder.join(name)))
+            .map(|(w, h)| format!("{w}×{h}"))
+            .unwrap_or_default();
+        let snippet: String = text
+            .chars()
+            .take(140)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let label = if image.is_some() {
+            format!("图片 {dims}  {clean_date}")
         } else {
             text.chars()
                 .take(90)
@@ -342,10 +526,15 @@ unsafe fn refresh(hwnd: HWND, view: &View) -> Result<(), String> {
         {
             continue;
         }
+        let pinned = row["Pinned"] == true;
         rows.push(Row {
             id: row["Id"].as_str().unwrap().to_owned(),
-            label: format!("{}{}", if row["Pinned"] == true { "★ " } else { "" }, label),
+            label: format!("{}{}", if pinned { "★ " } else { "" }, label),
             image,
+            pinned,
+            date: clean_date,
+            dims,
+            snippet,
         });
         if view.gallery && rows.len() >= view.limit {
             break;
@@ -359,6 +548,9 @@ unsafe fn refresh(hwnd: HWND, view: &View) -> Result<(), String> {
     view.miniatures
         .borrow_mut()
         .retain(|key, _| rows.iter().any(|r| r.image.as_ref() == Some(key)));
+    view.thumb_b64
+        .borrow_mut()
+        .retain(|key, _| rows.iter().any(|r| r.image.as_ref() == Some(key)));
     *view.rows.borrow_mut() = rows;
     let list = GetDlgItem(hwnd, LIST as i32);
     SendMessageW(list, WM_SETREDRAW, 0, 0);
@@ -369,6 +561,10 @@ unsafe fn refresh(hwnd: HWND, view: &View) -> Result<(), String> {
     SendMessageW(list, LB_SETCURSEL, index, 0);
     SendMessageW(list, WM_SETREDRAW, 1, 0);
     InvalidateRect(list, null(), 1);
+    if !view.gallery && crate::webview_host::has_host(hwnd) {
+        let raw_query = String::from_utf16_lossy(&buf[..got]);
+        push_web_list(hwnd, view, &raw_query, filter);
+    }
     preview(hwnd, view)?;
     Ok(())
 }
@@ -385,6 +581,33 @@ unsafe fn preview(hwnd: HWND, view: &View) -> Result<(), String> {
     }
     EnableWindow(GetDlgItem(hwnd, EDIT as i32), image.is_some() as i32);
     if view.gallery {
+        return Ok(());
+    }
+    if crate::webview_host::has_host(hwnd) {
+        if let Some(ref e) = entry {
+            let date = e["Date"].as_str().unwrap_or("");
+            let clean_date = date.split('.').next().unwrap_or(date).replace('T', " ");
+            let dims = image
+                .and_then(|name| dimensions(&view.folder.join(name)))
+                .map(|(w, h)| format!("{w}×{h}"))
+                .unwrap_or_default();
+            let image_url = image.and_then(|name| preview_data_url(&view.folder, name));
+            crate::webview_host::post_json(
+                hwnd,
+                &json!({
+                    "type": "preview",
+                    "id": e["Id"].as_str().unwrap_or(""),
+                    "isImage": image.is_some(),
+                    "pinned": e["Pinned"] == true,
+                    "date": clean_date,
+                    "dims": dims,
+                    "text": e["Text"].as_str().unwrap_or(""),
+                    "imageDataUrl": image_url,
+                }),
+            );
+        } else {
+            crate::webview_host::post_json(hwnd, &json!({ "type": "preview", "id": null }));
+        }
         return Ok(());
     }
     let text = GetDlgItem(hwnd, TEXT as i32);
@@ -467,6 +690,11 @@ unsafe fn action(hwnd: HWND, view: &View, cmd: usize) -> Result<(), String> {
         EDIT => {
             if let Some(name) = image_name(row) {
                 crate::desktop::edit_image(read_image(&view.folder.join(name))?)?;
+            }
+        }
+        OCR => {
+            if let Some(name) = image_name(row) {
+                crate::desktop::read_image_text(read_image(&view.folder.join(name))?)?;
             }
         }
         TOGGLE => {
@@ -631,6 +859,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     }
     if msg == WM_NCDESTROY {
+        crate::webview_host::detach(hwnd);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         drop(Rc::from_raw(raw));
         return DefWindowProcW(hwnd, msg, w, l);
@@ -704,15 +933,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return 0;
         }
         WM_SIZE => {
-            layout(hwnd, &view);
+            if crate::webview_host::has_host(hwnd) {
+                crate::webview_host::resize(hwnd);
+            } else {
+                layout(hwnd, &view);
+            }
             Ok(())
         }
         UPDATED => refresh(hwnd, &view),
         WM_COMMAND => {
             let cmd = w & 0xffff;
             let notification = w >> 16;
-            if (cmd == QUERY && notification == EN_CHANGE as usize)
-                || (cmd == FILTER && notification == CBN_SELCHANGE as usize)
+            if ((cmd == QUERY && notification == EN_CHANGE as usize)
+                || (cmd == FILTER && notification == CBN_SELCHANGE as usize))
+                && !view.syncing.get()
             {
                 // Read standard controls once their synchronous change notifications have returned.
                 PostMessageW(hwnd, UPDATED, 0, 0);
@@ -805,9 +1039,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut ps);
-            if let Some(frame) = view.preview.borrow().as_deref() {
-                let r = preview_rect(hwnd);
-                draw_zoomed(hwnd, dc, frame, r, &view);
+            if !crate::webview_host::has_host(hwnd) {
+                if let Some(frame) = view.preview.borrow().as_deref() {
+                    let r = preview_rect(hwnd);
+                    draw_zoomed(hwnd, dc, frame, r, &view);
+                }
             }
             EndPaint(hwnd, &ps);
             Ok(())
@@ -1135,6 +1371,9 @@ pub(crate) unsafe fn intercept(msg: &MSG) -> bool {
         String::from_utf16_lossy(&name[..n]).as_str(),
         "TapSnap.Rust.History" | "TapSnap.Rust.Gallery"
     ) {
+        return false;
+    }
+    if crate::webview_host::has_host(hwnd) {
         return false;
     }
     let vk = msg.wParam;

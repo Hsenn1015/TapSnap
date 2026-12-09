@@ -47,7 +47,7 @@ pub(super) struct Preset {
     pub auto_save: Option<bool>,
 }
 
-fn list() -> Result<Vec<Value>, String> {
+pub(super) fn list() -> Result<Vec<Value>, String> {
     let root = floating::config().map_err(|e| e.to_string())?;
     if root["Presets"].is_null() {
         return Ok(vec![]);
@@ -58,7 +58,63 @@ fn list() -> Result<Vec<Value>, String> {
         .ok_or("无法读取截图预设列表。".into())
 }
 
-fn from_value(row: &Value) -> Result<Preset, String> {
+pub(super) fn save_entry(index: Option<usize>, payload: &Value) -> Result<Preset, String> {
+    let name = payload["Name"].as_str().unwrap_or("").trim().to_owned();
+    if name.is_empty() {
+        return Err("请输入预设名称。".into());
+    }
+    let fixed = payload["FixedRegion"].as_bool().unwrap_or(false);
+    let x = payload["X"].as_i64().unwrap_or(0) as i32;
+    let y = payload["Y"].as_i64().unwrap_or(0) as i32;
+    let w = payload["Width"].as_i64().unwrap_or(0) as i32;
+    let h = payload["Height"].as_i64().unwrap_or(0) as i32;
+    let format = payload["SaveFormat"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && FORMATS.iter().any(|f| !f.is_empty() && *f == *s));
+    let auto_save = payload["AutoSave"].as_bool();
+    let mut rows = list()?;
+    let existing = index.filter(|&i| i < rows.len());
+    let mut row = existing
+        .map(|i| rows[i].clone())
+        .unwrap_or_else(|| json!({}));
+    let fields = row.as_object_mut().ok_or("预设数据格式有误。")?;
+    for (k, v) in [
+        ("Name", json!(name)),
+        ("FixedRegion", json!(fixed)),
+        ("X", json!(x)),
+        ("Y", json!(y)),
+        ("Width", json!(w)),
+        ("Height", json!(h)),
+        ("SaveFormat", json!(format)),
+        ("AutoSave", json!(auto_save)),
+    ] {
+        fields.insert(k.into(), v);
+    }
+    let preset = from_value(&row)?;
+    if let Some(i) = existing {
+        rows[i] = row;
+    } else {
+        rows.push(row);
+    }
+    floating::update_settings(|d| {
+        d.insert("Presets".into(), Value::Array(rows));
+    })?;
+    Ok(preset)
+}
+
+pub(super) fn delete_entry(index: usize) -> Result<(), String> {
+    let mut rows = list()?;
+    if index >= rows.len() {
+        return Err("未找到要删除的预设。".into());
+    }
+    rows.remove(index);
+    floating::update_settings(|data| {
+        data.insert("Presets".into(), Value::Array(rows));
+    })
+}
+
+pub(super) fn from_value(row: &Value) -> Result<Preset, String> {
     let n = |key: &str| {
         row[key]
             .as_i64()

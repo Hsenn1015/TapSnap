@@ -79,11 +79,14 @@ fn store(cfg: &Value) -> Result<(), String> {
     crate::settings::write_json(&path, cfg).map_err(|e| e.to_string())
 }
 pub(super) unsafe fn open(owner: HWND) -> Result<(), String> {
+    if crate::webview_host::is_available() {
+        return super::settings_window::show_tab(owner, 4);
+    }
     show(owner)
 }
 pub(super) unsafe fn apply(owner: HWND, id: usize) -> Result<(), String> {
     if id == LAST {
-        return show(owner);
+        return open(owner);
     }
     let index = id - FIRST;
     let mut cfg = settings()?;

@@ -385,7 +385,12 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         PRESETS => {
-            if let Err(e) = presets::show(window, None) {
+            let res = if crate::webview_host::is_available() {
+                settings_window::show_tab(window, 6)
+            } else {
+                presets::show(window, None)
+            };
+            if let Err(e) = res {
                 report(window, &e);
             }
         }
@@ -404,7 +409,12 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
             }
         }
         PIN_GROUPS => {
-            if let Err(e) = crate::pin::groups(window) {
+            let res = if crate::webview_host::is_available() {
+                settings_window::show_tab(window, 6)
+            } else {
+                crate::pin::groups(window)
+            };
+            if let Err(e) = res {
                 report(window, &e);
             }
         }
@@ -433,14 +443,27 @@ unsafe fn dispatch(window: HWND, id: usize, foreground: HWND) {
                 report(window, &e);
             }
         }
-        SETTINGS => shortcut_window::show(window),
+        SETTINGS => {
+            if crate::webview_host::is_available() {
+                if let Err(e) = settings_window::show_tab(window, 5) {
+                    report(window, &e);
+                }
+            } else {
+                shortcut_window::show(window);
+            }
+        }
         SELECTION_TOOLBAR => {
             if let Err(error) = overlay::selection_commands::configure_toolbar(window) {
                 report(window, &error);
             }
         }
         TRANSLATION_SETTINGS => {
-            if let Err(e) = translation_options::show(window) {
+            let res = if crate::webview_host::is_available() {
+                settings_window::show_tab(window, 3)
+            } else {
+                translation_options::show(window)
+            };
+            if let Err(e) = res {
                 report(window, &e);
             }
         }
