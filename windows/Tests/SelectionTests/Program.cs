@@ -382,6 +382,39 @@ var disabledCam = RecordingStudioMath.EvaluateCamera(
 Check(disabledZoomStudio.IsVideoIdentity && Math.Abs(disabledCam.Scale - 1.0) < 1e-6,
     "录屏默认关闭自动缩放时即使保留点击候选段仍保持 1.0x 原画直通");
 
+// 5 套底部操作栏视觉风格：解析、布局完整性、极简折叠展开、双层工作台与配置持久化
+var defaultStyleSettings = JsonSerializer.Deserialize<Settings>("{}")!;
+Check(defaultStyleSettings.ToolbarStyle == ActionsBarStyle.LiquidGlass,
+    "旧配置默认启用液态玻璃浮岛底部操作栏风格");
+foreach (var style in ActionsBarStyleCatalog.All)
+{
+    defaultStyleSettings.ToolbarStyle = style;
+    var reloadedStyle = JsonSerializer.Deserialize<Settings>(JsonSerializer.Serialize(defaultStyleSettings))!;
+    Check(reloadedStyle.ToolbarStyle == style &&
+          ActionsBarStyleCatalog.Parse(ActionsBarStyleCatalog.DisplayName(style)) == style &&
+          ActionsBarStyleCatalog.Parse(ActionsBarStyleCatalog.Key(style)) == style,
+        $"底部操作栏风格 {ActionsBarStyleCatalog.DisplayName(style)} 支持持久化与多形态解析");
+
+    var styledDock = SelectionToolbarModel.LayoutForStyle(560, copyOnConfirm: true, style: style);
+    var styledAll = styledDock.Tools.Concat(styledDock.Outputs).Concat(styledDock.More).ToList();
+    Check(styledAll.Distinct().Count() == styledAll.Count &&
+          styledAll.ToHashSet().SetEquals(SelectionToolbarModel.AvailableActions),
+        $"底部操作栏风格 {style} 布局完整保留所有动作且无重复");
+}
+
+var compactCollapsed = SelectionToolbarModel.LayoutForStyle(900, true, ActionsBarStyle.CompactMinimal, isExpanded: false);
+var compactExpanded = SelectionToolbarModel.LayoutForStyle(900, true, ActionsBarStyle.CompactMinimal, isExpanded: true);
+Check(compactCollapsed.HasExpandToggle && !compactCollapsed.ShowsMoreMenuButton &&
+      compactCollapsed.Tools.Length + compactCollapsed.Outputs.Length <
+      compactExpanded.Tools.Length + compactExpanded.Outputs.Length &&
+      compactExpanded.HasExpandToggle,
+    "极简折叠胶囊默认仅展示核心按钮并支持原地展开全部工具");
+
+var dualTierDock = SelectionToolbarModel.LayoutForStyle(520, true, ActionsBarStyle.DualTier);
+Check(dualTierDock.IsTwoRowDeck && ActionsBarStyleCatalog.BarHeight(ActionsBarStyle.DualTier) == 74 &&
+      dualTierDock.Tools.Length > 0 && dualTierDock.Outputs.Length > 0,
+    "精致双层工作台自动将输出动作与标注工具拆分为上下两层");
+
 static void Check(bool passed, string description)
 {
     if (!passed) throw new InvalidOperationException(description);

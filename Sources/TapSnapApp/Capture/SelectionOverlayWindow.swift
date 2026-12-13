@@ -68,8 +68,13 @@ final class SelectionOverlayView: NSView {
     private var displaysToolbar = true
     private var dragBounds: CGRect { desktopDragBounds ?? bounds }
     var quickToolbarTheme: Theme = .dark { didSet { updateBar() } }
+    var quickToolbarStyle: ActionsBarStyle? { didSet { updateBar() } }
     var quickToolbarToolTip: (ActionKind) -> String = { $0.title } { didSet { hideQuickToolbarTip() } }
-    var config: ConfigStore?
+    var config: ConfigStore? { didSet { updateBar() } }
+    var resolvedToolbarStyle: ActionsBarStyle {
+        quickToolbarStyle ?? config?.settings.capture.selectionToolbarStyle ?? .liquidGlass
+    }
+    private var isMinimalToolbarExpanded = false
     var quickConfirmationCopies = true { didSet { updateBar() } }
     var quickConfirmationAction: ActionKind = .copy
     var confirmationTitle = "确认 ⏎" { didSet { updateBar() } }
@@ -1373,21 +1378,31 @@ final class SelectionOverlayView: NSView {
               let selected = selection, selected.width >= 1, selected.height >= 1 else { return nil }
         let selection = SelectionBorderView.outlineRect(for: selected, in: bounds).intersection(bounds)
         let area = barBounds.insetBy(dx: 8, dy: 8)
-        let thickness = quickToolbarTheme.metrics.toolbarHeight
+        let style = resolvedToolbarStyle
+        let baseThickness = quickToolbarTheme.metrics.toolbarHeight
         let gap: CGFloat = 8 // 超过描边外侧的手柄命中范围。
         // 小选区也给常用输出按钮留够空间，窄屏再收纳低频工具。
         let singleScreen = bounds.contains(selected)
         let pinned = SelectionToolbar.pinnedActions(from: config?.settings.capture.selectionToolbarActions)
         let buttonSpace = ActionsBarLayout.buttonSize + ActionsBarLayout.spacing
-        let defaultWidth = thickness * 9 + buttonSpace * (singleScreen && (!quickConfirmationCopies || pinned == nil) ? 2 : 1)
-        let widthLimit = min(area.width, max(selection.width, defaultWidth))
+        let styleChromeBudget: CGFloat = switch style {
+        case .liquidGlass: 30
+        case .splitIslands, .precision: 56
+        case .dualTier, .compactMinimal: 0
+        }
+        let defaultWidth = baseThickness * 9 + buttonSpace * (singleScreen && (!quickConfirmationCopies || pinned == nil) ? 2 : 1) + styleChromeBudget
+        let expandedFloor: CGFloat = (style == .compactMinimal && isMinimalToolbarExpanded) ? 720 : defaultWidth
+        let widthLimit = min(area.width, max(selection.width, max(defaultWidth, expandedFloor)))
         let actions = SelectionToolbar.layout(
             availableWidth: widthLimit,
             pinned: pinned,
             singleScreen: singleScreen,
-            copiesOnConfirm: quickConfirmationCopies
+            copiesOnConfirm: quickConfirmationCopies,
+            style: style,
+            isExpanded: isMinimalToolbarExpanded
         )
         let width = actions.width
+        let thickness = actions.height
         guard width <= area.width, thickness <= area.height else { return nil }
         let x = min(max(area.minX, selected.midX - width / 2), area.maxX - width)
         let below = selection.minY - thickness - gap
@@ -1446,20 +1461,33 @@ final class SelectionOverlayView: NSView {
     private func updateBar() {
         if let layout = quickToolbarLayout() {
             actionBar.isHidden = true
-            let toolbar = ActionsBarView(theme: quickToolbarTheme, resolvedLayout: layout.actions,
-                                         showsHistory: false, showsToolTips: false,
-                                         confirmationTitle: confirmationTitle, cancellationTitle: "取消框选 Esc",
-                                         toolTip: { [weak self] action in self?.editorDockToolTip(for: action) ?? action.title }
+            let toolbar = ActionsBarView(
+                theme: quickToolbarTheme,
+                style: layout.actions.style,
+                presentation: .floating,
+                resolvedLayout: layout.actions,
+                showsHistory: false,
+                showsToolTips: false,
+                confirmationTitle: confirmationTitle,
+                cancellationTitle: "取消框选 Esc",
+                isExpanded: isMinimalToolbarExpanded,
+                onToggleExpand: { [weak self] in
+                    guard let self else { return }
+                    self.isMinimalToolbarExpanded.toggle()
+                    self.updateBar()
+                },
+                toolTip: { [weak self] action in self?.editorDockToolTip(for: action) ?? action.title }
             ) { [weak self] action in self?.performQuickAction(action) }
             let root = AnyView(toolbar
                 .disabled(pendingAction != nil)
-                .background(EditCanvasView.chromeColor(for: quickToolbarTheme).color, in: RoundedRectangle(cornerRadius: 9))
-                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(quickToolbarTheme.token(.border)).allowsHitTesting(false) }
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("标注工具栏"))
             let host = editorDock ?? SelectionEditorDockHost(rootView: root)
             if editorDock == nil {
                 host.sizingOptions = []
+                host.wantsLayer = true
+                host.clipsToBounds = false
+                host.layer?.masksToBounds = false
                 editorDock = host
                 addSubview(host)
                 addSubview(editorDockTip, positioned: .above, relativeTo: host)
@@ -1484,6 +1512,7 @@ final class SelectionOverlayView: NSView {
             return
         }
         let moved = actionBar.frame != layout.background
+        actionBar.style = resolvedToolbarStyle
         actionBar.update(frame: layout.background, buttons: layout.buttons, primaryAction: layout.primaryAction,
                          confirmationTitle: confirmationTitle)
         actionBar.isHidden = false
@@ -1504,27 +1533,24 @@ final class SelectionOverlayView: NSView {
 
     private func editorDockHover(at point: CGPoint) -> EditorDockHover? {
         guard let toolbar = editorDock?.frame, let actions = editorDockActions else { return nil }
-        let size = ActionsBarLayout.buttonSize
-        let spacing = ActionsBarLayout.spacing
-        let divider = ActionsBarLayout.dividerWidth + spacing
-        var x = toolbar.minX + ActionsBarLayout.horizontalPadding
-        func hit(_ title: @autoclosure () -> String) -> EditorDockHover? {
-            let rect = CGRect(x: x, y: toolbar.midY - size / 2, width: size, height: size)
-            x += size + spacing
-            return rect.contains(point) ? EditorDockHover(title: title(), button: rect, toolbar: toolbar) : nil
+        let localTopLeft = CGPoint(x: point.x - toolbar.minX, y: toolbar.maxY - point.y)
+        guard let slot = actions.slot(atTopLeftPoint: localTopLeft) else { return nil }
+        let title: String
+        switch slot.target {
+        case .action(let action):
+            title = editorDockToolTip(for: action)
+        case .more:
+            title = "更多工具与操作"
+        case .toggleExpand:
+            title = actions.isExpanded ? "收起进阶工具" : "展开全部工具"
         }
-        for action in actions.annotationTools {
-            if let match = hit(editorDockToolTip(for: action)) { return match }
-        }
-        if actions.showsAnnotationDivider { x += divider }
-        for action in actions.outputActions {
-            if let match = hit(editorDockToolTip(for: action)) { return match }
-        }
-        if !actions.overflow.isEmpty, let match = hit("更多工具与操作") { return match }
-        x += divider
-        if let match = hit(editorDockToolTip(for: .cancel)) { return match }
-        x += ActionsBarLayout.confirmLeadingPadding
-        return hit(editorDockToolTip(for: .confirm))
+        let buttonRect = CGRect(
+            x: toolbar.minX + slot.frame.minX,
+            y: toolbar.maxY - slot.frame.maxY,
+            width: slot.frame.width,
+            height: slot.frame.height
+        )
+        return EditorDockHover(title: title, button: buttonRect, toolbar: toolbar)
     }
 
     func hideQuickToolbarTip() { setEditorDockHover(nil) }

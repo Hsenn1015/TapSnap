@@ -1,35 +1,55 @@
 import SwiftUI
 import TapSnapActionsBar
+import TapSnapConfig
 import TapSnapIcons
 import TapSnapTheme
 import TapSnapUI
 
 struct SelectionToolbarSettings: View {
     let theme: Theme
+    let style: ActionsBarStyle
     let save: ([String]?) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var pinned: [ActionKind]?
 
-    init(theme: Theme, identifiers: [String]?, save: @escaping ([String]?) -> Void) {
+    init(
+        theme: Theme,
+        style: ActionsBarStyle = .liquidGlass,
+        identifiers: [String]?,
+        save: @escaping ([String]?) -> Void
+    ) {
         self.theme = theme
+        self.style = style
         self.save = save
         _pinned = State(initialValue: SelectionToolbar.pinnedActions(from: identifiers))
     }
 
     var body: some View {
-        let preview = SelectionToolbar.layout(availableWidth: theme.metrics.toolbarHeight * 9, pinned: pinned)
+        let preview = SelectionToolbar.layout(
+            availableWidth: 428,
+            pinned: pinned,
+            style: style,
+            isExpanded: false
+        )
         let actions = pinned ?? (preview.annotationTools + preview.outputActions)
         let available = SelectionToolbar.availableActions.filter { !actions.contains($0) }
 
         VStack(alignment: .leading, spacing: 14) {
             Text("自定义框选工具栏").font(.headline)
-            ActionsBarView(theme: theme, resolvedLayout: preview, showsHistory: false, showsToolTips: false,
-                           onSelect: { _ in })
-                .background(EditCanvasView.chromeColor(for: theme).color, in: RoundedRectangle(cornerRadius: 9))
-                .overlay { RoundedRectangle(cornerRadius: 9).strokeBorder(theme.token(.border)) }
-                .frame(maxWidth: .infinity)
-                .allowsHitTesting(false)
-                .accessibilityHidden(true)
+            ActionsBarView(
+                theme: theme,
+                style: style,
+                presentation: .floating,
+                resolvedLayout: preview,
+                showsHistory: false,
+                showsToolTips: false,
+                confirmationTitle: "复制 ⏎",
+                onSelect: { _ in }
+            )
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
 
             HStack {
                 Text("常用按钮").font(.subheadline.weight(.semibold))

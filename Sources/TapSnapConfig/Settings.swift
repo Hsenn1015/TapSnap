@@ -539,6 +539,44 @@ public struct SelectionBorderConfiguration: Equatable, Hashable, Sendable {
     }
 }
 
+/// 截图底部操作栏（框选悬浮工具栏与编辑器底栏）的视觉风格。
+public enum ActionsBarStyle: String, CaseIterable, Codable, Hashable, Sendable {
+    case liquidGlass
+    case splitIslands
+    case dualTier
+    case precision
+    case compactMinimal
+
+    public var displayName: String {
+        switch self {
+        case .liquidGlass: return "液态玻璃浮岛"
+        case .splitIslands: return "分体双岛 Dock"
+        case .dualTier: return "精致双层工作台"
+        case .precision: return "光学精密仪表"
+        case .compactMinimal: return "极简折叠胶囊"
+        }
+    }
+
+    public var summary: String {
+        switch self {
+        case .liquidGlass: return "全胶囊毛玻璃 + 镜面顶光描边 + 内嵌标注微槽 + 钴蓝确认胶囊"
+        case .splitIslands: return "工具岛与确认岛独立分离，留白轻盈，右侧确认带 ⏎ 按键提示"
+        case .dualTier: return "上排高频模式配短中文标签，下排沉底标注工具带，宽度更短适配小选区"
+        case .precision: return "阳极哑光机身 + 1px 锐利倒角 + 橙色 LED 激活点 + ESC/COPY 键帽"
+        case .compactMinimal: return "轻薄通透胶囊，默认仅留高频核心按钮，点击「+」原地展开全部工具"
+        }
+    }
+
+    /// 悬浮或底栏推荐高度。
+    public var barHeight: CGFloat {
+        switch self {
+        case .liquidGlass, .splitIslands, .precision: return 44
+        case .dualTier: return 74
+        case .compactMinimal: return 42
+        }
+    }
+}
+
 /// 截图自动保存和默认另存为时的文件命名方式。
 public enum CaptureFileNamingMode: String, CaseIterable, Codable, Hashable, Sendable {
     case defaultTimestamp
@@ -660,6 +698,11 @@ public struct Settings: Codable, Hashable, Sendable {
         }
         /// 从左到右的常用按钮。nil 使用默认布局，空数组将所有可选按钮放进「更多」。
         public var selectionToolbarActions: [String]?
+        private var selectionToolbarStyleRaw: String?
+        public var selectionToolbarStyle: ActionsBarStyle {
+            get { selectionToolbarStyleRaw.flatMap(ActionsBarStyle.init(rawValue:)) ?? .liquidGlass }
+            set { selectionToolbarStyleRaw = newValue == .liquidGlass ? nil : newValue.rawValue }
+        }
         /// 上次确认的选区（屏幕全局坐标），用来在下次截图时回显。
         public var lastSelection: CGRect?
 

@@ -1,9 +1,17 @@
 import AppKit
 import QuartzCore
+import TapSnapConfig
 
 /// Visual feedback stays in the small toolbar layers. It does not redraw the frozen desktop.
 final class SelectionActionBar: NSView {
     typealias Action = SelectionOverlayView.BarButton
+
+    var style: ActionsBarStyle = .liquidGlass {
+        didSet {
+            guard style != oldValue else { return }
+            applyStyle()
+        }
+    }
 
     private let backdrop = CALayer()
     private let tip = CALayer()
@@ -17,18 +25,18 @@ final class SelectionActionBar: NSView {
         wantsLayer = true
         layer?.masksToBounds = false
         layer?.isGeometryFlipped = false
-        backdrop.backgroundColor = NSColor.black.withAlphaComponent(0.8).cgColor
-        backdrop.cornerRadius = 9
+        backdrop.borderWidth = 1
         backdrop.shadowColor = NSColor.black.cgColor
-        backdrop.shadowOpacity = 0.27
-        backdrop.shadowRadius = 7
-        backdrop.shadowOffset = CGSize(width: 0, height: -2)
+        backdrop.shadowOpacity = 0.34
+        backdrop.shadowRadius = 10
+        backdrop.shadowOffset = CGSize(width: 0, height: -3)
         layer?.addSublayer(backdrop)
         tip.backgroundColor = NSColor(white: 0.10, alpha: 0.97).cgColor
-        tip.cornerRadius = 5
+        tip.cornerRadius = 6
         tip.isHidden = true
         tip.addSublayer(tipLabel)
         layer?.addSublayer(tip)
+        applyStyle()
         setAccessibilityElement(false)
     }
 
@@ -48,8 +56,11 @@ final class SelectionActionBar: NSView {
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        let outerRadius = outerCornerRadius(for: bounds)
+        let buttonRadius = buttonCornerRadius
         backdrop.frame = bounds
-        backdrop.shadowPath = CGPath(roundedRect: bounds, cornerWidth: 9, cornerHeight: 9, transform: nil)
+        backdrop.cornerRadius = outerRadius
+        backdrop.shadowPath = CGPath(roundedRect: bounds, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
         for (action, rect) in layout {
             let button = buttons[action] ?? CALayer()
             if button.superlayer == nil {
@@ -60,7 +71,7 @@ final class SelectionActionBar: NSView {
             let local = rect.offsetBy(dx: -frame.minX, dy: -frame.minY)
             button.bounds = CGRect(origin: .zero, size: local.size)
             button.position = CGPoint(x: local.midX, y: local.midY)
-            button.cornerRadius = 6
+            button.cornerRadius = buttonRadius
             if let label = button.sublayers?.first as? CATextLayer {
                 configureLabel(label, in: button.bounds, title: title(for: action), size: 12)
             }
@@ -69,7 +80,7 @@ final class SelectionActionBar: NSView {
     }
 
     func updateFeedback(hovered: Action?, pressed: Action?, pending: Action?) {
-        let accent = NSColor.controlAccentColor.usingColorSpace(.deviceRGB) ?? .systemBlue
+        let accent = primaryAccentColor
         let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -171,5 +182,68 @@ final class SelectionActionBar: NSView {
         animation.duration = duration
         animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
         layer.add(animation, forKey: key)
+    }
+
+    private func outerCornerRadius(for rect: CGRect) -> CGFloat {
+        switch style {
+        case .liquidGlass, .compactMinimal: return min(rect.height / 2, 18)
+        case .splitIslands: return 12
+        case .dualTier: return 13
+        case .precision: return 9
+        }
+    }
+
+    private var buttonCornerRadius: CGFloat {
+        switch style {
+        case .liquidGlass, .compactMinimal: return 14
+        case .splitIslands, .dualTier: return 8
+        case .precision: return 6
+        }
+    }
+
+    private var primaryAccentColor: NSColor {
+        switch style {
+        case .liquidGlass:
+            return NSColor(srgbRed: 0.16, green: 0.46, blue: 0.96, alpha: 1)
+        case .splitIslands:
+            return NSColor(srgbRed: 0.14, green: 0.50, blue: 0.98, alpha: 1)
+        case .dualTier:
+            return NSColor(srgbRed: 0.39, green: 0.40, blue: 0.95, alpha: 1)
+        case .precision:
+            return NSColor(srgbRed: 0.976, green: 0.451, blue: 0.086, alpha: 1)
+        case .compactMinimal:
+            return NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 1)
+        }
+    }
+
+    private func applyStyle() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch style {
+        case .liquidGlass:
+            backdrop.backgroundColor = NSColor(srgbRed: 0.11, green: 0.14, blue: 0.22, alpha: 0.84).cgColor
+            backdrop.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        case .splitIslands:
+            backdrop.backgroundColor = NSColor(srgbRed: 0.10, green: 0.11, blue: 0.14, alpha: 0.88).cgColor
+            backdrop.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        case .dualTier:
+            backdrop.backgroundColor = NSColor(srgbRed: 0.09, green: 0.10, blue: 0.13, alpha: 0.92).cgColor
+            backdrop.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        case .precision:
+            backdrop.backgroundColor = NSColor(srgbRed: 0.11, green: 0.12, blue: 0.14, alpha: 0.95).cgColor
+            backdrop.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        case .compactMinimal:
+            backdrop.backgroundColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.82).cgColor
+            backdrop.borderColor = NSColor.white.withAlphaComponent(0.15).cgColor
+        }
+        let radius = outerCornerRadius(for: bounds)
+        backdrop.cornerRadius = radius
+        if !bounds.isEmpty {
+            backdrop.shadowPath = CGPath(roundedRect: bounds, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        }
+        for button in buttons.values {
+            button.cornerRadius = buttonCornerRadius
+        }
+        CATransaction.commit()
     }
 }

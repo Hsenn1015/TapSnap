@@ -77,6 +77,8 @@ struct EditCanvasView: View {
         ActionsBarView(
             theme: theme,
             model: ActionsBarModel(overflow: [.exportImage, .combineImages] + ActionsBarModel.defaultOverflow),
+            style: config.settings.capture.selectionToolbarStyle,
+            presentation: .embedded,
             selectedTool: controller.activeItemKind.flatMap(EditItemFactory.action(for:)) ?? controller.selectedTool,
             canUndo: controller.canUndo,
             canRedo: controller.canRedo,

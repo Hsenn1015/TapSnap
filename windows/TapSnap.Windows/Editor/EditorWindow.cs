@@ -48,6 +48,9 @@ public sealed partial class EditorWindow : Window
     private string completionTitle = "完成";
     private string? scanProgress;
     private readonly SnapPalette palette;
+    private readonly bool isDarkTheme;
+    private ActionsBarStyle toolbarStyle = ActionsBarStyle.LiquidGlass;
+    private bool minimalToolbarExpanded;
     private readonly AnnotationStyle defaults;
     private AnnotationStyle privacyAppearance = new() { Mask = MaskStyle.Frosted, BlockSize = 8, Color = Color.FromRgb(70, 86, 108) };
     private Action<string, int, int, bool>? savePrivacyAppearance;
@@ -148,6 +151,7 @@ public sealed partial class EditorWindow : Window
         this.startRecording = startRecording;
         this.scanPrivacy = scanPrivacy;
         palette = SnapPalette.For(dark);
+        isDarkTheme = dark;
         defaults = new AnnotationStyle
         {
             LineWidth = defaultLineWidth, FontSize = defaultFontSize, BlockSize = defaultMosaicBlockSize,
@@ -200,7 +204,7 @@ public sealed partial class EditorWindow : Window
             Background = palette.EditorChrome,
             BorderBrush = SnapTheme.Brush(dark ? 0xfafafau : 0x0a0a0a, 31),
             BorderThickness = new Thickness(0, 1, 0, 0),
-            Height = 44,
+            Height = ActionsBarStyleCatalog.BarHeight(toolbarStyle),
             Padding = new Thickness(8, 0, 8, 0),
             ClipToBounds = true,
             Child = dock

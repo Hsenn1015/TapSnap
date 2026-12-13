@@ -29,6 +29,16 @@ public sealed partial class EditorWindow
         .Select(family => (Value: family.Source, Label: family.Source))
         .Distinct().OrderBy(font => font.Label, StringComparer.CurrentCultureIgnoreCase).ToArray();
 
+    internal void ApplyToolbarStyle(ActionsBarStyle style)
+    {
+        if (toolbarStyle == style) return;
+        toolbarStyle = style;
+        minimalToolbarExpanded = false;
+        if (!longShotLayout)
+            toolbarDock.Height = Math.Max(44, ActionsBarStyleCatalog.BarHeight(style));
+        LayoutToolbar(force: true);
+    }
+
     private void LayoutToolbar(bool force = false)
     {
         if (longShotLayout)
@@ -36,9 +46,10 @@ public sealed partial class EditorWindow
             if (longShotOutputs.Count == 0) BuildLongShotToolbar();
             return;
         }
-        int slots = Math.Max(5, (int)((toolbarDock.ActualWidth - zoomControls.Width - zoomControls.Margin.Left - 42) / 29));
-        if (!force && laidOutSlots == slots) return;
-        laidOutSlots = slots;
+        double availWidth = Math.Max(180, toolbarDock.ActualWidth - zoomControls.Width - zoomControls.Margin.Left - 16);
+        int widthKey = (int)Math.Round(availWidth) * 16 + (int)toolbarStyle * 2 + (minimalToolbarExpanded ? 1 : 0);
+        if (!force && laidOutSlots == widthKey) return;
+        laidOutSlots = widthKey;
 
         foreach (Button existing in dockButtons.Keys) ToolTipService.SetIsEnabled(existing, false);
         dockButtons.Clear();
@@ -67,34 +78,299 @@ public sealed partial class EditorWindow
         overflow.Add(Tool("水印", "水", AnnotationTool.Watermark));
         overflow.Add(Tool("路径标签", "⌁", AnnotationTool.PathTag));
 
-        var visible = tools.Concat(actions).OrderBy(item => item.Priority).Take(Math.Max(0, slots - 5)).ToHashSet();
-        var hidden = tools.Concat(actions).Where(item => !visible.Contains(item)).Concat(overflow).ToList();
-        foreach (DockTool entry in tools.Where(visible.Contains)) AddButton(entry);
-        AddDivider();
-        undoButton = AddButton(new DockTool("撤销", "↶", () => TraverseHistory(undo, redo), Shortcut: ShortcutLabel(OperationShortcut.Undo)));
-        redoButton = AddButton(new DockTool("重做", "↷", () => TraverseHistory(redo, undo), Shortcut: ShortcutLabel(OperationShortcut.Redo)));
-        AddDivider();
-        foreach (DockTool entry in actions.Where(visible.Contains)) AddButton(entry);
-        Button more = NewIcon("更多工具与操作", "⌄");
-        more.Click += (_, _) =>
+        var style = toolbarStyle;
+        bool showsConfirmLabel = style switch
         {
-            CloseStylePopup();
-            ShowOverflow(more, hidden);
+            ActionsBarStyle.LiquidGlass => availWidth >= 340,
+            ActionsBarStyle.SplitIslands or ActionsBarStyle.DualTier or ActionsBarStyle.Precision => availWidth >= 320,
+            ActionsBarStyle.CompactMinimal => false,
+            _ => false
         };
-        more.MouseEnter += (_, _) =>
+
+        List<DockTool> visibleTools;
+        List<DockTool> visibleActions;
+        List<DockTool> hidden;
+        bool hasExpandToggle = false;
+
+        if (style == ActionsBarStyle.CompactMinimal && !minimalToolbarExpanded)
         {
-            var activeOverflow = hidden.FirstOrDefault(item => item.Options && item.Tool is AnnotationTool k &&
-                (selected >= 0 ? items[selected].Tool == k : tool == k));
-            if (activeOverflow is not null) ScheduleStyleOpen(activeOverflow, more);
-            else ScheduleStyleClose();
-        };
-        more.MouseLeave += (_, _) => ScheduleStyleClose();
-        toolbar.Children.Add(more);
-        AddDivider();
-        AddButton(new DockTool("关闭编辑器", "×", Close));
-        Button confirm = AddButton(new DockTool(completionTitle, "✓", Confirm, Export: true));
-        confirm.Margin = new Thickness(2, 0, 1, 0);
-        confirm.Tag = true;
+            AnnotationTool[] coreTools = [AnnotationTool.Arrow, AnnotationTool.Rectangle, AnnotationTool.Text, AnnotationTool.Mosaic];
+            string[] coreActionTitles = ["贴图", "文字识别", "保存"];
+            int maxCore = Math.Max(2, (int)((availWidth - 200) / 32));
+            visibleTools = tools.Where(t => t.Tool is { } k && coreTools.Contains(k)).Take(Math.Min(4, maxCore)).ToList();
+            int remain = Math.Max(0, maxCore - visibleTools.Count);
+            visibleActions = actions.Where(a => coreActionTitles.Contains(a.Title)).Take(remain).ToList();
+            var shown = new HashSet<DockTool>(visibleTools.Concat(visibleActions));
+            hidden = tools.Concat(actions).Where(item => !shown.Contains(item)).Concat(overflow).ToList();
+            hasExpandToggle = hidden.Count > 0;
+        }
+        else if (style == ActionsBarStyle.DualTier)
+        {
+            double confirmW = showsConfirmLabel ? 58 : 28;
+            double remainingTop = Math.Max(0, availWidth - (16 + 28 + 9 + 28 + 4 + confirmW + 8));
+            var pickedActions = new HashSet<DockTool>();
+            double usedTop = 0;
+            foreach (var entry in actions.OrderBy(a => a.Priority))
+            {
+                double chipW = ActionsBarStyleCatalog.DualTierChipWidth(ActionsBarStyleCatalog.ShortLabel(entry.Title)) + 2;
+                if (usedTop + chipW <= remainingTop)
+                {
+                    pickedActions.Add(entry);
+                    usedTop += chipW;
+                }
+            }
+            visibleActions = actions.Where(pickedActions.Contains).ToList();
+            int maxAnn = Math.Max(0, (int)((availWidth - 126) / 30));
+            visibleTools = tools.Take(maxAnn).ToList();
+            var shown = new HashSet<DockTool>(visibleTools.Concat(visibleActions));
+            hidden = tools.Concat(actions).Where(item => !shown.Contains(item)).Concat(overflow).ToList();
+        }
+        else
+        {
+            double reserved = style switch
+            {
+                ActionsBarStyle.LiquidGlass => showsConfirmLabel ? 210 : 180,
+                ActionsBarStyle.SplitIslands => showsConfirmLabel ? 248 : 206,
+                ActionsBarStyle.Precision => showsConfirmLabel ? 252 : 196,
+                ActionsBarStyle.CompactMinimal => 226,
+                _ => 180
+            };
+            double pitch = style == ActionsBarStyle.LiquidGlass ? 29 : (style == ActionsBarStyle.CompactMinimal ? 32 : 31);
+            int slots = Math.Max(0, (int)((availWidth - reserved) / pitch));
+            var visible = tools.Concat(actions).OrderBy(item => item.Priority).Take(slots).ToHashSet();
+            visibleTools = tools.Where(visible.Contains).ToList();
+            visibleActions = actions.Where(visible.Contains).ToList();
+            hidden = tools.Concat(actions).Where(item => !visible.Contains(item)).Concat(overflow).ToList();
+            hasExpandToggle = style == ActionsBarStyle.CompactMinimal;
+        }
+
+        Button CreateToolButton(DockTool entry)
+        {
+            var btn = ToolbarStyleChrome.CreateIconButton(entry.Title, entry.Symbol, style, palette, isDarkTheme, entry.Shortcut);
+            btn.ToolTipOpening += (_, e) => e.Handled = stylePopup?.IsOpen == true;
+            btn.Click += (_, _) => Activate(entry, btn);
+            AttachStyleHover(btn, entry);
+            dockButtons.Add(btn, entry);
+            return btn;
+        }
+
+        Button CreateMoreButton()
+        {
+            var more = ToolbarStyleChrome.CreateIconButton("更多工具与操作", "⌄", style, palette, isDarkTheme);
+            more.ToolTipOpening += (_, e) => e.Handled = stylePopup?.IsOpen == true;
+            more.Click += (_, _) =>
+            {
+                CloseStylePopup();
+                ShowOverflow(more, hidden);
+            };
+            more.MouseEnter += (_, _) =>
+            {
+                var activeOverflow = hidden.FirstOrDefault(item => item.Options && item.Tool is AnnotationTool k &&
+                    (selected >= 0 ? items[selected].Tool == k : tool == k));
+                if (activeOverflow is not null) ScheduleStyleOpen(activeOverflow, more);
+                else ScheduleStyleClose();
+            };
+            more.MouseLeave += (_, _) => ScheduleStyleClose();
+            return more;
+        }
+
+        var undoEntry = new DockTool("撤销", "↶", () => TraverseHistory(undo, redo), Shortcut: ShortcutLabel(OperationShortcut.Undo));
+        var redoEntry = new DockTool("重做", "↷", () => TraverseHistory(redo, undo), Shortcut: ShortcutLabel(OperationShortcut.Redo));
+        undoButton = CreateToolButton(undoEntry);
+        redoButton = CreateToolButton(redoEntry);
+
+        var cancelEntry = new DockTool("关闭编辑器", "×", Close);
+        var cancelBtn = ToolbarStyleChrome.CreateCancelButton("关闭编辑器", style, palette, isDarkTheme, showsConfirmLabel);
+        cancelBtn.Click += (_, _) => Activate(cancelEntry, cancelBtn);
+        cancelBtn.Tag = "StyledChromeButton";
+        dockButtons.Add(cancelBtn, cancelEntry);
+
+        var confirmEntry = new DockTool(completionTitle, "✓", Confirm, Export: true);
+        var confirmBtn = ToolbarStyleChrome.CreateConfirmButton(completionTitle, style, palette, isDarkTheme, showsConfirmLabel);
+        confirmBtn.Click += (_, _) => Activate(confirmEntry, confirmBtn);
+        confirmBtn.Tag = "StyledChromeButton";
+        dockButtons.Add(confirmBtn, confirmEntry);
+
+        bool showsMore = !(style == ActionsBarStyle.CompactMinimal && !minimalToolbarExpanded) && hidden.Count > 0;
+
+        switch (style)
+        {
+            case ActionsBarStyle.LiquidGlass:
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                if (visibleTools.Count > 0)
+                {
+                    var annPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                    foreach (var entry in visibleTools) annPanel.Children.Add(CreateToolButton(entry));
+                    row.Children.Add(ToolbarStyleChrome.WrapAnnotationWell(annPanel, isDarkTheme));
+                    row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                }
+                row.Children.Add(undoButton);
+                row.Children.Add(redoButton);
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                foreach (var entry in visibleActions) row.Children.Add(CreateToolButton(entry));
+                if (showsMore) row.Children.Add(CreateMoreButton());
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                row.Children.Add(cancelBtn);
+                row.Children.Add(confirmBtn);
+
+                var shell = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false, 38);
+                shell.Padding = new Thickness(6, 0, 6, 0);
+                shell.VerticalAlignment = VerticalAlignment.Center;
+                shell.Child = row;
+                toolbar.Children.Add(shell);
+                break;
+            }
+
+            case ActionsBarStyle.SplitIslands:
+            {
+                var leftRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                foreach (var entry in visibleTools) leftRow.Children.Add(CreateToolButton(entry));
+                if (visibleTools.Count > 0) leftRow.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                leftRow.Children.Add(undoButton);
+                leftRow.Children.Add(redoButton);
+                leftRow.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                foreach (var entry in visibleActions) leftRow.Children.Add(CreateToolButton(entry));
+                if (showsMore) leftRow.Children.Add(CreateMoreButton());
+
+                var leftIsland = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false, 38);
+                leftIsland.Padding = new Thickness(6, 0, 4, 0);
+                leftIsland.Margin = new Thickness(0, 0, 8, 0);
+                leftIsland.VerticalAlignment = VerticalAlignment.Center;
+                leftIsland.Child = leftRow;
+                toolbar.Children.Add(leftIsland);
+
+                var rightRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                rightRow.Children.Add(cancelBtn);
+                rightRow.Children.Add(confirmBtn);
+                var rightIsland = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false, 38);
+                rightIsland.Padding = new Thickness(5, 0, 5, 0);
+                rightIsland.VerticalAlignment = VerticalAlignment.Center;
+                rightIsland.Child = rightRow;
+                toolbar.Children.Add(rightIsland);
+                break;
+            }
+
+            case ActionsBarStyle.DualTier:
+            {
+                var deck = new StackPanel { Orientation = Orientation.Vertical };
+                var topDock = new DockPanel { Height = 36, Margin = new Thickness(8, 0, 8, 0) };
+                var topRight = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                if (visibleActions.Count > 0 || showsMore)
+                    topRight.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme, 18));
+                topRight.Children.Add(cancelBtn);
+                topRight.Children.Add(confirmBtn);
+                DockPanel.SetDock(topRight, Dock.Right);
+                topDock.Children.Add(topRight);
+
+                var topLeft = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                foreach (var entry in visibleActions)
+                {
+                    var chip = ToolbarStyleChrome.CreateDualTierChipButton(entry.Title, ActionsBarStyleCatalog.ShortLabel(entry.Title),
+                        entry.Symbol, palette, isDarkTheme, entry.Shortcut);
+                    chip.ToolTipOpening += (_, e) => e.Handled = stylePopup?.IsOpen == true;
+                    chip.Click += (_, _) => Activate(entry, chip);
+                    AttachStyleHover(chip, entry);
+                    chip.Tag = "DualTierChip";
+                    dockButtons.Add(chip, entry);
+                    topLeft.Children.Add(chip);
+                }
+                if (showsMore) topLeft.Children.Add(CreateMoreButton());
+                topDock.Children.Add(topLeft);
+                deck.Children.Add(topDock);
+
+                var annRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                annRow.Children.Add(new TextBlock
+                {
+                    Text = "标注",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = isDarkTheme ? SnapTheme.Brush(0xffffff, 122) : SnapTheme.Brush(0x0f172a, 115),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(2, 0, 8, 0)
+                });
+                foreach (var entry in visibleTools) annRow.Children.Add(CreateToolButton(entry));
+                if (visibleTools.Count > 0) annRow.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme, 16));
+                annRow.Children.Add(undoButton);
+                annRow.Children.Add(redoButton);
+
+                var tray = new Border
+                {
+                    Height = 34,
+                    Padding = new Thickness(8, 0, 8, 0),
+                    CornerRadius = new CornerRadius(0, 0, 11, 11),
+                    Background = isDarkTheme ? SnapTheme.Brush(0x000000, 68) : SnapTheme.Brush(0x0f172a, 10),
+                    BorderBrush = isDarkTheme ? SnapTheme.Brush(0xffffff, 18) : SnapTheme.Brush(0x0f172a, 18),
+                    BorderThickness = new Thickness(0, 1, 0, 0),
+                    Child = annRow
+                };
+                deck.Children.Add(tray);
+
+                var shell = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false);
+                shell.CornerRadius = new CornerRadius(12);
+                shell.VerticalAlignment = VerticalAlignment.Center;
+                shell.Child = deck;
+                toolbar.Children.Add(shell);
+                break;
+            }
+
+            case ActionsBarStyle.Precision:
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                row.Children.Add(ToolbarStyleChrome.CreatePrecisionGripDots(isDarkTheme));
+                foreach (var entry in visibleTools) row.Children.Add(CreateToolButton(entry));
+                if (visibleTools.Count > 0) row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                row.Children.Add(undoButton);
+                row.Children.Add(redoButton);
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                foreach (var entry in visibleActions) row.Children.Add(CreateToolButton(entry));
+                if (showsMore) row.Children.Add(CreateMoreButton());
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme));
+                row.Children.Add(cancelBtn);
+                row.Children.Add(confirmBtn);
+
+                var shell = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false, 38);
+                shell.Padding = new Thickness(7, 0, 7, 0);
+                shell.VerticalAlignment = VerticalAlignment.Center;
+                shell.Child = row;
+                toolbar.Children.Add(shell);
+                break;
+            }
+
+            case ActionsBarStyle.CompactMinimal:
+            default:
+            {
+                var row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                foreach (var entry in visibleTools) row.Children.Add(CreateToolButton(entry));
+                if (visibleTools.Count > 0) row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme, 16));
+                row.Children.Add(undoButton);
+                row.Children.Add(redoButton);
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme, 16));
+                foreach (var entry in visibleActions) row.Children.Add(CreateToolButton(entry));
+                if (showsMore) row.Children.Add(CreateMoreButton());
+                if (hasExpandToggle)
+                {
+                    var toggleBtn = ToolbarStyleChrome.CreateMinimalExpandButton(minimalToolbarExpanded, palette, isDarkTheme);
+                    toggleBtn.Click += (_, _) =>
+                    {
+                        minimalToolbarExpanded = !minimalToolbarExpanded;
+                        LayoutToolbar(force: true);
+                    };
+                    row.Children.Add(toggleBtn);
+                }
+                row.Children.Add(ToolbarStyleChrome.CreateDivider(style, isDarkTheme, 16));
+                row.Children.Add(cancelBtn);
+                row.Children.Add(confirmBtn);
+
+                var shell = ToolbarStyleChrome.CreateSurfaceBorder(style, isDarkTheme, floating: false, 38);
+                shell.Padding = new Thickness(6, 0, 6, 0);
+                shell.VerticalAlignment = VerticalAlignment.Center;
+                shell.Child = row;
+                toolbar.Children.Add(shell);
+                break;
+            }
+        }
+
         UpdateButtons();
     }
 
@@ -106,16 +382,6 @@ public sealed partial class EditorWindow
     {
         FinishText(save: true);
         begin();
-    }
-
-    private Button AddButton(DockTool tool)
-    {
-        Button button = NewIcon(tool.Title, tool.Symbol, tool.Shortcut);
-        button.Click += (_, _) => Activate(tool, button);
-        AttachStyleHover(button, tool);
-        toolbar.Children.Add(button);
-        dockButtons.Add(button, tool);
-        return button;
     }
 
     private void AttachStyleHover(FrameworkElement anchor, DockTool entry)
@@ -232,18 +498,24 @@ public sealed partial class EditorWindow
         return control;
     }
 
-    private void AddDivider() => toolbar.Children.Add(ToolbarGlyph.Divider(palette));
-
     private void UpdateButtons()
     {
         foreach (Button output in longShotOutputs) output.IsEnabled = !scanning;
         foreach (var (button, entry) in dockButtons)
         {
-            bool highlighted = button.Tag is true || entry.Tool is AnnotationTool kind &&
-                (selected >= 0 ? items[selected].Tool == kind : tool == kind);
-            button.Background = highlighted ? palette.Primary : Brushes.Transparent;
-            button.Foreground = highlighted ? palette.PrimaryForeground : palette.Foreground;
             button.IsEnabled = !entry.Export || !scanning;
+            if (button.Tag is "StyledChromeButton") continue;
+            bool highlighted = entry.Tool is AnnotationTool kind &&
+                (selected >= 0 ? items[selected].Tool == kind : tool == kind);
+            if (button.Tag is "DualTierChip")
+            {
+                button.Background = highlighted ? SnapTheme.Brush(0x6366f1) : Brushes.Transparent;
+                button.Foreground = highlighted ? Brushes.White : (isDarkTheme ? SnapTheme.Brush(0xf4f6fa, 232) : SnapTheme.Brush(0x1e2638));
+            }
+            else
+            {
+                ToolbarStyleChrome.ApplyIconSelection(button, entry.Symbol, toolbarStyle, isDarkTheme, highlighted);
+            }
         }
         if (undoButton is not null) undoButton.IsEnabled = undo.Count > 0;
         if (redoButton is not null) redoButton.IsEnabled = redo.Count > 0;

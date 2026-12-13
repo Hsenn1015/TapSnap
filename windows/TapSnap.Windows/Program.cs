@@ -679,6 +679,7 @@ internal sealed class TapSnapHost : IDisposable
             () => Transfer(StartRecording, CaptureAction.Record), i => Scan(editor, i), settings.DarkTheme,
             settings.DefaultLineWidth, settings.DefaultFontSize, settings.DefaultMosaicBlockSize, settings.AutoMosaicFaces);
         editor.ApplyOperationHotkeys(settings.OperationHotkeys);
+        editor.ApplyToolbarStyle(settings.ToolbarStyle);
         editor.CapturedAt = capturedAt ?? DateTime.Now;
         if (restoring != null) editor.RestoreDraft(restoring);
         if (captureID.HasValue)
@@ -1397,9 +1398,170 @@ internal sealed class TapSnapHost : IDisposable
             SettingsLayout.Row(group, title, list);
         }
 
-        var selectionTools = SettingsLayout.Group(captureOptions, "框选工具栏");
-        SettingsLayout.Row(selectionTools, "常用按钮",
-            RecordingWindow.Button("自定义…", () => new SelectionToolbarSettingsWindow(settings) { Owner = window }.ShowDialog()));
+        var selectionTools = SettingsLayout.Group(captureOptions, "底部操作栏");
+        var toolbarStyleNames = ActionsBarStyleCatalog.All.Select(ActionsBarStyleCatalog.DisplayName).ToArray();
+        var toolbarStyleBox = new ComboBox
+        {
+            ItemsSource = toolbarStyleNames,
+            SelectedIndex = Math.Max(0, Array.IndexOf(ActionsBarStyleCatalog.All, settings.ToolbarStyle)),
+            Width = 152
+        };
+        AutomationProperties.SetName(toolbarStyleBox, "操作栏风格");
+
+        var toolbarStyleSummary = new TextBlock
+        {
+            Text = ActionsBarStyleCatalog.Summary(settings.ToolbarStyle),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(16, 0, 16, 8)
+        };
+        toolbarStyleSummary.SetResourceReference(TextBlock.ForegroundProperty, "Snap.Muted");
+
+        var toolbarPreviewHost = new ContentControl { HorizontalAlignment = HorizontalAlignment.Center };
+        var toolbarPreviewStage = new Border
+        {
+            Margin = new Thickness(16, 2, 16, 12),
+            CornerRadius = new CornerRadius(10),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 14, 12, 14),
+            ClipToBounds = true,
+            Background = new LinearGradientBrush(
+                settings.DarkTheme ? Color.FromRgb(0x1b, 0x25, 0x45) : Color.FromRgb(0xd2, 0xe7, 0xfd),
+                settings.DarkTheme ? Color.FromRgb(0x15, 0x1e, 0x33) : Color.FromRgb(0xed, 0xe1, 0xf9),
+                new Point(0, 0), new Point(1, 1)),
+            Child = toolbarPreviewHost
+        };
+        toolbarPreviewStage.SetResourceReference(Border.BorderBrushProperty, "Snap.SettingsCardBorder");
+
+        AnnotationTool? previewSelectedTool = AnnotationTool.Arrow;
+        bool previewMinimalExpanded = false;
+        var stylePillButtons = new List<(ActionsBarStyle Style, Button Button)>();
+
+        void RefreshToolbarStylePreview()
+        {
+            var currentStyle = settings.ToolbarStyle;
+            var pal = SnapPalette.For(settings.DarkTheme);
+            toolbarStyleSummary.Text = ActionsBarStyleCatalog.Summary(currentStyle);
+            foreach (var (s, pill) in stylePillButtons)
+            {
+                bool active = s == currentStyle;
+                pill.BorderBrush = active ? pal.Accent : pal.SettingsCardBorder;
+                pill.BorderThickness = new Thickness(active ? 1.3 : 0.8);
+                pill.Background = active
+                    ? SnapTheme.Brush(0x0a84ff, settings.DarkTheme ? (byte)46 : (byte)26)
+                    : pal.FieldSurface;
+                pill.FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal;
+            }
+            var layout = SelectionToolbarModel.LayoutForStyle(460, true, currentStyle, previewMinimalExpanded, settings.SelectionToolbarActions);
+            var bar = ToolbarStyleChrome.BuildFloatingSelectionDock(
+                layout,
+                pal,
+                settings.DarkTheme,
+                "复制",
+                _ => null,
+                item =>
+                {
+                    if (item.Tool is { } chosenTool)
+                    {
+                        previewSelectedTool = previewSelectedTool == chosenTool ? null : chosenTool;
+                        RefreshToolbarStylePreview();
+                    }
+                },
+                () => { },
+                () => { },
+                onToggleExpand: () =>
+                {
+                    previewMinimalExpanded = !previewMinimalExpanded;
+                    RefreshToolbarStylePreview();
+                },
+                selectedTool: previewSelectedTool,
+                floating: true);
+
+            var previewStack = new StackPanel { Orientation = Orientation.Vertical, HorizontalAlignment = HorizontalAlignment.Center };
+            var miniSelection = new Border
+            {
+                Width = 360,
+                Height = 30,
+                Margin = new Thickness(0, 0, 0, 10),
+                CornerRadius = new CornerRadius(4),
+                Background = settings.DarkTheme ? SnapTheme.Brush(0x161a24, 224) : SnapTheme.Brush(0xffffff, 236),
+                BorderBrush = SnapTheme.Brush(0x7dd3fc, 230),
+                BorderThickness = new Thickness(1.2),
+                Padding = new Thickness(10, 0, 10, 0),
+                Child = new TextBlock
+                {
+                    Text = "860 × 520 · 点击按钮可预览选中态",
+                    FontSize = 10.5,
+                    Foreground = settings.DarkTheme ? SnapTheme.Brush(0xffffff, 155) : SnapTheme.Brush(0x1e293b, 145),
+                    VerticalAlignment = VerticalAlignment.Center
+                }
+            };
+            previewStack.Children.Add(miniSelection);
+            previewStack.Children.Add(bar);
+            toolbarPreviewHost.Content = previewStack;
+        }
+
+        bool syncingToolbarStyle = false;
+        void SelectToolbarStyle(ActionsBarStyle chosen)
+        {
+            if (syncingToolbarStyle) return;
+            syncingToolbarStyle = true;
+            settings.ToolbarStyle = chosen;
+            previewMinimalExpanded = false;
+            toolbarStyleBox.SelectedIndex = Math.Max(0, Array.IndexOf(ActionsBarStyleCatalog.All, chosen));
+            syncingToolbarStyle = false;
+            settings.Save();
+            RefreshToolbarStylePreview();
+        }
+
+        toolbarStyleBox.SelectionChanged += (_, _) =>
+        {
+            if (syncingToolbarStyle || toolbarStyleBox.SelectedIndex < 0 || toolbarStyleBox.SelectedIndex >= ActionsBarStyleCatalog.All.Length)
+                return;
+            SelectToolbarStyle(ActionsBarStyleCatalog.All[toolbarStyleBox.SelectedIndex]);
+        };
+
+        SettingsLayout.Row(selectionTools, "操作栏风格", toolbarStyleBox);
+        selectionTools.Children.Add(toolbarStyleSummary);
+
+        var styleStrip = new WrapPanel { Margin = new Thickness(16, 0, 16, 10) };
+        foreach (var candidateStyle in ActionsBarStyleCatalog.All)
+        {
+            var capturedStyle = candidateStyle;
+            var pillContent = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            pillContent.Children.Add(new System.Windows.Shapes.Ellipse
+            {
+                Width = 8, Height = 8, Margin = new Thickness(0, 0, 6, 0),
+                Fill = ToolbarStyleChrome.StyleAccentBrush(capturedStyle),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            pillContent.Children.Add(new TextBlock
+            {
+                Text = ActionsBarStyleCatalog.DisplayName(capturedStyle),
+                FontSize = 11.5,
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            var pill = new Button
+            {
+                Content = pillContent,
+                Padding = new Thickness(9, 4, 10, 4),
+                Margin = new Thickness(0, 0, 6, 6),
+                Cursor = System.Windows.Input.Cursors.Hand
+            };
+            pill.Click += (_, _) => SelectToolbarStyle(capturedStyle);
+            stylePillButtons.Add((capturedStyle, pill));
+            styleStrip.Children.Add(pill);
+        }
+        selectionTools.Children.Add(styleStrip);
+        selectionTools.Children.Add(toolbarPreviewStage);
+        RefreshToolbarStylePreview();
+
+        SettingsLayout.Row(selectionTools, "框选常用按钮",
+            RecordingWindow.Button("自定义…", () =>
+            {
+                if (new SelectionToolbarSettingsWindow(settings) { Owner = window }.ShowDialog() == true)
+                    RefreshToolbarStylePreview();
+            }), "调整框选后展示的按钮顺序或收纳进「更多」");
 
         var borders = SettingsLayout.Group(captureOptions, "选区边框");
         settings.SelectionBorder = SelectionBorderCatalog.ResolveStyle(settings.SelectionBorder);

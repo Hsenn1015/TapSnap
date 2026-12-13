@@ -14,7 +14,7 @@ internal sealed class SelectionToolbarSettingsWindow : Window
 {
     private readonly Settings settings;
     private readonly SnapPalette palette = SnapPalette.For(SnapTheme.IsDark);
-    private readonly StackPanel preview = new() { Orientation = Orientation.Horizontal };
+    private readonly ContentControl previewHost = new() { HorizontalAlignment = HorizontalAlignment.Center, IsHitTestVisible = false, Margin = new Thickness(0, 0, 0, 14) };
     private readonly StackPanel rows = new();
     private readonly Button add = new() { Content = "添加按钮  ⌄" };
     private readonly Button reset = new() { Content = "恢复默认布局" };
@@ -33,13 +33,7 @@ internal sealed class SelectionToolbarSettingsWindow : Window
         SnapTheme.StyleWindow(this);
 
         var layout = new StackPanel { Margin = new Thickness(20) };
-        layout.Children.Add(new Border
-        {
-            Child = preview, Height = 44, Padding = new Thickness(6, 0, 5, 0),
-            HorizontalAlignment = HorizontalAlignment.Center, CornerRadius = new CornerRadius(9),
-            Background = palette.EditorChrome, BorderBrush = palette.Border, BorderThickness = new Thickness(1),
-            IsHitTestVisible = false, Margin = new Thickness(0, 0, 0, 14)
-        });
+        layout.Children.Add(previewHost);
         var rowHeader = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
         DockPanel.SetDock(add, Dock.Right);
         rowHeader.Children.Add(add);
@@ -76,19 +70,20 @@ internal sealed class SelectionToolbarSettingsWindow : Window
     private void Refresh()
     {
         var identifiers = pinned?.Select(item => item.Id).ToArray();
+        var style = settings.ToolbarStyle;
+        var styledLayout = SelectionToolbarModel.LayoutForStyle(428, true, style, false, identifiers);
         var dock = SelectionToolbarModel.Layout(SelectionToolbarModel.Slots(396), true, identifiers);
         var items = pinned ?? [.. dock.Tools, .. dock.Outputs];
-        preview.Children.Clear();
-        foreach (var item in dock.Tools) preview.Children.Add(ToolbarGlyph.CreateButton(item.Title, item.Symbol, palette));
-        if (dock.Tools.Length > 0) preview.Children.Add(ToolbarGlyph.Divider(palette));
-        foreach (var item in dock.Outputs) preview.Children.Add(ToolbarGlyph.CreateButton(item.Title, item.Symbol, palette));
-        preview.Children.Add(ToolbarGlyph.CreateButton("更多工具与操作", "⌄", palette));
-        preview.Children.Add(ToolbarGlyph.Divider(palette));
-        preview.Children.Add(ToolbarGlyph.CreateButton("取消框选", "×", palette));
-        var confirm = ToolbarGlyph.CreateButton("复制", "✓", palette);
-        confirm.Background = palette.Primary;
-        confirm.Foreground = palette.PrimaryForeground;
-        preview.Children.Add(confirm);
+        previewHost.Content = ToolbarStyleChrome.BuildFloatingSelectionDock(
+            styledLayout,
+            palette,
+            SnapTheme.IsDark,
+            "复制",
+            _ => null,
+            _ => { },
+            () => { },
+            () => { },
+            floating: true);
 
         rows.Children.Clear();
         for (int i = 0; i < items.Length; i++)

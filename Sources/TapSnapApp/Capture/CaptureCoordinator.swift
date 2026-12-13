@@ -202,6 +202,7 @@ final class CaptureCoordinator {
                 self.environment.toast.success("已复制色值 \(colorText)")
             }
             view.borderConfiguration = captureSettings.selectionBorderConfiguration
+            view.quickToolbarStyle = captureSettings.selectionToolbarStyle
             view.showsMagnifier = captureSettings.showMagnifier
             view.showsSizeLabel = captureSettings.showSelectionSize
             view.config = environment.config

@@ -98,6 +98,37 @@ public enum ActionKind: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// 双层工作台等紧凑文本标签样式使用的精简短名。
+    public var shortTitle: String {
+        switch self {
+        case .longShot: return "长截"
+        case .horizontalLongShot: return "横截"
+        case .record: return "录屏"
+        case .edit: return "编辑"
+        case .privacy: return "隐私"
+        case .crop: return "裁剪"
+        case .pin: return "贴图"
+        case .copy: return "复制"
+        case .save: return "保存"
+        case .exportImage: return "导出"
+        case .combineImages: return "拼接"
+        case .print: return "打印"
+        case .ocr: return "OCR"
+        case .translate: return "翻译"
+        case .qrCode: return "扫码"
+        case .tableRecognize: return "表格"
+        case .formula: return "公式"
+        case .text: return "文字"
+        case .serialNumber: return "序号"
+        case .magnifier: return "放大"
+        case .spotlight: return "聚光"
+        case .pathTag: return "路径"
+        case .watermark: return "水印"
+        case .mosaic: return "马赛克"
+        default: return title
+        }
+    }
+
     public var exportsImage: Bool {
         switch self {
         case .save, .exportImage, .combineImages, .copy, .pin, .ocr, .translate, .qrCode, .tableRecognize, .formula, .print, .confirm:

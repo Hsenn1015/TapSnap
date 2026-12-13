@@ -57,7 +57,8 @@ internal sealed class SelectionWindow : Window
     private readonly Panel buttons;
     private readonly SnapPalette palette;
     private readonly bool copyOnConfirm;
-    private int dockSlots = -1;
+    private int dockWidthKey = -1;
+    private bool minimalToolbarExpanded;
     private bool ShowsEditorDock => action is CaptureAction.Edit or CaptureAction.Privacy;
     private bool ConfirmsOnRelease => action is CaptureAction.QuickCapture or CaptureAction.QuickOcr or CaptureAction.QuickTranslate;
     private bool CanEditSizeLabel => settings.ShowSelectionSize && locked && !windowsOnly && !ConfirmsOnRelease;
@@ -183,14 +184,12 @@ internal sealed class SelectionWindow : Window
         canvas.Children.Add(sizeEditor);
         buttons = ShowsEditorDock ? new StackPanel { Orientation = Orientation.Horizontal } : new WrapPanel();
         toolbar = Badge(buttons);
-        toolbar.CornerRadius = new CornerRadius(9);
         if (ShowsEditorDock)
         {
-            toolbar.Height = 44;
-            toolbar.Padding = new Thickness(6, 0, 6, 0);
-            toolbar.Background = palette.EditorChrome;
-            toolbar.BorderBrush = palette.Border;
-            toolbar.BorderThickness = new Thickness(1);
+            toolbar.Background = Brushes.Transparent;
+            toolbar.BorderThickness = new Thickness(0);
+            toolbar.Padding = new Thickness(0);
+            toolbar.CornerRadius = new CornerRadius(0);
             AutomationProperties.SetName(toolbar, "标注工具栏");
         }
         else
@@ -204,9 +203,9 @@ internal sealed class SelectionWindow : Window
             if (action == CaptureAction.LongShot)
                 buttons.Children.Add(Choice("横向长截", "向右滚动截取长图", CaptureAction.HorizontalLongShot));
             toolbar.Padding = new Thickness(6, 4, 6, 4);
-            toolbar.Background = SnapTheme.Brush(0, 204);
+            ToolbarStyleChrome.StyleActionChoiceBar(toolbar, settings.ToolbarStyle, settings.DarkTheme);
+            toolbar.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Direction = 270, Opacity = .34 };
         }
-        toolbar.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 14, ShadowDepth = 2, Direction = 270, Opacity = .27 };
         toolbar.Cursor = Cursors.Arrow;
         toolbar.MouseLeftButtonDown += (_, e) => e.Handled = true;
         canvas.Children.Add(toolbar);
@@ -1023,8 +1022,16 @@ internal sealed class SelectionWindow : Window
         }
         if (ShowsEditorDock)
         {
-            double limit = Math.Min(available.Width - 16, Math.Max(rim.Width, 44 * 9));
-            UpdateDock(SelectionToolbarModel.Slots(limit));
+            var style = settings.ToolbarStyle;
+            double styleBudget = style switch
+            {
+                ActionsBarStyle.LiquidGlass => 480,
+                ActionsBarStyle.SplitIslands or ActionsBarStyle.Precision => 520,
+                ActionsBarStyle.CompactMinimal when minimalToolbarExpanded => 720,
+                _ => 44 * 9
+            };
+            double limit = Math.Min(available.Width - 16, Math.Max(rim.Width, styleBudget));
+            UpdateDock(limit);
         }
         else buttons.MaxWidth = Math.Max(1, available.Width - 28);
         toolbar.Visibility = Visibility.Visible;
@@ -1037,56 +1044,45 @@ internal sealed class SelectionWindow : Window
         Canvas.SetTop(toolbar, available.Top + ClampPosition(top - available.Top, available.Height, height));
     }
 
-    private void UpdateDock(int slots)
+    private void UpdateDock(double availableWidth, bool force = false)
     {
-        if (dockSlots == slots) return;
-        dockSlots = slots;
-        buttons.Children.Clear();
-        var layout = SelectionToolbarModel.Layout(slots, copyOnConfirm, settings.SelectionToolbarActions);
-        Button Add(string title, string symbol, Action run, string? shortcut = null)
-        {
-            var button = ToolbarGlyph.CreateButton(title, symbol, palette, shortcut);
-            button.Click += (_, _) => run();
-            buttons.Children.Add(button);
-            return button;
-        }
-        void Choose(ToolbarItem item) => _ = Finish(item.Action, item.Tool);
+        int key = (int)Math.Round(availableWidth) * 2 + (minimalToolbarExpanded ? 1 : 0);
+        if (!force && dockWidthKey == key) return;
+        dockWidthKey = key;
+
+        var style = settings.ToolbarStyle;
+        var layout = SelectionToolbarModel.LayoutForStyle(
+            availableWidth, copyOnConfirm, style, minimalToolbarExpanded, settings.SelectionToolbarActions);
         string? Shortcut(ToolbarItem item)
         {
             var operation = item.Tool is { } tool ? OperationShortcut.ForTool(tool) : OperationShortcut.ForOutput(item.Action);
-            return operation?.Binding(settings.OperationHotkeys) is { } key ? Shortcuts.Display(key) : null;
+            return operation?.Binding(settings.OperationHotkeys) is { } k ? Shortcuts.Display(k) : null;
         }
-        foreach (var item in layout.Tools) Add(item.Title, item.Symbol, () => Choose(item), Shortcut(item));
-        if (layout.Tools.Length > 0) buttons.Children.Add(ToolbarGlyph.Divider(palette));
-        foreach (var item in layout.Outputs) Add(item.Title, item.Symbol, () => Choose(item), Shortcut(item));
-        var more = ToolbarGlyph.CreateButton("更多工具与操作", "⌄", palette);
-        more.Click += (_, _) =>
-        {
-            var menu = new ContextMenu { PlacementTarget = more, Placement = PlacementMode.Top,
-                Background = palette.Panel, Foreground = palette.Foreground, BorderBrush = palette.Border };
-            foreach (var item in layout.More)
-            {
-                var entry = new MenuItem { Header = item.Title, Icon = ToolbarGlyph.Make(item.Symbol),
-                    InputGestureText = Shortcut(item) ?? "" };
-                entry.Click += (_, _) => Choose(item);
-                menu.Items.Add(entry);
-            }
-            menu.IsOpen = true;
-        };
-        buttons.Children.Add(more);
-        buttons.Children.Add(ToolbarGlyph.Divider(palette));
-        Add("取消框选 Esc", "×", session.End);
         string baseConfirmTitle = SelectionToolbarModel.ConfirmationTitle(
             settings.CopyAfterConfirm, settings.SaveAfterConfirm, RecognitionService.ShouldScanAutomatically);
-        var title = copyOnConfirm
+        string confirmTitle = copyOnConfirm
             ? (settings.SaveAfterConfirm
                 ? baseConfirmTitle
                 : Shortcuts.WithHint(baseConfirmTitle,
                     OperationShortcut.Copy.Binding(settings.OperationHotkeys) is { } copyKey ? Shortcuts.Display(copyKey) : null))
             : "编辑 ↵";
-        var confirm = Add(title, "✓", () => _ = Finish(copyOnConfirm ? CaptureAction.Confirm : action));
-        confirm.Background = palette.Primary;
-        confirm.Foreground = palette.PrimaryForeground;
+
+        toolbar.Child = ToolbarStyleChrome.BuildFloatingSelectionDock(
+            layout,
+            palette,
+            settings.DarkTheme,
+            confirmTitle,
+            Shortcut,
+            item => _ = Finish(item.Action, item.Tool),
+            session.End,
+            () => _ = Finish(copyOnConfirm ? CaptureAction.Confirm : action),
+            onToggleExpand: () =>
+            {
+                minimalToolbarExpanded = !minimalToolbarExpanded;
+                dockWidthKey = -1;
+                Update();
+            },
+            floating: true);
     }
 
     private async Task Finish(CaptureAction act, AnnotationTool? initialTool = null)
@@ -1158,17 +1154,21 @@ internal sealed class SelectionWindow : Window
 
     private Button Choice(string title, string help, CaptureAction? act, bool primary = false)
     {
+        var style = settings.ToolbarStyle;
+        uint primaryRgb = ToolbarStyleChrome.ActionChoicePrimaryRgb(style);
+        uint primaryHoverRgb = ToolbarStyleChrome.ActionChoicePrimaryHoverRgb(style);
+        double corner = ToolbarStyleChrome.ActionChoiceButtonRadius(style);
         var scale = new ScaleTransform(1, 1);
         var button = new Button
         {
             Content = title, Width = 64, Height = 32, Margin = new Thickness(2, 0, 2, 0),
             Foreground = Brushes.White, FontSize = 12, FontWeight = primary ? FontWeights.SemiBold : FontWeights.Normal,
             ToolTip = help, Cursor = Cursors.Hand, Focusable = false, Tag = act,
-            Background = primary ? SelectionBorder.BrushFor(0x007aff) : Brushes.Transparent,
+            Background = primary ? SelectionBorder.BrushFor(primaryRgb) : Brushes.Transparent,
             RenderTransform = scale, RenderTransformOrigin = new Point(.5, .5)
         };
         var surface = new FrameworkElementFactory(typeof(Border)) { Name = "Surface" };
-        surface.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+        surface.SetValue(Border.CornerRadiusProperty, new CornerRadius(corner));
         surface.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(BackgroundProperty));
         var label = new FrameworkElementFactory(typeof(ContentPresenter));
         label.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
@@ -1177,11 +1177,11 @@ internal sealed class SelectionWindow : Window
         var template = new ControlTemplate(typeof(Button)) { VisualTree = surface };
         var hover = new Trigger { Property = IsMouseOverProperty, Value = true };
         hover.Setters.Add(new Setter(Border.BackgroundProperty,
-            SelectionBorder.BrushFor(primary ? 0x278fffu : 0xffffffu, primary ? 1 : .14), "Surface"));
+            SelectionBorder.BrushFor(primary ? primaryHoverRgb : 0xffffffu, primary ? 1 : .14), "Surface"));
         template.Triggers.Add(hover);
         var pressed = new Trigger { Property = System.Windows.Controls.Primitives.ButtonBase.IsPressedProperty, Value = true };
         pressed.Setters.Add(new Setter(Border.BackgroundProperty,
-            SnapTheme.Brush(primary ? 0x005fc8u : 0xffffffu, primary ? (byte)255 : (byte)66), "Surface"));
+            SnapTheme.Brush(primary ? primaryRgb : 0xffffffu, primary ? (byte)210 : (byte)66), "Surface"));
         template.Triggers.Add(pressed);
         button.Template = template;
         ToolTipService.SetInitialShowDelay(button, 320);

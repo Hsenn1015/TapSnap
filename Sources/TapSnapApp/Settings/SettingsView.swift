@@ -601,8 +601,33 @@ private struct CaptureSettings: View {
 
     var body: some View {
         SettingsPage(section: .capture, theme: theme) {
-            SnapSettingGroup(theme: theme) {
-                SnapSettingRow("框选工具栏", theme: theme) {
+            SnapSettingGroup("底部操作栏", theme: theme) {
+                SnapSettingRow(
+                    "操作栏风格",
+                    subtitle: config.settings.capture.selectionToolbarStyle.summary,
+                    theme: theme
+                ) {
+                    Picker("操作栏风格", selection: bind(\.capture.selectionToolbarStyle)) {
+                        ForEach(ActionsBarStyle.allCases, id: \.self) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 152)
+                }
+                toolbarStylePickerStrip
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 10)
+                ToolbarStyleLivePreview(
+                    style: config.settings.capture.selectionToolbarStyle,
+                    theme: theme,
+                    pinnedIdentifiers: config.settings.capture.selectionToolbarActions
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 12)
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("框选常用按钮", subtitle: "调整框选后展示的按钮顺序或收纳进「更多」", theme: theme) {
                     SnapButton("自定义…", theme: theme, variant: .outline, size: .sm) {
                         customizesSelectionToolbar = true
                     }
@@ -752,9 +777,60 @@ private struct CaptureSettings: View {
             }
         }
         .sheet(isPresented: $customizesSelectionToolbar) {
-            SelectionToolbarSettings(theme: theme, identifiers: config.settings.capture.selectionToolbarActions) { identifiers in
+            SelectionToolbarSettings(
+                theme: theme,
+                style: config.settings.capture.selectionToolbarStyle,
+                identifiers: config.settings.capture.selectionToolbarActions
+            ) { identifiers in
                 config.update { $0.capture.selectionToolbarActions = identifiers }
             }
+        }
+    }
+
+    private var toolbarStylePickerStrip: some View {
+        let selected = config.settings.capture.selectionToolbarStyle
+        let columns = [GridItem(.adaptive(minimum: 112), spacing: 6)]
+        return LazyVGrid(columns: columns, alignment: .leading, spacing: 6) {
+            ForEach(ActionsBarStyle.allCases, id: \.self) { style in
+                let isSelected = style == selected
+                Button {
+                    withAnimation(Interaction.toggle) {
+                        config.update { $0.capture.selectionToolbarStyle = style }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(toolbarStyleAccent(style))
+                            .frame(width: 8, height: 8)
+                        Text(style.displayName)
+                            .font(.system(size: 11, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? theme.token(.foreground) : theme.token(.mutedForeground))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(isSelected ? theme.controlAccent.opacity(theme.isDark ? 0.18 : 0.10) : theme.fieldSurface)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(isSelected ? theme.controlAccent : theme.settingsCardBorder, lineWidth: isSelected ? 1.3 : 0.8)
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func toolbarStyleAccent(_ style: ActionsBarStyle) -> Color {
+        switch style {
+        case .liquidGlass: return Color(red: 0.20, green: 0.52, blue: 1.0)
+        case .splitIslands: return Color(red: 0.35, green: 0.72, blue: 0.98)
+        case .dualTier: return Color(red: 0.42, green: 0.44, blue: 0.96)
+        case .precision: return Color(red: 0.98, green: 0.45, blue: 0.09)
+        case .compactMinimal: return Color(red: 0.14, green: 0.76, blue: 0.65)
         }
     }
 
@@ -2039,5 +2115,114 @@ private struct LongShotSettings: View {
 
     private func bind<T>(_ keyPath: WritableKeyPath<TapSnapConfig.Settings, T>) -> Binding<T> {
         Binding(get: { config.settings[keyPath: keyPath] }, set: { value in config.update { $0[keyPath: keyPath] = value } })
+    }
+}
+
+/// 截图底部操作栏实时交互预览舞台（内置可选中标注工具与极简展开体验）。
+private struct ToolbarStyleLivePreview: View {
+    var style: ActionsBarStyle
+    var theme: Theme
+    var pinnedIdentifiers: [String]?
+
+    @State private var selectedTool: ActionKind? = .arrow
+    @State private var isExpanded = false
+
+    var body: some View {
+        let pinned = SelectionToolbar.pinnedActions(from: pinnedIdentifiers)
+        GeometryReader { proxy in
+            let maxW = max(220, proxy.size.width - 28)
+            let layout = SelectionToolbar.layout(
+                availableWidth: maxW,
+                pinned: pinned,
+                singleScreen: true,
+                copiesOnConfirm: true,
+                style: style,
+                isExpanded: isExpanded
+            )
+            ZStack {
+                // 模拟真实桌面多彩壁纸 + 暗幕，直观呈现毛玻璃与悬浮投影层次
+                LinearGradient(
+                    colors: theme.isDark
+                        ? [Color(red: 0.11, green: 0.15, blue: 0.28),
+                           Color(red: 0.18, green: 0.14, blue: 0.30),
+                           Color(red: 0.08, green: 0.12, blue: 0.20)]
+                        : [Color(red: 0.80, green: 0.90, blue: 0.99),
+                           Color(red: 0.88, green: 0.85, blue: 0.98),
+                           Color(red: 0.96, green: 0.88, blue: 0.92)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )
+                Circle()
+                    .fill(Color(red: 0.22, green: 0.68, blue: 0.98).opacity(theme.isDark ? 0.26 : 0.30))
+                    .frame(width: 180, height: 180)
+                    .blur(radius: 36)
+                    .offset(x: -140, y: -25)
+                Circle()
+                    .fill(Color(red: 0.66, green: 0.36, blue: 0.96).opacity(theme.isDark ? 0.24 : 0.22))
+                    .frame(width: 160, height: 160)
+                    .blur(radius: 36)
+                    .offset(x: 150, y: 20)
+                Color.black.opacity(theme.isDark ? 0.28 : 0.08)
+
+                VStack(spacing: 10) {
+                    // 迷你模拟选区
+                    HStack(spacing: 6) {
+                        HStack(spacing: 4) {
+                            Circle().fill(Color(red: 1.0, green: 0.38, blue: 0.35)).frame(width: 6, height: 6)
+                            Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.22)).frame(width: 6, height: 6)
+                            Circle().fill(Color(red: 0.18, green: 0.80, blue: 0.44)).frame(width: 6, height: 6)
+                        }
+                        Text("860 × 520")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(theme.isDark ? Color.white.opacity(0.65) : Color.black.opacity(0.55))
+                        Spacer()
+                        Text("点击按钮可预览选中态")
+                            .font(.system(size: 10))
+                            .foregroundStyle(theme.isDark ? Color.white.opacity(0.50) : Color.black.opacity(0.45))
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(width: min(maxW, 380), height: 32)
+                    .background(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(theme.isDark ? Color(red: 0.10, green: 0.12, blue: 0.16).opacity(0.88) : Color.white.opacity(0.92))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .strokeBorder(Color(red: 0.48, green: 0.82, blue: 0.99).opacity(0.90), lineWidth: 1.25)
+                    }
+
+                    // 实时渲染当前所选风格工具栏
+                    ActionsBarView(
+                        theme: theme,
+                        style: style,
+                        presentation: .floating,
+                        selectedTool: selectedTool,
+                        resolvedLayout: layout,
+                        showsHistory: false,
+                        showsToolTips: false,
+                        confirmationTitle: "复制 ⏎",
+                        isExpanded: isExpanded,
+                        onToggleExpand: {
+                            withAnimation(Interaction.toggle) {
+                                isExpanded.toggle()
+                            }
+                        }
+                    ) { action in
+                        if action.isAnnotationTool {
+                            selectedTool = (selectedTool == action) ? nil : action
+                        }
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(theme.settingsCardBorder, lineWidth: 0.8)
+            }
+        }
+        .frame(height: style == .dualTier ? 156 : 126)
+        .onChange(of: style) { _, _ in
+            isExpanded = false
+        }
     }
 }

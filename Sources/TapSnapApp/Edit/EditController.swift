@@ -187,7 +187,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         // 标题栏占窗口高度，工具栏与边距占内容高度。
         let titlebarHeight = window.frame.height - window.contentRect(forFrameRect: window.frame).height
         let statusHeight = privacy.phase == .idle ? 0 : PrivacyStatusView.height
-        let toolbarHeight = theme.metrics.toolbarHeight
+        let toolbarHeight = max(theme.metrics.toolbarHeight, environment.config.settings.capture.selectionToolbarStyle.barHeight)
         let size = Self.contentSize(for: document.canvasSize, screen: visible.size, titlebarHeight: titlebarHeight,
                                     toolbarHeight: toolbarHeight + statusHeight, nearCapture: selection != nil,
                                     longShotDirection: longShotDirection)

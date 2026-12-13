@@ -79,6 +79,13 @@ internal sealed class Settings
     public string SelectionBorderMotion { get; set; } = "静谧折光";
     public string SelectionBorderPalette { get; set; } = "冰川白晶";
     public string[]? SelectionToolbarActions { get; set; }
+    public string SelectionToolbarStyle { get; set; } = "liquidGlass";
+    [JsonIgnore]
+    public ActionsBarStyle ToolbarStyle
+    {
+        get => ActionsBarStyleCatalog.Parse(SelectionToolbarStyle);
+        set => SelectionToolbarStyle = ActionsBarStyleCatalog.Key(value);
+    }
     public string SaveFormat { get; set; } = "png";
     public string FileNamingMode { get; set; } = nameof(CaptureFileNamingMode.DefaultTimestamp);
     public string FileNamePrefix { get; set; } = "";
