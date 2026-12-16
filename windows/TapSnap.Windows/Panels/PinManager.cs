@@ -93,6 +93,9 @@ internal sealed class PinManager
     private bool otherAppFullscreen;
     private bool quitting;
 
+    public Action<PinWindow>? OnEditPin { get; set; }
+    public Action<PinWindow>? OnAddToDropZone { get; set; }
+
     public PinManager(StatusToast toast)
     {
         this.toast = toast;
@@ -327,11 +330,36 @@ internal sealed class PinManager
         window.Show();
     }
 
+    public bool ReplaceImage(Guid id, BitmapSource newImage)
+    {
+        var pin = open.FirstOrDefault(p => p.Info.Id == id);
+        if (pin == null) return false;
+        long bytes = ContentBytes(newImage);
+        pin.ReplaceImage(newImage, bytes);
+        try
+        {
+            Directory.CreateDirectory(folder);
+            if (bytes <= MaximumContentBytes) Images.Save(newImage, PathFor(id));
+            Save();
+        }
+        catch (IOException) { }
+        pin.Activate();
+        Keyboard.Focus(pin);
+        return true;
+    }
+
     private PinWindow Show(PinInfo info, BitmapSource image, bool activate = false, Action? onPresented = null,
                            DrawingRect? captured = null)
     {
-        var pin = new PinWindow(info, image, preferences, toast, style =>
-            SetPreferences(preferences with { Shadow = true, ShadowStyle = style }), captured);
+        var pin = new PinWindow(
+            info,
+            image,
+            preferences,
+            toast,
+            style => SetPreferences(preferences with { Shadow = true, ShadowStyle = style }),
+            captured,
+            onEdit: w => OnEditPin?.Invoke(w),
+            onAddToDropZone: w => OnAddToDropZone?.Invoke(w));
         open.Add(pin);
         pin.Changed += Save;
         pin.Closed += (_, _) =>
@@ -589,12 +617,14 @@ internal sealed class PinWindow : Window
     public PinInfo Info { get; set; }
     public BitmapSource Image { get; private set; }
     public event Action? Changed;
-    private readonly BitmapSource original;
+    private BitmapSource original;
     private readonly Border imageFrame;
     private readonly Image imageView;
     private readonly PinTextSelectionOverlay textOverlay;
-    private readonly Color ambientColor;
+    private Color ambientColor;
     private readonly Action<string>? selectShadowStyle;
+    private readonly Action<PinWindow>? onEdit;
+    private readonly Action<PinWindow>? onAddToDropZone;
     private readonly DispatcherTimer persistTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly DispatcherTimer zoomSettleTimer = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private CancellationTokenSource? ocrCts;
@@ -608,11 +638,14 @@ internal sealed class PinWindow : Window
     private long lastZoomTick;
 
     public PinWindow(PinInfo info, BitmapSource image, PinPreferences preferences, StatusToast toast,
-                     Action<string>? selectShadowStyle = null, DrawingRect? captured = null)
+                     Action<string>? selectShadowStyle = null, DrawingRect? captured = null,
+                     Action<PinWindow>? onEdit = null, Action<PinWindow>? onAddToDropZone = null)
     {
         Info = info;
         this.preferences = preferences;
         this.selectShadowStyle = selectShadowStyle;
+        this.onEdit = onEdit;
+        this.onAddToDropZone = onAddToDropZone;
         original = Image = image;
         ambientColor = PinShadowCatalog.SampleAmbientColor(image);
         Title = "TapSnap 贴图";
@@ -761,6 +794,7 @@ internal sealed class PinWindow : Window
         {
             Add("复制文字", () => Clipboard.SetText(Info.SourceText!));
             Add("复制为图片", () => Images.Copy(Image));
+            Add("移入暂存空间", () => this.onAddToDropZone?.Invoke(this));
         }
         else
         {
@@ -775,6 +809,7 @@ internal sealed class PinWindow : Window
                 }
             };
             ContextMenu.Items.Add(copySelectedMenuItem);
+            Add("重新编辑…", () => this.onEdit?.Invoke(this));
             Add("复制", () => Images.Copy(Image));
             var recognize = new MenuItem { Header = "识别并复制文字" };
             recognize.Click += async (_, _) =>
@@ -787,6 +822,7 @@ internal sealed class PinWindow : Window
                 finally { Closed -= Cancel; recognize.IsEnabled = true; }
             };
             ContextMenu.Items.Add(recognize);
+            Add("移入暂存空间", () => this.onAddToDropZone?.Invoke(this));
         }
         PreviewKeyDown += (_, e) =>
         {
@@ -796,10 +832,18 @@ internal sealed class PinWindow : Window
                 textOverlay.ClearSelection();
                 return;
             }
-            if (e.Key is Key.Escape or Key.Delete or Key.Back)
+            if (e.Key is Key.Escape or Key.Delete or Key.Back ||
+                (e.Key == Key.W && Keyboard.Modifiers == ModifierKeys.Control))
             {
                 e.Handled = true;
                 Close();
+                return;
+            }
+            if ((e.Key == Key.E && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Control) &&
+                string.IsNullOrEmpty(Info.SourceText))
+            {
+                e.Handled = true;
+                this.onEdit?.Invoke(this);
                 return;
             }
             if (e.Key == Key.C && Keyboard.Modifiers == ModifierKeys.Control)
@@ -840,6 +884,37 @@ internal sealed class PinWindow : Window
         ContextMenu.Items.Add(shadowMenu);
         Add("鼠标穿透", () => SetClickThrough(true));
         Add("关闭", Close);
+    }
+
+    public void ReplaceImage(BitmapSource updated, long contentBytes)
+    {
+        original = Image = updated;
+        ambientColor = PinShadowCatalog.SampleAmbientColor(updated);
+        imageView.Source = updated;
+        double inset = FrameInset(preferences);
+        double scale = Math.Max(1.0, Desktop.ScaleForMonitor(Desktop.CursorMonitor));
+        double logicalW = updated.DpiX > 0 ? updated.PixelWidth * 96d / updated.DpiX : updated.PixelWidth / scale;
+        double logicalH = updated.DpiY > 0 ? updated.PixelHeight * 96d / updated.DpiY : updated.PixelHeight / scale;
+        double newW = Math.Max(32, logicalW + inset * 2);
+        double newH = Math.Max(32, logicalH + inset * 2);
+        Width = newW;
+        Height = newH;
+        Info = Info with
+        {
+            Width = newW,
+            Height = newH,
+            ContentBytes = contentBytes,
+            QuarterTurns = 0,
+            FlipHorizontal = false,
+            FlipVertical = false,
+            SourceText = null
+        };
+        ocrCts?.Cancel();
+        ocrStarted = false;
+        textOverlay.SetLines([], updated.PixelWidth, updated.PixelHeight);
+        UpdateShadow();
+        EnsurePinOcr();
+        Changed?.Invoke();
     }
 
     public void SetClickThrough(bool value)

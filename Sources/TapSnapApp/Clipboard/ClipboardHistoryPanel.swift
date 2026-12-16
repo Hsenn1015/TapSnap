@@ -747,7 +747,7 @@ struct ClipboardHistoryView: View {
 
     private func footer(isSplit: Bool) -> some View {
         HStack(spacing: 8) {
-            Label("仅保存在本机 · 最多 \(ClipboardHistory.capacity) 条", systemImage: "lock")
+            Label("仅保存在本机 · 最多 \(history.maxItems) 条", systemImage: "lock")
                 .lineLimit(1)
             Spacer(minLength: 8)
             if isSplit {

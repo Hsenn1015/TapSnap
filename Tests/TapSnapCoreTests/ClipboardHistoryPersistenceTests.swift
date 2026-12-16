@@ -198,6 +198,28 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
         restored.stop()
     }
 
+    func testClipboardCustomMaxItemsAndDynamicPruning() throws {
+        let directory = storage()
+        let board = pasteboard()
+        let history = ClipboardHistory(storageDirectory: directory, pasteboard: board, maxItems: 120)
+        XCTAssertEqual(history.maxItems, 120)
+
+        for i in 0..<80 { write("entry-\(i)", to: board, history: history) }
+        XCTAssertEqual(history.entries.count, 80)
+
+        let oldest = try XCTUnwrap(history.entries.last)
+        history.togglePin(oldest.id)
+        history.setMaxItems(30)
+        XCTAssertEqual(history.maxItems, 30)
+        XCTAssertEqual(history.entries.count, 30)
+        XCTAssertTrue(history.entries.contains { $0.id == oldest.id && $0.isPinned })
+
+        write("entry-70", to: board, history: history)
+        XCTAssertEqual(history.entries.first?.textValue, "entry-70")
+        XCTAssertEqual(history.entries.filter { $0.textValue == "entry-70" }.count, 1)
+        history.stop()
+    }
+
     func testClipboardSettingsAndDropGalleryDefaults() throws {
         let defaults = Settings.withDefaultShortcuts()
         XCTAssertNotNil(defaults.shortcuts[ShortcutAction.showGallery.rawValue])

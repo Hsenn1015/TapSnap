@@ -43,18 +43,33 @@ final class PinTransfer {
     func copy(_ image: CGImage, scale: CGFloat = 1, sourceTopLeft: CGPoint? = nil,
               kind: ClipMetaData.Kind = .screenshot, to pasteboard: NSPasteboard = .general,
               successMessage: String = "已复制到剪贴板") -> Bool {
+        guard writeToPasteboard(image, scale: scale, sourceTopLeft: sourceTopLeft, kind: kind, to: pasteboard, notifyError: true) else {
+            return false
+        }
+        environment.toast.success(successMessage)
+        return true
+    }
+
+    /// 静默写入剪贴板（用于截图进入编辑页或贴图时后台自动复制，不弹多余提示）。
+    @discardableResult
+    func copySilently(_ image: CGImage, scale: CGFloat = 1, sourceTopLeft: CGPoint? = nil,
+                      kind: ClipMetaData.Kind = .screenshot, to pasteboard: NSPasteboard = .general) -> Bool {
+        writeToPasteboard(image, scale: scale, sourceTopLeft: sourceTopLeft, kind: kind, to: pasteboard, notifyError: false)
+    }
+
+    private func writeToPasteboard(_ image: CGImage, scale: CGFloat, sourceTopLeft: CGPoint?,
+                                   kind: ClipMetaData.Kind, to pasteboard: NSPasteboard, notifyError: Bool) -> Bool {
         let meta = ClipMetaData(kind: kind, pixelWidth: image.width, pixelHeight: image.height,
                                 scale: scale, sourceTopLeft: sourceTopLeft)
         guard let item = Self.pasteboardItem(for: image, metadata: meta) else {
-            environment.toast.error("无法生成剪贴板图片")
+            if notifyError { environment.toast.error("无法生成剪贴板图片") }
             return false
         }
         pasteboard.clearContents()
         guard pasteboard.writeObjects([item]) else {
-            environment.toast.error("无法写入剪贴板，请重试")
+            if notifyError { environment.toast.error("无法写入剪贴板，请重试") }
             return false
         }
-        environment.toast.success(successMessage)
         return true
     }
 

@@ -594,6 +594,20 @@ public enum CaptureFileNamingMode: String, CaseIterable, Codable, Hashable, Send
     }
 }
 
+public enum DropZoneMode: String, CaseIterable, Codable, Hashable, Sendable {
+    /// 贴边暂存架（液态磁吸滑出动效）
+    case edgeShelf
+    /// Dropover 悬浮舱（灵动岛水滴膨胀动效 + 扇形叠放/展开）
+    case floatingPod
+
+    public var displayName: String {
+        switch self {
+        case .edgeShelf: return "贴边暂存架"
+        case .floatingPod: return "Dropover 悬浮舱"
+        }
+    }
+}
+
 /// 全部可持久化配置。字段按功能分组，字段名即 JSON key。
 ///
 /// 按功能分组的 Codable 数据模型，可一次性读写。
@@ -924,9 +938,22 @@ public struct Settings: Codable, Hashable, Sendable {
     public struct Clipboard: Codable, Hashable, Sendable {
         public var windowWidth: Double = 690
         public var windowHeight: Double = 480
+        private var maxItemsRaw: Int?
         private var galleryStyleRaw: String?
         private var galleryEdgeRaw: String?
         private var galleryMaxItemsRaw: Int?
+        private var dropZoneModeRaw: String?
+        private var dropZoneEdgeRaw: String?
+        private var dropZoneAutoEdgeRevealRaw: Bool?
+
+        /// 剪贴板历史最大保留条数（20 ~ 1000 条，默认 50 条）。
+        public var maxItems: Int {
+            get { min(1000, max(20, maxItemsRaw ?? 50)) }
+            set {
+                let clamped = min(1000, max(20, newValue))
+                maxItemsRaw = clamped == 50 ? nil : clamped
+            }
+        }
 
         public var galleryStyle: DropGalleryStyle {
             get { galleryStyleRaw.flatMap(DropGalleryStyle.init(rawValue:)) ?? .twistedHemp }
@@ -947,22 +974,48 @@ public struct Settings: Codable, Hashable, Sendable {
             }
         }
 
+        /// Drop Zone 暂存空间形态（贴边暂存架 / Dropover 悬浮舱）。
+        public var dropZoneMode: DropZoneMode {
+            get { dropZoneModeRaw.flatMap(DropZoneMode.init(rawValue:)) ?? .edgeShelf }
+            set { dropZoneModeRaw = newValue == .edgeShelf ? nil : newValue.rawValue }
+        }
+
+        /// Drop Zone 贴边停靠侧（默认屏幕右侧）。
+        public var dropZoneEdge: DropGalleryEdge {
+            get { dropZoneEdgeRaw.flatMap(DropGalleryEdge.init(rawValue:)) ?? .right }
+            set { dropZoneEdgeRaw = newValue == .right ? nil : newValue.rawValue }
+        }
+
+        /// 拖拽文件靠近屏幕边缘时是否自动滑出 Drop Zone（默认开启）。
+        public var dropZoneAutoEdgeReveal: Bool {
+            get { dropZoneAutoEdgeRevealRaw ?? true }
+            set { dropZoneAutoEdgeRevealRaw = newValue ? nil : false }
+        }
+
         public init() {}
 
         private enum CodingKeys: String, CodingKey {
             case windowWidth, windowHeight
+            case maxItemsRaw = "maxItems"
             case galleryStyleRaw = "galleryStyle"
             case galleryEdgeRaw = "galleryEdge"
             case galleryMaxItemsRaw = "galleryMaxItems"
+            case dropZoneModeRaw = "dropZoneMode"
+            case dropZoneEdgeRaw = "dropZoneEdge"
+            case dropZoneAutoEdgeRevealRaw = "dropZoneAutoEdgeReveal"
         }
 
         public init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             windowWidth = max(360, min(1400, try values.decodeIfPresent(Double.self, forKey: .windowWidth) ?? 690))
             windowHeight = max(400, min(1200, try values.decodeIfPresent(Double.self, forKey: .windowHeight) ?? 480))
+            maxItemsRaw = try values.decodeIfPresent(Int.self, forKey: .maxItemsRaw)
             galleryStyleRaw = try values.decodeIfPresent(String.self, forKey: .galleryStyleRaw)
             galleryEdgeRaw = try values.decodeIfPresent(String.self, forKey: .galleryEdgeRaw)
             galleryMaxItemsRaw = try values.decodeIfPresent(Int.self, forKey: .galleryMaxItemsRaw)
+            dropZoneModeRaw = try values.decodeIfPresent(String.self, forKey: .dropZoneModeRaw)
+            dropZoneEdgeRaw = try values.decodeIfPresent(String.self, forKey: .dropZoneEdgeRaw)
+            dropZoneAutoEdgeRevealRaw = try values.decodeIfPresent(Bool.self, forKey: .dropZoneAutoEdgeRevealRaw)
         }
     }
 
@@ -1020,6 +1073,8 @@ public struct Settings: Codable, Hashable, Sendable {
             KeyBinding(keyCode: 4, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
         settings.shortcuts[ShortcutAction.showGallery.rawValue] =
             KeyBinding(keyCode: 5, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
+        settings.shortcuts[ShortcutAction.showDropZone.rawValue] =
+            KeyBinding(keyCode: 2, modifiers: GlobalShortcut.Combo.option | GlobalShortcut.Combo.shift)
         return settings
     }
 }

@@ -47,11 +47,14 @@ final class AppEnvironment {
     lazy var pinTransfer = PinTransfer(environment: self)
     lazy var shortcutCenter = ShortcutCenter(environment: self)
 
-    let clipboardHistory = ClipboardHistory()
+    let clipboardHistory: ClipboardHistory
+    let dropZoneStore = DropZoneStore()
     private var hasClipboardPanel = false
     private var hasDropGalleryPanel = false
+    private var hasDropZonePanel = false
     private var clipboardPanelLoaded: Bool { hasClipboardPanel }
     private var dropGalleryPanelLoaded: Bool { hasDropGalleryPanel }
+    private var dropZonePanelLoaded: Bool { hasDropZonePanel }
 
     lazy var clipboardPanel: ClipboardHistoryPanel = {
         hasClipboardPanel = true
@@ -107,6 +110,12 @@ final class AppEnvironment {
         recognizeImage: { [unowned self] image in
             self.ocrCoordinator.recognizeSilently(image)
         },
+        addToDropZone: { [unowned self] image in
+            if self.dropZoneStore.addImage(image) != nil {
+                self.toast.success("已移入暂存空间")
+                self.dropZonePanel.show()
+            }
+        },
         openHistory: { [unowned self] in
             self.clipboardPanel.show()
         },
@@ -117,6 +126,31 @@ final class AppEnvironment {
             self.toast.success(message)
         }
     )
+    }()
+    lazy var dropZonePanel: DropZonePanel = {
+        hasDropZonePanel = true
+        return DropZonePanel(
+            store: dropZoneStore,
+            config: config,
+            theme: { [unowned self] in self.theme },
+            pinImageAt: { [unowned self] image, point in
+                if let point {
+                    let scale = NSScreen.screens.first { $0.frame.contains(point) }?.backingScaleFactor
+                        ?? NSScreen.main?.backingScaleFactor ?? 1
+                    let size = CGSize(width: CGFloat(image.width) / max(1, scale), height: CGFloat(image.height) / max(1, scale))
+                    let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
+                    self.pinGroups.show(image, at: origin, scale: max(1, scale))
+                } else {
+                    self.pinGroups.show(image, from: nil, scale: 1)
+                }
+            },
+            copyImageSilently: { [unowned self] image in
+                self.pinTransfer.copySilently(image, scale: 1, kind: .screenshot)
+            },
+            notify: { [unowned self] message in
+                self.toast.success(message)
+            }
+        )
     }()
     lazy var pinGroupsPanel = PinGroupsPanel(
         groups: pinGroups,
@@ -131,6 +165,7 @@ final class AppEnvironment {
     private var settingsWindow: NSWindow?
     private var settingsAppearanceObservation: AnyCancellable?
     private var captureProtectionObservation: AnyCancellable?
+    private var clipboardCapacityObservation: AnyCancellable?
     @MainActor lazy var accessibilityPermission = AccessibilityPermissionGuideController(
         theme: { [unowned self] in self.theme },
         onAuthorized: { [weak self] in self?.shortcutCenter.retryFailedRegistrations() }
@@ -144,6 +179,7 @@ final class AppEnvironment {
     init(config: ConfigStore = .shared, pinGroups: PinGroupManager? = nil,
          selectScreenshotFile: ((ImageFormat, URL) -> URL?)? = nil) {
         self.config = config
+        self.clipboardHistory = ClipboardHistory(maxItems: config.settings.clipboard.maxItems)
         self.selectScreenshotFile = selectScreenshotFile
         self.palette = ColorPaletteStore()
         self.toast = ToastCenter.shared
@@ -152,6 +188,25 @@ final class AppEnvironment {
         self.stitcher = FrameStitcher()
         self.pinGroups = pinGroups ?? PinGroupManager(config: config)
         self.pinGroups.recognizeImageText = { [weak self] image in self?.ocrCoordinator.recognizeSilently(image) }
+        self.pinGroups.editPin = { [weak self] item in self?.reeditPin(item) }
+        self.pinGroups.addToDropZone = { [weak self] item in
+            guard let self else { return }
+            if let text = item.sourceText {
+                if self.dropZoneStore.addText(text) != nil {
+                    self.toast.success("已移入暂存空间")
+                    self.dropZonePanel.show()
+                }
+            } else if self.dropZoneStore.addImage(item.image) != nil {
+                self.toast.success("已移入暂存空间")
+                self.dropZonePanel.show()
+            }
+        }
+        self.clipboardCapacityObservation = config.$settings
+            .map(\.clipboard.maxItems)
+            .removeDuplicates()
+            .sink { [weak self] maxItems in
+                self?.clipboardHistory.setMaxItems(maxItems)
+            }
         self.captureProtectionObservation = config.$settings
             .map(\.capture.allowSelfCapture)
             .removeDuplicates()
@@ -178,6 +233,7 @@ final class AppEnvironment {
             ToolBallController.shared.refreshCaptureProtection()
             if clipboardPanelLoaded { clipboardPanel.refreshCaptureProtection() }
             if dropGalleryPanelLoaded { dropGalleryPanel.refreshCaptureProtection() }
+            if dropZonePanelLoaded { dropZonePanel.refreshCaptureProtection() }
         }
     }
 
@@ -282,7 +338,7 @@ final class AppEnvironment {
 
     func openEditor(image: CGImage, scale: CGFloat, captureRect: CGRect? = nil, captureScreen: ScreenDescriptor? = nil,
                     outputOptions: ScreenshotOutputOptions? = nil, forcePrivacy: Bool = false, reviewedAction: ActionKind? = nil,
-                    initialAction: ActionKind? = nil, restoring document: EditDocument? = nil) {
+                    initialAction: ActionKind? = nil, editingPinID: UUID? = nil, restoring document: EditDocument? = nil) {
         let requiresPrivacyReview = forcePrivacy || config.settings.privacy.enabled || reviewedAction == .copy || reviewedAction == .save
             || reviewedAction == .confirm || reviewedAction == .print || reviewedAction == .qrCode
         let controller = EditController(
@@ -295,9 +351,18 @@ final class AppEnvironment {
             outputOptions: outputOptions,
             scanPrivacyOnOpen: forcePrivacy || config.settings.privacy.enabled,
             requiresPrivacyReview: requiresPrivacyReview,
-            reviewedAction: reviewedAction, restoring: document
+            reviewedAction: reviewedAction, editingPinID: editingPinID, restoring: document
         )
         presentEditor(controller, initialAction: initialAction)
+    }
+
+    /// 右键贴图「重新编辑…」：将当前贴图送入标注编辑器，确认或贴图后原地更新原贴图并后台复制。
+    func reeditPin(_ item: PinItem) {
+        let desktopTop = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
+        let sourceTopLeft = CGPoint(x: item.frame.minX, y: desktopTop - item.frame.maxY)
+        let document = EditDocument(baseImage: item.image, scale: item.scale, capturedAt: item.createdAt,
+                                    sourceTopLeft: sourceTopLeft)
+        openEditor(image: item.image, scale: item.scale, editingPinID: item.id, restoring: document)
     }
 
     func rememberCapture(_ document: EditDocument, privateCapture: Bool) {

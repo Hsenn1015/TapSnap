@@ -3,7 +3,7 @@ import Foundation
 import TapSnapCore
 import TapSnapImageIO
 
-/// 本机剪贴板历史，最多 50 条、128 MB 解码内容；清空同时删除落盘内容。
+/// 本机剪贴板历史，支持自定义最大保留条数（20 ~ 1000，默认 50 条）；清空同时删除落盘内容。
 final class ClipboardHistory: ObservableObject {
     struct Entry: Identifiable {
         enum Content {
@@ -70,23 +70,37 @@ final class ClipboardHistory: ObservableObject {
     private struct Manifest: Codable { var entries: [SavedEntry] }
 
     static let capacity = 50
+    static let minimumCapacity = 20
+    static let maximumCapacity = 1000
     static let maximumTextLength = 20_000
     static let maximumContentBytes = 128 * 1_024 * 1_024
+    static let expandedContentBytesCap = 512 * 1_024 * 1_024
     @Published private(set) var entries: [Entry] = []
+    @Published private(set) var maxItems: Int
     private let archive: LocalImageArchive<Manifest>
     private let pasteboard: NSPasteboard
-    private let byteLimit: Int
+    private let explicitByteLimit: Int?
     private var timer: Timer?
     private var lastChangeCount: Int
 
+    private var effectiveByteLimit: Int {
+        if let explicitByteLimit { return explicitByteLimit }
+        // 调大最大条数时同步放宽字节预算上限，防止大条数被默认 128 MB 提前淘汰。
+        let scaled = max(Self.maximumContentBytes, maxItems * 2 * 1_024 * 1_024)
+        return min(Self.expandedContentBytesCap, scaled)
+    }
+
     init(storageDirectory: URL = AppPaths.applicationSupport.appendingPathComponent("clipboard-history", isDirectory: true),
-         pasteboard: NSPasteboard = .general, byteLimit: Int = ClipboardHistory.maximumContentBytes) {
+         pasteboard: NSPasteboard = .general,
+         maxItems: Int = ClipboardHistory.capacity,
+         byteLimit: Int? = nil) {
         archive = LocalImageArchive(directory: storageDirectory)
         self.pasteboard = pasteboard
-        self.byteLimit = byteLimit
+        self.maxItems = min(Self.maximumCapacity, max(Self.minimumCapacity, maxItems))
+        self.explicitByteLimit = byteLimit
         lastChangeCount = pasteboard.changeCount
         if let manifest = archive.load() {
-            entries = manifest.entries.prefix(Self.capacity).compactMap { stored in
+            entries = manifest.entries.prefix(self.maxItems).compactMap { stored in
                 let pinned = stored.isPinned ?? false
                 if let text = stored.text {
                     return Entry(id: stored.id, date: stored.date, content: .text(String(text.prefix(Self.maximumTextLength))), isPinned: pinned)
@@ -95,6 +109,18 @@ final class ClipboardHistory: ObservableObject {
                 return Entry(id: stored.id, date: stored.date, content: .image(image), isPinned: pinned)
             }
             enforceLimit()
+        }
+    }
+
+    /// 动态调整最大历史条数，缩小上限时立即按淘汰策略裁剪并落盘。
+    func setMaxItems(_ newValue: Int) {
+        let clamped = min(Self.maximumCapacity, max(Self.minimumCapacity, newValue))
+        guard clamped != maxItems else { return }
+        maxItems = clamped
+        let before = entries.count
+        enforceLimit()
+        if entries.count != before {
+            persist()
         }
     }
 
@@ -206,9 +232,21 @@ final class ClipboardHistory: ObservableObject {
     }
 
     private func append(_ entry: Entry) {
-        if case .text(let incoming) = entry.content,
-           case .text(let existing)? = entries.first?.content, incoming == existing { return }
-        guard contentBytes(entry) <= byteLimit else { return }
+        if case .text(let incoming) = entry.content {
+            if case .text(let existing)? = entries.first?.content, incoming == existing { return }
+            // 全历史文本去重：若已有相同文本，置顶刷新时间戳并保留钉住状态。
+            if let existingIndex = entries.firstIndex(where: { $0.textValue == incoming }) {
+                let wasPinned = entries[existingIndex].isPinned
+                entries.remove(at: existingIndex)
+                var refreshed = entry
+                refreshed.isPinned = wasPinned
+                entries.insert(refreshed, at: 0)
+                enforceLimit()
+                persist()
+                return
+            }
+        }
+        guard contentBytes(entry) <= effectiveByteLimit else { return }
         entries.insert(entry, at: 0)
         enforceLimit()
         persist()
@@ -222,15 +260,16 @@ final class ClipboardHistory: ObservableObject {
     }
 
     private func enforceLimit() {
-        while entries.count > Self.capacity {
+        while entries.count > maxItems {
             if let victim = entries.lastIndex(where: { !$0.isPinned }) {
                 entries.remove(at: victim)
             } else {
                 entries.removeLast()
             }
         }
+        let budget = effectiveByteLimit
         var bytes = entries.reduce(0) { $0 + contentBytes($1) }
-        while bytes > byteLimit, !entries.isEmpty {
+        while bytes > budget, !entries.isEmpty {
             let victim = entries.lastIndex(where: { !$0.isPinned }) ?? (entries.count - 1)
             bytes -= contentBytes(entries.remove(at: victim))
         }

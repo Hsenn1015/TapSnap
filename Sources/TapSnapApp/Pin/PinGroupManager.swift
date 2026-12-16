@@ -59,6 +59,8 @@ final class PinGroupManager: ObservableObject {
     private var hiddenGroups: Set<String> = []
     private var panels: [UUID: PinPanel] = [:]
     var recognizeImageText: ((CGImage) -> Task<Void, Never>?)?
+    var editPin: ((PinItem) -> Void)?
+    var addToDropZone: ((PinItem) -> Void)?
     private var ambientPalettes: [UUID: (imageID: UUID, palette: PinAmbientPalette)] = [:]
     private final class ZoomSession {
         var currentScale: CGFloat
@@ -257,7 +259,7 @@ final class PinGroupManager: ObservableObject {
         let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
         let frame = Self.initialFrame(size: size, sourceTopLeft: sourceTopLeft, desktopTop: desktopTop,
                                       screens: screens.map(\.frame), pointer: pointer, visible: visible)
-        return add(image, frame: frame, scale: scale, sourceText: sourceText)
+        return add(image, frame: frame, scale: scale, sourceText: sourceText, focusNewPin: true)
     }
 
     /// 先把贴图放到位，再在同一次窗口更新中撤下框选、编辑器或长图预览。
@@ -286,24 +288,65 @@ final class PinGroupManager: ObservableObject {
     func show(_ image: CGImage, at origin: CGPoint, scale: CGFloat = 1, group: String? = nil, sourceText: String? = nil) -> PinItem {
         let scale = max(0.1, scale)
         let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
-        return add(image, frame: CGRect(origin: origin, size: size), scale: scale, group: group, sourceText: sourceText)
+        return add(image, frame: CGRect(origin: origin, size: size), scale: scale, group: group, sourceText: sourceText, focusNewPin: true)
     }
 
-    private func add(_ image: CGImage, frame: CGRect, scale: CGFloat, group: String? = nil, sourceText: String? = nil) -> PinItem {
+    private func add(_ image: CGImage, frame: CGRect, scale: CGFloat, group: String? = nil, sourceText: String? = nil, focusNewPin: Bool = false) -> PinItem {
         let item = PinItem(image: image, frame: frame, opacity: pinSettings.defaultOpacity,
                            isAlwaysOnTop: pinSettings.alwaysOnTop, scale: scale, group: group, sourceText: sourceText)
-        add(item)
+        add(item, focusNewPin: focusNewPin)
         return item
     }
 
-    func add(_ item: PinItem) {
+    func add(_ item: PinItem, focusNewPin: Bool = false) {
         if let group = item.group, !groupNames.contains(group) { groupNames.append(group); groupNames.sort() }
         items.removeAll { $0.id == item.id }
         items.append(item)
         if presentsWindows { present(item) }
         enforceLimits()
         refreshVisibility()
+        if focusNewPin { focus(item.id) }
         persist()
+    }
+
+    /// 让指定贴图获得键盘焦点，贴出后可直接按 Esc / ⌘W 关闭或按 ⌘C 复制。
+    func focus(_ id: UUID) {
+        guard presentsWindows, let item = items.first(where: { $0.id == id }),
+              !item.isClickThrough, let panel = panels[id], panel.isVisible else { return }
+        if !NSApp.isActive {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        panel.makeKey()
+        if let view = panel.contentView {
+            panel.makeFirstResponder(view)
+        }
+    }
+
+    /// 原地替换已存在贴图的图像（供右键「重新编辑」完成后更新）。
+    @discardableResult
+    func replaceImage(_ id: UUID, with image: CGImage, scale: CGFloat) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        let safeScale = max(0.1, scale)
+        let oldFrame = items[index].frame
+        let newSize = CGSize(width: max(24, CGFloat(image.width) / safeScale),
+                             height: max(24, CGFloat(image.height) / safeScale))
+        // 保持左上角对齐，避免编辑裁剪后窗口跳动。
+        let newOrigin = CGPoint(x: oldFrame.minX, y: oldFrame.maxY - newSize.height)
+        let newFrame = CGRect(origin: newOrigin, size: newSize)
+        items[index].imageID = UUID()
+        items[index].image = image
+        items[index].scale = safeScale
+        items[index].frame = newFrame
+        items[index].sourceText = nil
+        ambientPalettes.removeValue(forKey: id)
+        if let panel = panels[id] {
+            panel.setFrame(newFrame, display: true)
+        }
+        updatePanel(items[index])
+        refreshVisibility()
+        focus(id)
+        persist()
+        return true
     }
 
     private func present(_ item: PinItem) {
@@ -311,6 +354,14 @@ final class PinGroupManager: ObservableObject {
         let panel = PinPanel(frame: item.frame)
         let view = PinImageView(item: item)
         view.onClose = { [weak self] in self?.close(item.id) }
+        view.onEdit = { [weak self] in
+            guard let self, let current = self.items.first(where: { $0.id == item.id }) else { return }
+            self.editPin?(current)
+        }
+        view.onAddToDropZone = { [weak self] in
+            guard let self, let current = self.items.first(where: { $0.id == item.id }) else { return }
+            self.addToDropZone?(current)
+        }
         view.onCopy = { [weak self] in self?.copyToPasteboard(item.id) }
         view.onCopyImage = { [weak self] in self?.copyImageToPasteboard(item.id) }
         view.onRecognizeText = { [weak self] image in self?.recognizeImageText?(image) }

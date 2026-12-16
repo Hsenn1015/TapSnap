@@ -122,6 +122,14 @@ final class PinPanel: NSPanel, NSWindowDelegate {
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func performClose(_ sender: Any?) {
+        if let pinView = contentView as? PinImageView {
+            pinView.onClose?()
+        } else {
+            close()
+        }
+    }
 }
 
 // MARK: - 贴图原位 Vision 字符级选字模型与绘制层
@@ -277,6 +285,8 @@ final class PinImageView: NSView {
         }
     }
     var onClose: (() -> Void)?
+    var onEdit: (() -> Void)?
+    var onAddToDropZone: (() -> Void)?
     var onCopy: (() -> Void)?
     var onCopyImage: (() -> Void)?
     var onRecognizeText: ((CGImage) -> Task<Void, Never>?)?
@@ -694,9 +704,9 @@ final class PinImageView: NSView {
             return
         }
 
-        // 3. 空白处或按住 Option：清除选字，支持双击关闭或拖动贴图
+        // 3. 空白处或按住 Option：清除选字，激活键盘焦点（支持直接 Esc / ⌘W / ⌘C），支持双击关闭或拖动贴图
         clearTextSelection()
-        window?.makeFirstResponder(self)
+        activateForKeyboardCopy()
         if event.clickCount == 2, doubleClickToClose {
             onClose?()
             return
@@ -754,33 +764,56 @@ final class PinImageView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.keyCode == 8,
-           let selected = activeSelectedText {
-            copySelectedText(selected)
-            return true
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            if event.keyCode == 13 { // ⌘W 移除贴图
+                onClose?()
+                return true
+            }
+            if event.keyCode == 14, item.sourceText == nil { // ⌘E 重新编辑
+                onEdit?()
+                return true
+            }
+            if event.keyCode == 8, let selected = activeSelectedText {
+                copySelectedText(selected)
+                return true
+            }
         }
         return super.performKeyEquivalent(with: event)
     }
 
-    /// 点中贴图后按 Delete / 退格删掉它，Esc 先清选字再关窗；⌘C 有选字时复制选中文字，否则复制贴图。
+    /// 点中贴图后按 Esc / ⌘W / Delete / 退格移除贴图（Esc 有选字时先清选字）；⌘C 复制；E / ⌘E 重新编辑。
     override func keyDown(with event: NSEvent) {
-        if event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command, event.keyCode == 8 {
-            if let selected = activeSelectedText {
-                copySelectedText(selected)
-            } else {
-                onCopy?()
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags == .command {
+            if event.keyCode == 13 { // ⌘W
+                onClose?()
+                return
             }
-            return
+            if event.keyCode == 14, item.sourceText == nil { // ⌘E
+                onEdit?()
+                return
+            }
+            if event.keyCode == 8 { // ⌘C
+                if let selected = activeSelectedText {
+                    copySelectedText(selected)
+                } else {
+                    onCopy?()
+                }
+                return
+            }
         }
         switch event.keyCode {
-        case 53:
+        case 53: // Esc
             if hasActiveTextSelection {
                 clearTextSelection()
             } else {
                 onClose?()
             }
-        case 51, 117:
+        case 51, 117: // Delete / Forward Delete
             onClose?()
+        case 14 where flags.isEmpty && item.sourceText == nil: // E 重新编辑
+            onEdit?()
         default:
             super.keyDown(with: event)
         }
@@ -804,8 +837,8 @@ final class PinImageView: NSView {
             primaryEntries.append(("复制选中文字", #selector(copySelectedTextAction)))
         }
         primaryEntries.append(contentsOf: item.sourceText == nil
-            ? [("复制", #selector(copyAction)), ("识别并复制文字", #selector(recognizeTextAction))]
-            : [("复制文字", #selector(copyAction)), ("复制为图片", #selector(copyImageAction))])
+            ? [("重新编辑…", #selector(editAction)), ("复制", #selector(copyAction)), ("识别并复制文字", #selector(recognizeTextAction)), ("移入暂存空间", #selector(addToDropZoneAction))]
+            : [("复制文字", #selector(copyAction)), ("复制为图片", #selector(copyImageAction)), ("移入暂存空间", #selector(addToDropZoneAction))])
         primaryEntries.append(contentsOf: [
             ("另存为…", #selector(saveAction)),
             ("向左旋转", #selector(rotateLeftAction)),
@@ -881,6 +914,8 @@ final class PinImageView: NSView {
             clearTextSelection()
         }
     }
+    @objc private func editAction() { onEdit?() }
+    @objc private func addToDropZoneAction() { onAddToDropZone?() }
     @objc private func copyAction() { onCopy?() }
     @objc private func recognizeTextAction() {
         recognitionTask?.cancel()

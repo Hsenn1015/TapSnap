@@ -56,6 +56,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     let environment: AppEnvironment
     let longShotDirection: LongShotDirection?
+    private let editingPinID: UUID?
     private let undoManager = UndoManager()
     private var window: NSWindow?
     private var keyMonitor: Any?
@@ -77,9 +78,11 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
          captureRect: CGRect? = nil, captureScreen: ScreenDescriptor? = nil,
          outputOptions: ScreenshotOutputOptions? = nil, scanPrivacyOnOpen: Bool = false,
          requiresPrivacyReview: Bool = false, reviewedAction: ActionKind? = nil, longShotDirection: LongShotDirection? = nil,
+         editingPinID: UUID? = nil,
          restoring document: EditDocument? = nil) {
         self.environment = environment
         self.longShotDirection = longShotDirection
+        self.editingPinID = editingPinID
         let document = document ?? EditDocument(baseImage: image, scale: scale, sourceTopLeft: captureRect?.origin)
         self.document = document
         self.style = style
@@ -113,6 +116,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     var outputTopLeft: CGPoint? { document.outputTopLeft }
 
     var confirmationTitle: String {
+        if editingPinID != nil { return "更新贴图" }
         guard let reviewedAction else { return "完成" }
         if reviewedAction == .confirm {
             let settings = environment.config.settings.capture
@@ -882,6 +886,10 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         case .cancel:
             close()
         case .confirm:
+            if editingPinID != nil {
+                pinToScreen()
+                return
+            }
             guard let image = (autoSave || autoCopy) ? renderedImage() : nil else {
                 if !autoSave && !autoCopy { close() }
                 return
@@ -1153,9 +1161,25 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func pinToScreen() {
         guard let image = renderedImage() else { return }
+        let autoCopy = environment.config.settings.capture.autoCopyToClipboard
+        if let pinID = editingPinID, environment.pinGroups.replaceImage(pinID, with: image, scale: document.scale) {
+            if autoCopy {
+                environment.pinTransfer.copy(image, scale: document.scale, sourceTopLeft: outputTopLeft,
+                                             kind: .pin, successMessage: "已更新贴图并复制")
+            } else {
+                environment.toast.success("已更新贴图")
+            }
+            window?.animationBehavior = .none
+            close()
+            return
+        }
         environment.pinGroups.show(image, from: outputTopLeft, scale: document.scale) {
             window?.animationBehavior = .none
             close()
+        }
+        if autoCopy {
+            environment.pinTransfer.copy(image, scale: document.scale, sourceTopLeft: outputTopLeft,
+                                         kind: .pin, successMessage: "已贴图并复制到剪贴板")
         }
     }
 

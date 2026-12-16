@@ -22,14 +22,19 @@ internal sealed record ClipboardEntry(Guid Id, string? Text, string? ImagePath, 
 
 internal sealed class ClipboardHistory : IDisposable
 {
+    public const int DefaultMaxItems = 50;
+    public const int MinMaxItems = 20;
+    public const int MaxMaxItems = 1000;
     private readonly HwndSource source = new(new HwndSourceParameters("TapSnapClipboard") { ParentWindow = new IntPtr(-3) });
     private readonly string folder = Path.Combine(Settings.DirectoryPath, "Clipboard");
     private readonly Dictionary<Guid, BitmapSource> thumbnailCache = new();
     private List<ClipboardEntry> entries;
     private uint lastSequence;
+    private int maxItems;
 
-    public ClipboardHistory()
+    public ClipboardHistory(int maxItems = DefaultMaxItems)
     {
+        this.maxItems = Math.Clamp(maxItems, MinMaxItems, MaxMaxItems);
         entries = Load();
         source.AddHook(Receive);
         AddClipboardFormatListener(source.Handle);
@@ -37,7 +42,19 @@ internal sealed class ClipboardHistory : IDisposable
     }
 
     public event Action? Changed;
+    public int MaxItems => maxItems;
     public IReadOnlyList<ClipboardEntry> Entries => entries;
+
+    public void SetMaxItems(int value)
+    {
+        int clamped = Math.Clamp(value, MinMaxItems, MaxMaxItems);
+        if (clamped == maxItems) return;
+        maxItems = clamped;
+        int before = entries.Count;
+        EnforceLimits();
+        if (entries.Count != before) Persist();
+        Changed?.Invoke();
+    }
 
     public IReadOnlyList<ClipboardEntry> RecentImages() =>
         entries.Where(e => e.ImagePath != null)
@@ -133,7 +150,7 @@ internal sealed class ClipboardHistory : IDisposable
         {
             var list = JsonSerializer.Deserialize<List<ClipboardEntry>>(File.ReadAllText(Path.Combine(folder, "index.json"))) ?? [];
             return list.Where(e => e.ImagePath is null || e.ImagePath == Path.GetFileName(e.ImagePath) &&
-                File.Exists(Path.Combine(folder, e.ImagePath))).Take(50).ToList();
+                File.Exists(Path.Combine(folder, e.ImagePath))).Take(maxItems).ToList();
         }
         catch (IOException) { return []; }
         catch (JsonException) { return []; }
@@ -159,6 +176,24 @@ internal sealed class ClipboardHistory : IDisposable
         if (lastSequence == sequence) return;
         try
         {
+            // 遵从 Windows 密码管理器与系统隐私剪贴板标记（1Password / Bitwarden / KeePass / Windows Hello）。
+            if (Clipboard.ContainsData("ExcludeClipboardContentFromMonitorProcessing"))
+            {
+                lastSequence = sequence;
+                return;
+            }
+            if (Clipboard.ContainsData("CanIncludeInClipboardHistory") &&
+                Clipboard.GetData("CanIncludeInClipboardHistory") is MemoryStream ms &&
+                ms.Length >= 4)
+            {
+                byte[] flagBytes = ms.ToArray();
+                if (BitConverter.ToInt32(flagBytes, 0) == 0)
+                {
+                    lastSequence = sequence;
+                    return;
+                }
+            }
+
             var id = Guid.NewGuid();
             ClipboardEntry? entry = null;
             if (Images.ClipboardImage() is { } image && (long)image.PixelWidth * image.PixelHeight <= 32_000_000)
@@ -170,7 +205,16 @@ internal sealed class ClipboardHistory : IDisposable
             }
             else if (Clipboard.ContainsText() && Clipboard.GetText() is { Length: > 0 and <= 524288 } text &&
                      entries.FirstOrDefault()?.Text != text)
-                entry = new ClipboardEntry(id, text, null, DateTime.Now);
+            {
+                bool wasPinned = false;
+                int existingIdx = entries.FindIndex(e => e.Text == text);
+                if (existingIdx >= 0)
+                {
+                    wasPinned = entries[existingIdx].Pinned;
+                    entries.RemoveAt(existingIdx);
+                }
+                entry = new ClipboardEntry(id, text, null, DateTime.Now, wasPinned);
+            }
             lastSequence = sequence;
             if (entry == null) return;
             entries.Insert(0, entry);
@@ -194,8 +238,8 @@ internal sealed class ClipboardHistory : IDisposable
 
     private void EnforceLimits()
     {
-        const int maxCount = 50;
-        const long maxBytes = 128L * 1024 * 1024;
+        int maxCount = maxItems;
+        long maxBytes = Math.Min(512L * 1024 * 1024, Math.Max(128L * 1024 * 1024, (long)maxItems * 2L * 1024 * 1024));
         while (entries.Count > maxCount)
         {
             int victim = entries.FindLastIndex(e => !e.Pinned);
@@ -573,7 +617,7 @@ internal sealed class ClipboardHistoryWindow : Window
         footer.Children.Add(lockIcon);
         footer.Children.Add(new TextBlock
         {
-            Text = "仅保存在本机 · 最多 50 条",
+            Text = $"仅保存在本机 · 最多 {history.MaxItems} 条",
             FontSize = 10.5,
             Foreground = palette.Muted,
             VerticalAlignment = VerticalAlignment.Center

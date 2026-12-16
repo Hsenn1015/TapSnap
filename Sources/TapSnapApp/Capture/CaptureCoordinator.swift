@@ -432,6 +432,9 @@ final class CaptureCoordinator {
         let editorExport = initialAction.flatMap { $0.exportsImage ? $0 : nil }
         let reviewedAction = checksPrivacy ? Self.reviewedAction(for: outcome) ?? editorExport : nil
         if outcome == .edit || reviewedAction != nil {
+            if outcome == .edit && !checksPrivacy && environment.config.settings.capture.autoCopyToClipboard {
+                environment.pinTransfer.copySilently(cropped, scale: document.scale, sourceTopLeft: document.sourceTopLeft, kind: .screenshot)
+            }
             environment.openEditor(image: cropped, scale: document.scale, captureRect: globalRect, captureScreen: screen,
                                    outputOptions: outcome == .edit || outcome == .save ? session.outputOptions : nil,
                                    forcePrivacy: forcePrivacy, reviewedAction: reviewedAction,
@@ -459,6 +462,10 @@ final class CaptureCoordinator {
         case .pin:
             environment.pinGroups.show(cropped, from: document.sourceTopLeft, scale: document.scale) {
                 self.dismissOverlays(afterPin: true)
+            }
+            if environment.config.settings.capture.autoCopyToClipboard {
+                environment.pinTransfer.copy(cropped, scale: document.scale, sourceTopLeft: document.sourceTopLeft,
+                                             kind: .pin, successMessage: "已贴图并复制到剪贴板")
             }
         case .save:
             if !environment.saveScreenshot(cropped, formatOverride: session.outputOptions?.format,

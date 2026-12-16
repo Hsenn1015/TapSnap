@@ -458,6 +458,68 @@ private struct GeneralSettings: View {
 
             }
 
+            SnapSettingGroup("剪贴板历史", theme: theme) {
+                SnapSettingRow("最大记录条数", subtitle: "支持自定义保留条数，超出上限时优先保留已钉住条目", theme: theme) {
+                    let current = config.settings.clipboard.maxItems
+                    let options = Array(Set([50, 100, 200, 500, 1000, current])).sorted()
+                    Picker("最大记录条数", selection: Binding(
+                        get: { config.settings.clipboard.maxItems },
+                        set: { value in config.update { $0.clipboard.maxItems = value } }
+                    )) {
+                        ForEach(options, id: \.self) { count in
+                            Text("\(count) 条").tag(count)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.menu)
+                    .frame(width: 156)
+                }
+            }
+
+            SnapSettingGroup("Drop Zone 暂存空间", theme: theme) {
+                SnapSettingRow("默认形态", subtitle: "贴边暂存架使用液态磁吸滑出，悬浮舱使用灵动岛水滴膨胀", theme: theme) {
+                    Picker("默认形态", selection: Binding(
+                        get: { config.settings.clipboard.dropZoneMode },
+                        set: { value in config.update { $0.clipboard.dropZoneMode = value } }
+                    )) {
+                        ForEach(DropZoneMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 210)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("停靠边缘", theme: theme) {
+                    Picker("停靠边缘", selection: Binding(
+                        get: { config.settings.clipboard.dropZoneEdge },
+                        set: { value in config.update { $0.clipboard.dropZoneEdge = value } }
+                    )) {
+                        ForEach(DropGalleryEdge.allCases, id: \.self) { edge in
+                            Text(edge.displayName).tag(edge)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 156)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("拖近边缘自动滑出", subtitle: "从访达或浏览器拖文件靠近屏幕边缘时自动展开暂存空间", theme: theme) {
+                    SnapToggle(isOn: Binding(
+                        get: { config.settings.clipboard.dropZoneAutoEdgeReveal },
+                        set: { value in config.update { $0.clipboard.dropZoneAutoEdgeReveal = value } }
+                    ), theme: theme)
+                }
+                SnapRowDivider(theme: theme)
+                SnapSettingRow("即时体验", subtitle: "呼出暂存空间，支持拖入文件/图片并整叠拖给外部应用", theme: theme) {
+                    Button("呼出暂存空间") {
+                        environment.dropZonePanel.toggle()
+                    }
+                    .buttonStyle(.bordered)
+                }
+            }
+
             SnapSettingGroup("侧边垂落画廊", theme: theme) {
                 SnapSettingRow("悬挂样式", subtitle: "右键画廊或点击底部胶囊也可随时切换", theme: theme) {
                     Picker("悬挂样式", selection: Binding(

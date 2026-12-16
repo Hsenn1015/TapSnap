@@ -2,6 +2,7 @@ import AppKit
 import Combine
 import TapSnapConfig
 import TapSnapCore
+import TapSnapImageIO
 import TapSnapSystem
 import TapSnapTheme
 
@@ -13,6 +14,7 @@ final class DropGalleryPanel: NSObject {
     private let editImage: (CGImage) -> Void
     private let pinImageAt: (CGImage, CGPoint?) -> Void
     private let recognizeImage: (CGImage) -> Void
+    private let addToDropZone: (CGImage) -> Void
     private let openHistory: () -> Void
     private let startCapture: () -> Void
     private let notify: (String) -> Void
@@ -31,6 +33,7 @@ final class DropGalleryPanel: NSObject {
         editImage: @escaping (CGImage) -> Void,
         pinImageAt: @escaping (CGImage, CGPoint?) -> Void,
         recognizeImage: @escaping (CGImage) -> Void,
+        addToDropZone: @escaping (CGImage) -> Void = { _ in },
         openHistory: @escaping () -> Void,
         startCapture: @escaping () -> Void,
         notify: @escaping (String) -> Void
@@ -41,6 +44,7 @@ final class DropGalleryPanel: NSObject {
         self.editImage = editImage
         self.pinImageAt = pinImageAt
         self.recognizeImage = recognizeImage
+        self.addToDropZone = addToDropZone
         self.openHistory = openHistory
         self.startCapture = startCapture
         self.notify = notify
@@ -118,6 +122,13 @@ final class DropGalleryPanel: NSObject {
             self?.history.activate(entry)
             self?.notify("已复制到剪贴板")
             self?.retractAndClose()
+        }
+        view.onDraggedCopy = { [weak self] in
+            self?.notify("已拖动复制图片")
+            self?.retractAndClose()
+        }
+        view.onAddToDropZone = { [weak self] image in
+            self?.addToDropZone(image)
         }
         view.onPin = { [weak self] image, screenPoint in
             self?.pinImageAt(image, screenPoint)
@@ -292,7 +303,7 @@ private final class GalleryHostPanel: NSPanel {
 
 // MARK: - 拟真挂绳 & 垂落动效画布视图
 
-private final class DropGalleryCanvasView: NSView {
+private final class DropGalleryCanvasView: NSView, NSDraggingSource {
     struct ActionHit {
         enum Kind { case togglePin, copy, pin, edit, ocr }
         let kind: Kind
@@ -312,6 +323,8 @@ private final class DropGalleryCanvasView: NSView {
     }
 
     var onCopy: ((ClipboardHistory.Entry) -> Void)?
+    var onDraggedCopy: (() -> Void)?
+    var onAddToDropZone: ((CGImage) -> Void)?
     var onPin: ((CGImage, CGPoint?) -> Void)?
     var onToggleEntryPin: ((ClipboardHistory.Entry) -> Void)?
     var onClearUnpinned: (() -> Void)?
@@ -371,11 +384,14 @@ private final class DropGalleryCanvasView: NSView {
     private var handleDragStartScreenY: CGFloat = 0
     private var handleDragStartItems: Int = 6
 
-    // 拖出贴图状态
+    // 拖出复制 / 贴图状态
     private var dragEntry: ClipboardHistory.Entry?
     private var dragStartPoint: CGPoint = .zero
     private var dragCurrentPoint: CGPoint = .zero
     private var isDraggingPin = false
+    private var dragDidStartNativeSession = false
+    private var activeDragImage: CGImage?
+    private var activeDragTempURL: URL?
 
     private var timer: Timer?
     private var lastTick: CFTimeInterval = CACurrentMediaTime()
@@ -727,13 +743,83 @@ private final class DropGalleryCanvasView: NSView {
             }
             return
         }
-        guard dragEntry != nil else { return }
+        guard let entry = dragEntry else { return }
         let p = convert(event.locationInWindow, from: nil)
         dragCurrentPoint = p
         let dist = hypot(p.x - dragStartPoint.x, p.y - dragStartPoint.y)
-        if dist > 22 {
+        guard dist > 14 else { return }
+
+        // 按住 Option 拖出强制走原有贴图模式；普通拖出优先走系统级拖动复制（支持拖进微信/浏览器/Finder），未接收时智能回退贴图。
+        if event.modifierFlags.contains(.option) {
+            if dist > 22 {
+                isDraggingPin = true
+                needsDisplay = true
+            }
+            return
+        }
+
+        if !dragDidStartNativeSession, let image = entry.imageValue {
+            beginNativeImageDrag(image: image, entry: entry, event: event, at: p)
+        }
+    }
+
+    private func beginNativeImageDrag(image: CGImage, entry: ClipboardHistory.Entry, event: NSEvent, at point: CGPoint) {
+        guard let pngData = try? ImageCodec.encode(image, as: .png) else {
             isDraggingPin = true
             needsDisplay = true
+            return
+        }
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("TapSnap-DragExports", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let stamp = ImageCodec.timestampString(now: entry.date)
+        let shortID = String(entry.id.uuidString.prefix(6))
+        let fileURL = tempDir.appendingPathComponent("TapSnap_\(stamp)_\(shortID).png")
+        do {
+            try pngData.write(to: fileURL, options: .atomic)
+        } catch {
+            isDraggingPin = true
+            needsDisplay = true
+            return
+        }
+
+        let item = NSDraggingItem(pasteboardWriter: fileURL as NSURL)
+        let aspect = CGFloat(max(1, image.width)) / CGFloat(max(1, image.height))
+        let previewW: CGFloat = aspect >= 1 ? 128 : max(68, 96 * aspect)
+        let previewH: CGFloat = aspect >= 1 ? max(68, 128 / aspect) : 96
+        let previewImage = NSImage(cgImage: image, size: NSSize(width: previewW, height: previewH))
+        let previewFrame = NSRect(x: point.x - previewW / 2, y: point.y - previewH / 2, width: previewW, height: previewH)
+        item.setDraggingFrame(previewFrame, contents: previewImage)
+
+        dragDidStartNativeSession = true
+        activeDragImage = image
+        activeDragTempURL = fileURL
+        beginDraggingSession(with: [item], event: event, source: self)
+    }
+
+    func draggingSession(_ session: NSDraggingSession, sourceOperationMaskFor context: NSDraggingContext) -> NSDragOperation {
+        .copy
+    }
+
+    func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
+        let image = activeDragImage
+        let tempURL = activeDragTempURL
+        dragEntry = nil
+        isDraggingPin = false
+        dragDidStartNativeSession = false
+        activeDragImage = nil
+        activeDragTempURL = nil
+        needsDisplay = true
+
+        if let tempURL {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 20) {
+                try? FileManager.default.removeItem(at: tempURL)
+            }
+        }
+
+        if !operation.isEmpty {
+            onDraggedCopy?()
+        } else if let image, !(window?.frame.contains(screenPoint) ?? false) {
+            onPin?(image, screenPoint)
         }
     }
 
@@ -750,6 +836,7 @@ private final class DropGalleryCanvasView: NSView {
             }
             return
         }
+        guard !dragDidStartNativeSession else { return }
         guard let entry = dragEntry else { return }
         defer {
             dragEntry = nil
@@ -789,6 +876,14 @@ private final class DropGalleryCanvasView: NSView {
             pinItem.target = self
             pinItem.representedObject = slot.entry.id
             menu.addItem(pinItem)
+            let dzItem = NSMenuItem(
+                title: "移入暂存空间",
+                action: #selector(addEntryToDropZoneFromMenu(_:)),
+                keyEquivalent: ""
+            )
+            dzItem.target = self
+            dzItem.representedObject = slot.entry.id
+            menu.addItem(dzItem)
             menu.addItem(.separator())
         }
 
@@ -849,6 +944,13 @@ private final class DropGalleryCanvasView: NSView {
         guard let id = sender.representedObject as? UUID,
               let entry = entries.first(where: { $0.id == id }) else { return }
         onToggleEntryPin?(entry)
+    }
+
+    @objc private func addEntryToDropZoneFromMenu(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? UUID,
+              let entry = entries.first(where: { $0.id == id }),
+              let image = entry.imageValue else { return }
+        onAddToDropZone?(image)
     }
 
     @objc private func selectStyleFromMenu(_ sender: NSMenuItem) {

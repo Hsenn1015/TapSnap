@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Specialized;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
@@ -60,7 +62,8 @@ internal sealed class DropGalleryWindow : Window
         Action<BitmapSource> recognizeImage,
         Action openHistory,
         Action startCapture,
-        Action<string> notify)
+        Action<string> notify,
+        Action<BitmapSource>? addToDropZone = null)
     {
         this.history = history;
         this.settings = settings;
@@ -89,6 +92,15 @@ internal sealed class DropGalleryWindow : Window
             history.Activate(entry);
             notify("已复制到剪贴板");
             RetractAndClose();
+        };
+        canvas.OnDraggedCopy = () =>
+        {
+            notify("已拖动复制图片");
+            RetractAndClose();
+        };
+        canvas.OnAddToDropZone = image =>
+        {
+            addToDropZone?.Invoke(image);
         };
         canvas.OnToggleEntryPin = entry =>
         {
@@ -319,6 +331,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     private long lastTick;
 
     public Action<ClipboardEntry>? OnCopy;
+    public Action? OnDraggedCopy;
+    public Action<BitmapSource>? OnAddToDropZone;
     public Action<ClipboardEntry>? OnToggleEntryPin;
     public Action? OnClearUnpinned;
     public Action<BitmapSource, System.Drawing.Point?>? OnPin;
@@ -542,10 +556,25 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             double dx = p.X - dragStartPoint.X;
             double dy = p.Y - dragStartPoint.Y;
             double dist = Math.Sqrt(dx * dx + dy * dy);
-            if (dist > 22)
+            if (dist > 14)
             {
-                isDraggingPin = true;
+                // 按住 Alt 拖出走原贴图模式；普通拖出走系统级拖动复制（微信/浏览器/资源管理器均可接收），未接收时智能回退为贴图。
+                if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+                {
+                    if (dist > 22)
+                    {
+                        isDraggingPin = true;
+                        InvalidateVisual();
+                    }
+                    return;
+                }
+
+                var entry = dragEntry;
+                dragEntry = null;
+                isDraggingPin = false;
+                if (IsMouseCaptured) ReleaseMouseCapture();
                 InvalidateVisual();
+                BeginNativeImageDrag(entry);
             }
             return;
         }
@@ -760,6 +789,52 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             }
             catch (IOException) { }
         }
+    }
+
+    private void BeginNativeImageDrag(ClipboardEntry entry)
+    {
+        try
+        {
+            var image = history.Image(entry);
+            string tempDir = Path.Combine(Path.GetTempPath(), "TapSnap-DragExports");
+            Directory.CreateDirectory(tempDir);
+            string fileName = $"TapSnap_{entry.Date:yyyyMMdd_HHmmss}_{entry.Id.ToString("N")[..6]}.png";
+            string tempPath = Path.Combine(tempDir, fileName);
+            Images.Save(image, tempPath);
+
+            var data = new DataObject();
+            var dropList = new StringCollection { tempPath };
+            data.SetFileDropList(dropList);
+            data.SetData(DataFormats.Bitmap, image);
+
+            var effect = DragDrop.DoDragDrop(this, data, DragDropEffects.Copy);
+            if (effect != DragDropEffects.None)
+            {
+                OnDraggedCopy?.Invoke();
+            }
+            else
+            {
+                var cursor = Desktop.Cursor;
+                var owner = Window.GetWindow(this);
+                bool insideSelf = false;
+                if (owner != null)
+                {
+                    double scale = Math.Max(1.0, Desktop.ScaleForMonitor(Desktop.CursorMonitor));
+                    var rect = new DrawingRect(
+                        (int)Math.Round(owner.Left * scale),
+                        (int)Math.Round(owner.Top * scale),
+                        (int)Math.Round(owner.ActualWidth * scale),
+                        (int)Math.Round(owner.ActualHeight * scale));
+                    insideSelf = rect.Contains(cursor);
+                }
+                if (!insideSelf)
+                {
+                    OnPin?.Invoke(image, cursor);
+                }
+            }
+        }
+        catch (IOException) { }
+        catch (ExternalException) { }
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

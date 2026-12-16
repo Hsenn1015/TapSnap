@@ -293,6 +293,8 @@ final class ShortcutCenter: ObservableObject {
             environment.clipboardPanel.toggle()
         case .showGallery:
             environment.dropGalleryPanel.toggle()
+        case .showDropZone:
+            environment.dropZonePanel.toggle()
         }
     }
 }

@@ -36,7 +36,8 @@ internal sealed class TapSnapHost : IDisposable
     private readonly Application app;
     private readonly Settings settings = Settings.Load();
     private readonly Shortcuts shortcuts = new();
-    private readonly ClipboardHistory history = new();
+    private readonly ClipboardHistory history;
+    private readonly DropZoneStore dropZoneStore = new();
     private readonly PinManager pins;
     private readonly StatusToast toast = new();
     private readonly AppUpdater updater;
@@ -51,6 +52,8 @@ internal sealed class TapSnapHost : IDisposable
     private Window? toolBall;
     private Window? clipboardWindow;
     private DropGalleryWindow? galleryWindow;
+    private DropZoneWindow? dropZoneWindow;
+    private DropZoneEdgeSensorWindow? dropZoneSensor;
     private LongShotWindow? longShot;
     private RecordingWindow? recording;
     private RecordingPreview? recent;
@@ -63,9 +66,23 @@ internal sealed class TapSnapHost : IDisposable
     public TapSnapHost(Application application)
     {
         app = application;
+        history = new ClipboardHistory(settings.HistoryMaxItems);
         Desktop.AllowSelfCapture = settings.AllowSelfCapture;
         SnapTheme.Initialize(app, settings.DarkTheme);
         pins = new PinManager(toast);
+        pins.OnEditPin = pin => Invoke(() => ReeditPin(pin));
+        pins.OnAddToDropZone = pin => Invoke(() =>
+        {
+            bool added = !string.IsNullOrEmpty(pin.Info.SourceText)
+                ? dropZoneStore.AddText(pin.Info.SourceText!) != null
+                : dropZoneStore.AddImage(pin.Image) != null;
+            if (added)
+            {
+                toast.Show("已移入暂存空间");
+                ShowDropZone();
+            }
+        });
+        dropZoneStore.Changed += () => app.Dispatcher.BeginInvoke(SyncDropZoneEdgeSensor);
         TranslationEngine.Prewarm(RecognitionService.Settings);
         updater = new AppUpdater(
             settings,
@@ -87,6 +104,7 @@ internal sealed class TapSnapHost : IDisposable
             ["quickTranslate"] = ("截图秒译", () => Select(CaptureAction.QuickTranslate)),
             ["history"] = ("剪贴板历史", ToggleHistory),
             ["gallery"] = ("侧边垂落画廊", ToggleGallery),
+            ["dropZone"] = ("Drop Zone 暂存空间", ToggleDropZone),
             ["ocrFull"] = ("全屏文字识别", () => RecognitionService.OpenResult(Desktop.Capture(Desktop.CursorMonitor), RecognitionMode.Text)),
             ["toolBall"] = ("显示／隐藏悬浮球", () => ToggleDesktop(true))
         };
@@ -188,6 +206,7 @@ internal sealed class TapSnapHost : IDisposable
         });
         AddShortcutTo(menu.Items, "history", "history");
         AddShortcutTo(menu.Items, "gallery", "film");
+        AddShortcutTo(menu.Items, "dropZone", "folder");
 
         AddSeparator(menu.Items);
 
@@ -243,6 +262,7 @@ internal sealed class TapSnapHost : IDisposable
         if (settings.ShowToolBall) ShowDesktop(true);
         if (SyncStartAtLoginFromRegistry()) ApplyStartAtLogin(true, save: false, notify: false);
         updater.Start();
+        SyncDropZoneEdgeSensor();
     }
 
     private void BindHotkeys()
@@ -540,6 +560,10 @@ internal sealed class TapSnapHost : IDisposable
         {
             case CaptureAction.Edit:
             case CaptureAction.Privacy:
+                if (shot.Action == CaptureAction.Edit && !autoPrivacy && settings.CopyAfterConfirm)
+                {
+                    try { Images.Copy(shot.Image); } catch { }
+                }
                 OpenEditor(shot.Image, shot.ScreenRegion, shot.Action == CaptureAction.Privacy || autoPrivacy, preset: preset,
                     captureID: captureSequence, capturedAt: shot.CapturedAt, initialTool: shot.InitialTool,
                     sourceAppName: shot.SourceAppName, onPresented: dismissOverlay);
@@ -569,10 +593,10 @@ internal sealed class TapSnapHost : IDisposable
                 else { dismissOverlay?.Invoke(); CopyImage(shot.Image); }
                 break;
             case CaptureAction.Pin:
-                if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true, img => pins.Add(img, shot.ScreenRegion), completionTitle: "贴图",
+                if (autoPrivacy) OpenEditor(shot.Image, shot.ScreenRegion, true, img => PinAndAutoCopy(img, shot.ScreenRegion), completionTitle: "贴图",
                     captureID: captureSequence, capturedAt: shot.CapturedAt, sourceAppName: shot.SourceAppName,
                     onPresented: dismissOverlay);
-                else pins.Add(shot.Image, shot.ScreenRegion, onPresented: dismissOverlay);
+                else PinAndAutoCopy(shot.Image, shot.ScreenRegion, dismissOverlay);
                 break;
             case CaptureAction.Save:
                 if (autoPrivacy)
@@ -630,6 +654,45 @@ internal sealed class TapSnapHost : IDisposable
         }
     }
 
+    private void PinAndAutoCopy(BitmapSource image, DrawingRect? region = null, Action? onPresented = null)
+    {
+        pins.Add(image, region, onPresented: onPresented);
+        if (settings.CopyAfterConfirm)
+        {
+            try
+            {
+                Images.Copy(image);
+                toast.Show("已贴图并复制到剪贴板");
+            }
+            catch { }
+        }
+    }
+
+    private void ReeditPin(PinWindow pin)
+    {
+        Guid pinId = pin.Info.Id;
+        OpenEditor(
+            pin.Image,
+            null,
+            scan: false,
+            reviewedOutput: updated =>
+            {
+                if (pins.ReplaceImage(pinId, updated))
+                {
+                    if (settings.CopyAfterConfirm)
+                    {
+                        try { Images.Copy(updated); } catch { }
+                        toast.Show("已更新贴图并复制");
+                    }
+                    else
+                    {
+                        toast.Show("已更新贴图");
+                    }
+                }
+            },
+            completionTitle: "更新贴图");
+    }
+
     private void EditImage(BitmapSource image) => OpenEditor(image, null, RecognitionService.ShouldScanAutomatically);
 
     private void EditRecentScreenshot()
@@ -674,7 +737,7 @@ internal sealed class TapSnapHost : IDisposable
                 DrawingRect? pinnedRegion = region is { } r
                     ? new DrawingRect(r.X + editor.PixelCrop.X, r.Y + editor.PixelCrop.Y, editor.PixelCrop.Width, editor.PixelCrop.Height)
                     : null;
-                pins.Add(i, pinnedRegion);
+                PinAndAutoCopy(i, pinnedRegion);
             }), () => Transfer(r => StartLongShot(r, scan || editor.LocalScanCompleted), CaptureAction.LongShot),
             () => Transfer(StartRecording, CaptureAction.Record), i => Scan(editor, i), settings.DarkTheme,
             settings.DefaultLineWidth, settings.DefaultFontSize, settings.DefaultMosaicBlockSize, settings.AutoMosaicFaces);
@@ -959,13 +1022,72 @@ internal sealed class TapSnapHost : IDisposable
             history,
             settings,
             editImage: EditImage,
-            pinImageAt: (img, region) => pins.Add(img, region),
+            pinImageAt: (img, region) => PinAndAutoCopy(img, region),
             recognizeImage: img => RecognitionService.OpenResult(img, RecognitionMode.Text),
             openHistory: ToggleHistory,
             startCapture: () => Select(CaptureAction.Edit),
-            notify: msg => toast.Show(msg));
+            notify: msg => toast.Show(msg),
+            addToDropZone: img =>
+            {
+                if (dropZoneStore.AddImage(img) != null)
+                {
+                    toast.Show("已移入暂存空间");
+                    ShowDropZone();
+                }
+            });
         galleryWindow.Closed += (_, _) => galleryWindow = null;
         galleryWindow.Show();
+    }
+
+    private void ToggleDropZone()
+    {
+        if (dropZoneWindow != null)
+        {
+            dropZoneWindow.Close();
+            return;
+        }
+        ShowDropZone();
+    }
+
+    private void ShowDropZone()
+    {
+        if (dropZoneWindow != null)
+        {
+            dropZoneWindow.Activate();
+            return;
+        }
+        dropZoneSensor?.Hide();
+        dropZoneWindow = new DropZoneWindow(
+            dropZoneStore,
+            settings,
+            pinImageAt: (img, region) => pins.Add(img, region),
+            copyImageSilently: img => { try { Images.Copy(img); } catch { } },
+            notify: msg => toast.Show(msg));
+        dropZoneWindow.Closed += (_, _) =>
+        {
+            dropZoneWindow = null;
+            SyncDropZoneEdgeSensor();
+        };
+        dropZoneWindow.Show();
+    }
+
+    private void SyncDropZoneEdgeSensor()
+    {
+        if (exiting || !settings.DropZoneAutoEdgeReveal || dropZoneWindow != null)
+        {
+            dropZoneSensor?.Hide();
+            return;
+        }
+        if (dropZoneSensor == null)
+        {
+            dropZoneSensor = new DropZoneEdgeSensorWindow(settings.DropZoneEdge, settings.DarkTheme, dropZoneStore.Items.Count, ShowDropZone);
+            dropZoneSensor.Show();
+        }
+        else
+        {
+            dropZoneSensor.UpdateAppearance(settings.DropZoneEdge, settings.DarkTheme, dropZoneStore.Items.Count);
+            if (!dropZoneSensor.IsVisible) dropZoneSensor.Show();
+        }
     }
 
     private void ShowPresets()
@@ -1323,6 +1445,74 @@ internal sealed class TapSnapHost : IDisposable
         Option(appearance, "深色界面", settings.DarkTheme, v => { settings.DarkTheme = v; SnapTheme.Apply(app, v); });
         Option(appearance, "显示悬浮球", settings.ShowToolBall, v => { if (v != settings.ShowToolBall) ToggleDesktop(true); });
         Option(appearance, "显示桌面工具栏", settings.ShowDesktopToolbar, v => { if (v != settings.ShowDesktopToolbar) ToggleDesktop(false); });
+        var historyGroup = SettingsLayout.Group(general, "剪贴板历史");
+        settings.HistoryMaxItems = Math.Clamp(settings.HistoryMaxItems, ClipboardHistory.MinMaxItems, ClipboardHistory.MaxMaxItems);
+        var historyCountOptions = new[] { 50, 100, 200, 500, 1000 }
+            .Append(settings.HistoryMaxItems)
+            .Distinct()
+            .OrderBy(v => v)
+            .Select(v => $"{v} 条")
+            .ToList();
+        var historyCountBox = new ComboBox
+        {
+            ItemsSource = historyCountOptions,
+            SelectedItem = $"{settings.HistoryMaxItems} 条",
+            Width = 152,
+            ToolTip = "支持自定义最大保留条数，超出上限时优先保留已钉住记录"
+        };
+        AutomationProperties.SetName(historyCountBox, "剪贴板最大记录条数");
+        historyCountBox.SelectionChanged += (_, _) =>
+        {
+            if (historyCountBox.SelectedItem is not string chosen) return;
+            string digits = chosen.Replace("条", "").Trim();
+            if (!int.TryParse(digits, out int count)) return;
+            settings.HistoryMaxItems = Math.Clamp(count, ClipboardHistory.MinMaxItems, ClipboardHistory.MaxMaxItems);
+            settings.Save();
+            history.SetMaxItems(settings.HistoryMaxItems);
+        };
+        SettingsLayout.Row(historyGroup, "最大记录条数", historyCountBox);
+
+        var dropZoneGroup = SettingsLayout.Group(general, "Drop Zone 暂存空间");
+        settings.DropZoneMode = DropZoneCatalog.ResolveMode(settings.DropZoneMode);
+        settings.DropZoneEdge = DropGalleryCatalog.ResolveEdge(settings.DropZoneEdge);
+        var dzModeBox = new ComboBox
+        {
+            ItemsSource = DropZoneCatalog.ModeLabels,
+            SelectedItem = DropZoneCatalog.ModeToDisplay(settings.DropZoneMode),
+            Width = 152
+        };
+        AutomationProperties.SetName(dzModeBox, "Drop Zone 默认形态");
+        dzModeBox.SelectionChanged += (_, _) =>
+        {
+            if (dzModeBox.SelectedItem is not string chosen) return;
+            settings.DropZoneMode = DropZoneCatalog.DisplayToMode(chosen);
+            settings.Save();
+            dropZoneWindow?.SyncPreferences();
+        };
+        SettingsLayout.Row(dropZoneGroup, "默认形态", dzModeBox);
+        var dzEdgeBox = new ComboBox
+        {
+            ItemsSource = DropGalleryCatalog.Edges,
+            SelectedItem = DropGalleryCatalog.EdgeToDisplay(settings.DropZoneEdge),
+            Width = 152
+        };
+        AutomationProperties.SetName(dzEdgeBox, "Drop Zone 停靠边缘");
+        dzEdgeBox.SelectionChanged += (_, _) =>
+        {
+            if (dzEdgeBox.SelectedItem is not string chosen) return;
+            settings.DropZoneEdge = DropGalleryCatalog.DisplayToEdge(chosen);
+            settings.Save();
+            dropZoneWindow?.SyncPreferences();
+            SyncDropZoneEdgeSensor();
+        };
+        SettingsLayout.Row(dropZoneGroup, "停靠边缘", dzEdgeBox);
+        Option(dropZoneGroup, "拖近边缘自动滑出", settings.DropZoneAutoEdgeReveal, v =>
+        {
+            settings.DropZoneAutoEdgeReveal = v;
+            SyncDropZoneEdgeSensor();
+        }, "从资源管理器或浏览器拖文件靠近屏幕边缘时自动展开暂存空间");
+        SettingsLayout.Row(dropZoneGroup, "即时体验", RecordingWindow.Button("呼出暂存空间", ToggleDropZone));
+
         var galleryGroup = SettingsLayout.Group(general, "侧边垂落画廊");
         settings.GalleryStyle = DropGalleryCatalog.ResolveStyle(settings.GalleryStyle);
         settings.GalleryEdge = DropGalleryCatalog.ResolveEdge(settings.GalleryEdge);
@@ -2050,6 +2240,8 @@ internal sealed class TapSnapHost : IDisposable
         if (exiting) return;
         toast.Dismiss();
         galleryWindow?.Close();
+        dropZoneWindow?.Close();
+        dropZoneSensor?.Close();
         clipboardWindow?.Close();
         recent?.Dispose();
         pins.Shutdown();

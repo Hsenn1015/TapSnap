@@ -122,9 +122,13 @@ internal sealed class Settings
     public int ToolBallY { get; set; } = int.MinValue;
     public double HistoryWindowWidth { get; set; } = 690;
     public double HistoryWindowHeight { get; set; } = 480;
+    public int HistoryMaxItems { get; set; } = 50;
     public string GalleryStyle { get; set; } = "扭绞天然麻绳";
     public string GalleryEdge { get; set; } = "right";
     public int GalleryMaxItems { get; set; } = 6;
+    public string DropZoneMode { get; set; } = "edgeShelf";
+    public string DropZoneEdge { get; set; } = "right";
+    public bool DropZoneAutoEdgeReveal { get; set; } = true;
     public Dictionary<string, SavedToolStyle>? ToolStyles { get; set; }
 
     public static Dictionary<string, Hotkey> Defaults() => new()
@@ -137,7 +141,8 @@ internal sealed class Settings
         ["ocr"] = new(6, 0x4F),
         ["quickTranslate"] = new(6, 0x54),
         ["history"] = new(6, 0x48),
-        ["gallery"] = new(6, 0x47)
+        ["gallery"] = new(6, 0x47),
+        ["dropZone"] = new(5, 0x44)
     };
 
     public static Settings Load()

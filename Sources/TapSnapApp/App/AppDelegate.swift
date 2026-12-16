@@ -37,6 +37,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortcutCenter.registerAll()
 
         environment.clipboardHistory.start()
+        environment.dropZonePanel.startEdgeSensor()
         environment.pinGroups.start()
         environment.desktopBar.start()
         ToolBallController.shared.start(config: environment.config)
@@ -64,6 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         shortcutCenter?.unregisterAll()
         environment?.clipboardHistory.stop()
+        environment?.dropZonePanel.stopEdgeSensor()
         environment?.pinGroups.flushPersistence()
     }
 

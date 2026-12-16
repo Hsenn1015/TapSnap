@@ -19,6 +19,7 @@ public enum ShortcutAction: String, Codable, CaseIterable, Sendable {
     case showToolBall
     case showHistory
     case showGallery
+    case showDropZone
 
     public var displayName: String {
         switch self {
@@ -37,6 +38,7 @@ public enum ShortcutAction: String, Codable, CaseIterable, Sendable {
         case .showToolBall: return "显示/隐藏悬浮球"
         case .showHistory: return "剪贴板历史"
         case .showGallery: return "侧边垂落画廊"
+        case .showDropZone: return "Drop Zone 暂存空间"
         }
     }
 }
