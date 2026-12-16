@@ -1074,7 +1074,7 @@ public struct Settings: Codable, Hashable, Sendable {
         settings.shortcuts[ShortcutAction.showGallery.rawValue] =
             KeyBinding(keyCode: 5, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
         settings.shortcuts[ShortcutAction.showDropZone.rawValue] =
-            KeyBinding(keyCode: 2, modifiers: GlobalShortcut.Combo.option | GlobalShortcut.Combo.shift)
+            KeyBinding(keyCode: 2, modifiers: GlobalShortcut.Combo.command | GlobalShortcut.Combo.shift)
         return settings
     }
 }
