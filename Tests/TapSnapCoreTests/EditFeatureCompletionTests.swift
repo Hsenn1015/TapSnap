@@ -255,6 +255,20 @@ final class EditFeatureCompletionTests: XCTestCase {
         XCTAssertEqual(shape.style.lineWidth, 9)
     }
 
+    func testClickingActiveAnnotationToolAgainDeselectsIt() {
+        let editor = controller()
+        editor.perform(.rectangle)
+        XCTAssertEqual(editor.selectedTool, .rectangle)
+        editor.perform(.rectangle)
+        XCTAssertNil(editor.selectedTool)
+        XCTAssertNil(editor.document.selectedItemID)
+
+        editor.perform(.arrow)
+        XCTAssertEqual(editor.selectedTool, .arrow)
+        editor.perform(.arrow)
+        XCTAssertNil(editor.selectedTool)
+    }
+
     func testSerialFormatsContinuePastTheirFirstAlphabetAndUnicodeRange() {
         let serial = SerialItem(index: 27, bounds: CGRect(x: 0, y: 0, width: 22, height: 22), format: .upperAlpha)
         XCTAssertEqual(serial.label, "AA")

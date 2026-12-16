@@ -27,8 +27,13 @@ public sealed partial class EditorWindow : Window
     private readonly StackPanel zoomControls = new() { Orientation = Orientation.Horizontal, Width = 94, Margin = new Thickness(4, 0, 0, 0) };
     private readonly Button zoomFit;
     private IReadOnlyDictionary<string, Hotkey>? operationHotkeys;
+    private readonly DockPanel root = new();
     private readonly Border toolbarDock;
     private readonly Grid body = new();
+    private bool inPlaceMode;
+    private double inPlaceToolbarMaxWidth = 680;
+    private Window? inPlaceToolbarWindow;
+    private ScreenRect inPlaceAnchor;
     private readonly ScrollViewer canvasViewport;
     private readonly Border status = new() { Height = 30, Visibility = Visibility.Collapsed };
     private readonly DockPanel statusContent = new() { Margin = new Thickness(9, 0, 8, 0) };
@@ -175,7 +180,6 @@ public sealed partial class EditorWindow : Window
         UseLayoutRounding = true;
         SnapTheme.StyleWindow(this);
 
-        var root = new DockPanel();
         DockPanel.SetDock(status, Dock.Top);
         status.Background = palette.Panel;
         DockPanel.SetDock(stop, Dock.Right);
@@ -295,8 +299,156 @@ public sealed partial class EditorWindow : Window
             StopScanBeamAnimation();
             CloseStylePopup();
             FlushToolStyles();
+            if (inPlaceToolbarWindow is not null)
+            {
+                var bar = inPlaceToolbarWindow;
+                inPlaceToolbarWindow = null;
+                bar.Close();
+            }
         };
         RefreshSurface();
+    }
+
+    /// 原图原位无边框直编模式：画布 1:1 贴合截图/贴图原位，工具栏独立悬浮于选区下方（近底边自动翻到上方）。
+    public void AnchorInPlace(ScreenRect captured, bool opensWithPrivacyScan)
+    {
+        var screen = System.Windows.Forms.Screen.FromRectangle(captured);
+        double dpi = Desktop.ScaleForMonitor(screen.Bounds);
+        if (dpi <= 0) dpi = 1;
+        inPlaceMode = true;
+        inPlaceAnchor = captured;
+        inPlaceToolbarMaxWidth = Math.Clamp(screen.WorkingArea.Width / dpi - 32, 360, 820);
+
+        if (opensWithPrivacyScan)
+        {
+            showStatus = true;
+            scanProgress = "正在本机识别…";
+        }
+
+        WindowStyle = WindowStyle.None;
+        AllowsTransparency = true;
+        Background = Brushes.Transparent;
+        ResizeMode = ResizeMode.NoResize;
+        Topmost = true;
+        ShowInTaskbar = false;
+        MinWidth = 24;
+        MinHeight = 24;
+        WindowStartupLocation = WindowStartupLocation.Manual;
+        Width = Math.Max(24, captured.Width / dpi);
+        Height = Math.Max(24, captured.Height / dpi);
+
+        canvas.CanvasPadding = 0;
+        canvasViewport.Background = Brushes.Transparent;
+        zoomControls.Visibility = Visibility.Collapsed;
+
+        // 将画布包一层 1.5px 极细强调描边，无标题栏无灰底留白
+        root.Children.Remove(status);
+        root.Children.Remove(toolbarDock);
+        root.Children.Remove(canvasViewport);
+        Content = new Border
+        {
+            BorderBrush = SnapTheme.Brush(0x0a84ffu, 224),
+            BorderThickness = new Thickness(1.5),
+            Child = canvasViewport
+        };
+
+        // 独立无边框悬浮工具栏窗口
+        status.CornerRadius = new CornerRadius(10);
+        status.BorderBrush = palette.Border;
+        status.BorderThickness = new Thickness(1);
+        status.Margin = new Thickness(0, 0, 0, 6);
+
+        toolbarDock.CornerRadius = new CornerRadius(12);
+        toolbarDock.BorderBrush = palette.Border;
+        toolbarDock.BorderThickness = new Thickness(1);
+        toolbarDock.Background = palette.Panel;
+        toolbarDock.Padding = new Thickness(8, 2, 8, 2);
+        toolbarDock.Height = double.NaN;
+        toolbarDock.MinHeight = Math.Max(42, ActionsBarStyleCatalog.BarHeight(toolbarStyle));
+        toolbarDock.Effect = new DropShadowEffect
+        {
+            BlurRadius = 18,
+            ShadowDepth = 4,
+            Opacity = isDarkTheme ? 0.45 : 0.22,
+            Color = Colors.Black
+        };
+
+        var stack = new StackPanel
+        {
+            Orientation = Orientation.Vertical,
+            Margin = new Thickness(16),
+            HorizontalAlignment = HorizontalAlignment.Center
+        };
+        stack.Children.Add(status);
+        stack.Children.Add(toolbarDock);
+
+        var barWindow = new Window
+        {
+            WindowStyle = WindowStyle.None,
+            AllowsTransparency = true,
+            Background = Brushes.Transparent,
+            ResizeMode = ResizeMode.NoResize,
+            Topmost = true,
+            ShowInTaskbar = false,
+            SizeToContent = SizeToContent.WidthAndHeight,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Content = stack
+        };
+        barWindow.PreviewKeyDown += HandleKey;
+        barWindow.SizeChanged += (_, _) => PositionInPlaceToolbar();
+        inPlaceToolbarWindow = barWindow;
+
+        SourceInitialized += (_, _) => Desktop.Place(this, captured);
+        RoutedEventHandler? onLoaded = null;
+        onLoaded = (_, _) =>
+        {
+            Loaded -= onLoaded;
+            Desktop.Place(this, captured);
+            LayoutToolbar(force: true);
+            if (inPlaceToolbarWindow is { } bar)
+            {
+                bar.Owner = this;
+                bar.Show();
+                PositionInPlaceToolbar();
+            }
+            Activate();
+            canvas.Focus();
+        };
+        Loaded += onLoaded;
+        RefreshSurface();
+    }
+
+    private void PositionInPlaceToolbar()
+    {
+        if (!inPlaceMode || inPlaceToolbarWindow is not { IsVisible: true } bar) return;
+        var screen = System.Windows.Forms.Screen.FromRectangle(inPlaceAnchor);
+        var work = screen.WorkingArea;
+        double dpi = VisualTreeHelper.GetDpi(bar).DpiScaleX;
+        if (dpi <= 0) dpi = Desktop.ScaleForMonitor(screen.Bounds);
+        if (dpi <= 0) dpi = 1;
+
+        bar.UpdateLayout();
+        double padDip = 16;
+        double contentW = Math.Max(120, bar.ActualWidth - padDip * 2);
+        double contentH = Math.Max(40, bar.ActualHeight - padDip * 2);
+        int wPx = (int)Math.Ceiling(contentW * dpi);
+        int hPx = (int)Math.Ceiling(contentH * dpi);
+        int padPx = (int)Math.Round(padDip * dpi);
+        int gapPx = (int)Math.Round(10 * dpi);
+        int marginPx = (int)Math.Round(10 * dpi);
+
+        int minX = work.Left + marginPx;
+        int maxX = Math.Max(minX, work.Right - marginPx - wPx);
+        int x = Math.Clamp(inPlaceAnchor.Left + (inPlaceAnchor.Width - wPx) / 2, minX, maxX);
+
+        int belowY = inPlaceAnchor.Bottom + gapPx;
+        int aboveY = inPlaceAnchor.Top - gapPx - hPx;
+        int y;
+        if (belowY + hPx <= work.Bottom - marginPx) y = belowY;
+        else if (aboveY >= work.Top + marginPx) y = aboveY;
+        else y = Math.Clamp(inPlaceAnchor.Bottom - hPx - (int)Math.Round(14 * dpi), work.Top + marginPx, Math.Max(work.Top + marginPx, work.Bottom - hPx - marginPx));
+
+        Desktop.Place(bar, new ScreenRect(x - padPx, y - padPx, wPx + padPx * 2, hPx + padPx * 2), keepSize: true, raiseTopmost: true);
     }
 
     public void AnchorToCapture(ScreenRect captured, bool opensWithPrivacyScan)
@@ -1395,6 +1547,12 @@ public sealed partial class EditorWindow : Window
         else if (args.Key == Key.Enter && tool == AnnotationTool.Crop && crop is not null)
         {
             tool = null;
+        }
+        else if (args.Key == Key.Enter && inPlaceMode)
+        {
+            args.Handled = true;
+            Confirm();
+            return;
         }
         else if (args.Key is (Key.Delete or Key.Back) && selected >= 0)
         {

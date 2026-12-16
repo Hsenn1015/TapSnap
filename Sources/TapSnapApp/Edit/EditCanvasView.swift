@@ -138,6 +138,165 @@ struct EditCanvasView: View {
     }
 }
 
+/// 原位无边框直编画布：直接在原图 1:1 位置标注，不额外加标题栏与灰底外框。
+struct EditInPlaceCanvasView: View {
+    @ObservedObject var controller: EditController
+    @ObservedObject private var config: ConfigStore
+
+    init(controller: EditController) {
+        self.controller = controller
+        self.config = controller.environment.config
+    }
+
+    var body: some View {
+        let theme: Theme = config.settings.appearance.useDarkTheme ? .dark : .light
+        EditorCanvas(controller: controller, onCanvasPress: { controller.openFloatingStyle = nil }, onZoom: { _ in })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                Rectangle()
+                    .strokeBorder(theme.token(.ring).opacity(0.88), lineWidth: 1.5)
+                    .allowsHitTesting(false)
+            }
+            .onChange(of: theme.isDark) { _, _ in controller.updateWindowAppearance() }
+            .sheet(item: $controller.imageOutput) { request in
+                EditorImageOutputView(controller: controller, request: request)
+            }
+    }
+}
+
+/// 原位直编的独立悬浮工具条：紧贴选区下方（空间不足自动翻到上方），沿用选区栏同款浮岛风格。
+struct EditInPlaceToolbarView: View {
+    private static let toolbarModel = ActionsBarModel(overflow: [.exportImage, .combineImages] + ActionsBarModel.defaultOverflow)
+
+    @ObservedObject var controller: EditController
+    @ObservedObject private var config: ConfigStore
+    @ObservedObject private var privacy: PrivacyEditing
+    let availableWidth: CGFloat
+    let onMeasuredSize: (CGSize) -> Void
+
+    @State private var isMinimalExpanded = false
+
+    init(controller: EditController, availableWidth: CGFloat, onMeasuredSize: @escaping (CGSize) -> Void) {
+        self.controller = controller
+        self.config = controller.environment.config
+        self.privacy = controller.privacy
+        self.availableWidth = availableWidth
+        self.onMeasuredSize = onMeasuredSize
+    }
+
+    static func initialContentSize(for controller: EditController, maxWidth: CGFloat) -> CGSize {
+        let style = controller.environment.config.settings.capture.selectionToolbarStyle
+        let layout = Self.toolbarModel.layout(availableWidth: maxWidth, style: style)
+        var height = layout.height
+        if controller.privacy.phase != .idle {
+            height += PrivacyStatusView.height + 6
+        }
+        if controller.isCropping {
+            height += 32 + 6
+        }
+        return CGSize(width: max(layout.width, controller.privacy.phase == .idle ? 0 : 320), height: height)
+    }
+
+    var body: some View {
+        let theme: Theme = config.settings.appearance.useDarkTheme ? .dark : .light
+        let style = config.settings.capture.selectionToolbarStyle
+        let layout = Self.toolbarModel.layout(
+            availableWidth: availableWidth,
+            style: style,
+            isExpanded: isMinimalExpanded
+        )
+        VStack(spacing: 6) {
+            if controller.isCropping {
+                HStack(spacing: 8) {
+                    Picker("裁剪比例", selection: $controller.cropAspect) {
+                        ForEach(EditController.CropAspect.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .pickerStyle(.menu)
+                    .fixedSize()
+                    Button("去除底部留白") { controller.trimBottomMargin() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(theme.token(.popover).opacity(0.92))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.token(.border).opacity(0.85), lineWidth: 1)
+                }
+            }
+
+            if privacy.phase != .idle {
+                PrivacyStatusView(controller: controller, privacy: privacy, theme: theme, locate: { rect in
+                    controller.canvasViewport?.canvas.scrollToFinding(rect)
+                })
+                .frame(minWidth: min(availableWidth, max(320, layout.width)))
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(theme.token(.popover).opacity(0.94))
+                )
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(theme.token(.border).opacity(0.85), lineWidth: 1)
+                }
+            }
+
+            ActionsBarView(
+                theme: theme,
+                model: Self.toolbarModel,
+                style: style,
+                presentation: .floating,
+                selectedTool: controller.activeItemKind.flatMap(EditItemFactory.action(for:)) ?? controller.selectedTool,
+                canUndo: controller.canUndo,
+                canRedo: controller.canRedo,
+                openStyle: $controller.openFloatingStyle,
+                annotationOptions: { action in
+                    if action == .privacy {
+                        return AnyView(PrivacyToolPanel(controller: controller, privacy: privacy))
+                    }
+                    return AnyView(EditStylePanel(controller: controller, theme: theme, action: action).id(action))
+                },
+                availableWidth: availableWidth,
+                resolvedLayout: layout,
+                confirmationTitle: controller.confirmationTitle,
+                isOutputBlocked: privacy.blocksOutput,
+                isExpanded: isMinimalExpanded,
+                onToggleExpand: { isMinimalExpanded.toggle() },
+                toolTip: { ActionsBarModel().toolTip(for: $0, config: config) }
+            ) { controller.perform($0) }
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("标注工具栏")
+            .accessibilityIdentifier("editor-toolbar")
+        }
+        .fixedSize()
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: InPlaceToolbarSizeKey.self, value: proxy.size)
+            }
+        }
+        .onPreferenceChange(InPlaceToolbarSizeKey.self) { size in
+            guard size.width > 10, size.height > 10 else { return }
+            DispatchQueue.main.async { onMeasuredSize(size) }
+        }
+        .padding(EditController.floatingToolbarShadowPadding)
+        .onChange(of: controller.selectedTool) { _, tool in
+            if controller.openFloatingStyle != tool { controller.openFloatingStyle = nil }
+        }
+    }
+}
+
+private struct InPlaceToolbarSizeKey: PreferenceKey {
+    static let defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0, next.height > 0 { value = next }
+    }
+}
+
 private struct EditorCanvas: NSViewRepresentable {
     @ObservedObject var controller: EditController
     let onCanvasPress: () -> Void
@@ -357,6 +516,7 @@ final class EditItemLayerView: NSView {
     private var isShowingScanBeam = false
     private var sketchPoints: [CGPoint] = []
     private var polygonPoints: [CGPoint] = []
+    var hasPendingPolygon: Bool { !polygonPoints.isEmpty }
     private var creatingEnd: CGPoint = .zero
     private var pointerTrackingArea: NSTrackingArea?
     private(set) var inlineTextEditor: InlineTextEditorView?

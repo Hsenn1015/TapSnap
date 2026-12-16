@@ -671,9 +671,10 @@ internal sealed class TapSnapHost : IDisposable
     private void ReeditPin(PinWindow pin)
     {
         Guid pinId = pin.Info.Id;
+        DrawingRect? pinRegion = Desktop.TryWindowBounds(pin, out var bounds) ? bounds : null;
         OpenEditor(
             pin.Image,
-            null,
+            pinRegion,
             scan: false,
             reviewedOutput: updated =>
             {
@@ -780,7 +781,11 @@ internal sealed class TapSnapHost : IDisposable
             }
             catch (Exception error) { Info(error.Message, error: true); return false; }
         }, completionTitle);
-        if (region is { } source) editor.AnchorToCapture(source, scan);
+        if (region is { } source)
+        {
+            if (longShotOrientation is null) editor.AnchorInPlace(source, scan);
+            else editor.AnchorToCapture(source, scan);
+        }
         editor.RegisterOutput("导出…", i => ImageOutputWindow.Export(editor, i, settings.OutputFolder, preset?.SaveFormat ?? settings.SaveFormat));
         editor.RegisterOutput("追加一张图片…", i =>
         {

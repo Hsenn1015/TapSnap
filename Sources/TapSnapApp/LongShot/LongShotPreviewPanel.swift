@@ -985,6 +985,8 @@ final class LongShotPreviewView: NSView {
                       width: width, height: CGFloat(image.height) * displayScale)
     }
 
+    var hasPendingPolygon: Bool { editLayer?.hasPendingPolygon ?? false }
+
     func installEditor(_ editor: EditController, onCanvasPress: (() -> Void)? = nil) {
         let layer = EditItemLayerView()
         layer.controller = editor

@@ -412,15 +412,19 @@ final class CaptureCoordinator {
             return
         }
 
-        // 原位贴图及其隐私复查窗口先就位，再撤掉上方的框选层。
-        if outcome != .pin { dismissOverlays() }
+        let checksPrivacy = forcePrivacy || environment.config.settings.privacy.enabled
+        let editorExport = initialAction.flatMap { $0.exportsImage ? $0 : nil }
+        let reviewedAction = checksPrivacy ? Self.reviewedAction(for: outcome) ?? editorExport : nil
+        let opensInPlaceEditor = outcome == .edit || reviewedAction != nil
+
+        // 原位贴图、原位标注及其隐私复查窗口先就位，再撤掉上方的框选层，避免画面闪烁与位置跳变。
+        if outcome != .pin && !opensInPlaceEditor { dismissOverlays() }
         // 最近选区落盘和快门音不阻塞截图交接。
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.environment.config.update { $0.capture.lastSelection = globalRect }
             self.playShutterIfNeeded(for: outcome)
         }
-        let checksPrivacy = forcePrivacy || environment.config.settings.privacy.enabled
         let document = EditDocument(baseImage: cropped, scale: session.outputScale,
                                     capturedAt: session.frame(for: screen)?.timestamp ?? session.startedAt,
                                     sourceTopLeft: globalRect.origin.rounded(to: session.outputScale),
@@ -428,18 +432,16 @@ final class CaptureCoordinator {
         if !outcome.isLongShot && outcome != .record {
             environment.rememberCapture(document, privateCapture: checksPrivacy)
         }
-        // 打印和二维码识别由编辑器执行。需要检查时，把它们留给复核后的确认操作。
-        let editorExport = initialAction.flatMap { $0.exportsImage ? $0 : nil }
-        let reviewedAction = checksPrivacy ? Self.reviewedAction(for: outcome) ?? editorExport : nil
-        if outcome == .edit || reviewedAction != nil {
+        if opensInPlaceEditor {
             if outcome == .edit && !checksPrivacy && environment.config.settings.capture.autoCopyToClipboard {
                 environment.pinTransfer.copySilently(cropped, scale: document.scale, sourceTopLeft: document.sourceTopLeft, kind: .screenshot)
             }
             environment.openEditor(image: cropped, scale: document.scale, captureRect: globalRect, captureScreen: screen,
                                    outputOptions: outcome == .edit || outcome == .save ? session.outputOptions : nil,
                                    forcePrivacy: forcePrivacy, reviewedAction: reviewedAction,
-                                   initialAction: reviewedAction == nil ? initialAction : nil, restoring: document)
-            if outcome == .pin { dismissOverlays(afterPin: true) }
+                                   initialAction: reviewedAction == nil ? initialAction : nil,
+                                   inPlace: true, restoring: document)
+            dismissOverlays(afterPin: true)
             return
         }
         switch outcome {

@@ -34,9 +34,12 @@ public sealed partial class EditorWindow
         if (toolbarStyle == style) return;
         toolbarStyle = style;
         minimalToolbarExpanded = false;
-        if (!longShotLayout)
+        if (!longShotLayout && !inPlaceMode)
             toolbarDock.Height = Math.Max(44, ActionsBarStyleCatalog.BarHeight(style));
+        else if (inPlaceMode)
+            toolbarDock.MinHeight = Math.Max(42, ActionsBarStyleCatalog.BarHeight(style));
         LayoutToolbar(force: true);
+        if (inPlaceMode) PositionInPlaceToolbar();
     }
 
     private void LayoutToolbar(bool force = false)
@@ -46,7 +49,9 @@ public sealed partial class EditorWindow
             if (longShotOutputs.Count == 0) BuildLongShotToolbar();
             return;
         }
-        double availWidth = Math.Max(180, toolbarDock.ActualWidth - zoomControls.Width - zoomControls.Margin.Left - 16);
+        double availWidth = inPlaceMode
+            ? Math.Max(360, inPlaceToolbarMaxWidth)
+            : Math.Max(180, toolbarDock.ActualWidth - zoomControls.Width - zoomControls.Margin.Left - 16);
         int widthKey = (int)Math.Round(availWidth) * 16 + (int)toolbarStyle * 2 + (minimalToolbarExpanded ? 1 : 0);
         if (!force && laidOutSlots == widthKey) return;
         laidOutSlots = widthKey;
@@ -548,12 +553,16 @@ public sealed partial class EditorWindow
         FinishText(save: true);
         CancelDrag();
         if (tool == AnnotationTool.Polygon && kind != tool) FinishPolygon();
-        if (selected >= 0 && items[selected].Tool != kind) Select(-1);
-        if (kind == AnnotationTool.Crop)
+        if (tool == kind)
         {
-            tool = tool == AnnotationTool.Crop ? null : AnnotationTool.Crop;
+            tool = null;
+            Select(-1);
+            CloseStylePopup();
+            RefreshSurface();
+            return;
         }
-        else tool = kind;
+        if (selected >= 0 && items[selected].Tool != kind) Select(-1);
+        tool = kind;
         RefreshSurface();
     }
 

@@ -16,6 +16,9 @@ import UniformTypeIdentifiers
 /// - Dropover 悬浮舱（Floating Pod）：动效 2「灵动岛水滴膨胀」+ 扇形卡片叠放 / 展开查看
 /// 同时提供屏幕边缘 `NSDraggingDestination` 感应条，拖文件靠近屏幕边缘自动滑出，无需额外权限。
 final class DropZonePanel: NSObject, NSWindowDelegate {
+    /// 外圈阴影留白（大于 SwiftUI shadow radius + offset 与弹簧过冲，避免阴影被窗口边界硬切出灰黑矩形边）。
+    static let shadowPadding: CGFloat = 32
+
     private let store: DropZoneStore
     private let config: ConfigStore
     private let theme: () -> Theme
@@ -107,13 +110,15 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         )
         host.isOpaque = false
         host.backgroundColor = .clear
-        host.hasShadow = true
+        // 阴影完全由 SwiftUI 在充足留白内绘制，关闭系统窗口阴影以避免弹簧入场动画期间 WindowServer 残留矩形灰黑边。
+        host.hasShadow = false
         host.level = .floating
         host.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         host.hidesOnDeactivate = false
         host.isReleasedWhenClosed = false
         host.isMovable = mode == .floatingPod
-        host.isMovableByWindowBackground = mode == .floatingPod
+        // 禁用系统背景拖窗，改为由 DropZoneWindowDragSurface 显式驱动，避免与卡片素材拖出互相抢占或无响应。
+        host.isMovableByWindowBackground = false
         host.appearance = NSAppearance(named: currentTheme.isDark ? .darkAqua : .aqua)
         host.delegate = self
         ScreenCaptureProtection.apply(to: host)
@@ -304,9 +309,16 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
             layer.add(fade, forKey: "dz.enter.fade")
         }
 
-        // 表面轻掠光
+        // 表面轻掠光（严格裁切在圆角卡片内部，不溢出到透明阴影留白区）
+        let cardRect = bounds.insetBy(dx: Self.shadowPadding, dy: Self.shadowPadding)
+        let sheenClip = CALayer()
+        sheenClip.frame = cardRect
+        sheenClip.cornerRadius = mode == .floatingPod ? 24 : 20
+        sheenClip.cornerCurve = .continuous
+        sheenClip.masksToBounds = true
+
         let sheen = CAGradientLayer()
-        sheen.frame = CGRect(x: -bounds.width, y: 0, width: bounds.width * 0.75, height: bounds.height)
+        sheen.frame = CGRect(x: -cardRect.width, y: 0, width: cardRect.width * 0.75, height: cardRect.height)
         sheen.colors = [
             NSColor.clear.cgColor,
             NSColor.white.withAlphaComponent(theme().isDark ? 0.14 : 0.34).cgColor,
@@ -314,14 +326,14 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         ]
         sheen.startPoint = CGPoint(x: 0, y: 0.2)
         sheen.endPoint = CGPoint(x: 1, y: 0.8)
-        sheen.cornerRadius = 24
-        layer.addSublayer(sheen)
+        sheenClip.addSublayer(sheen)
+        layer.addSublayer(sheenClip)
 
         CATransaction.begin()
-        CATransaction.setCompletionBlock { sheen.removeFromSuperlayer() }
+        CATransaction.setCompletionBlock { sheenClip.removeFromSuperlayer() }
         let sweep = CABasicAnimation(keyPath: "position.x")
-        sweep.fromValue = -bounds.width * 0.5
-        sweep.toValue = bounds.width * 1.5
+        sweep.fromValue = -cardRect.width * 0.5
+        sweep.toValue = cardRect.width * 1.5
         sweep.duration = 0.56
         sweep.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
         sheen.add(sweep, forKey: "dz.sheen")
@@ -374,10 +386,10 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         guard changed else { return }
         viewModel.isPodExpanded = false
         panel.isMovable = nextMode == .floatingPod
-        panel.isMovableByWindowBackground = nextMode == .floatingPod
+        panel.isMovableByWindowBackground = false
         let size = Self.preferredSize(for: nextMode)
         let frame = Self.targetFrame(size: size, mode: nextMode, edge: nextEdge, atCursorIfFloating: false)
-        panel.setFrame(frame, display: true, animate: true)
+        panel.setFrame(frame, display: true, animate: false)
         if let view = panel.contentView {
             playEntranceAnimation(on: view, mode: nextMode, edge: nextEdge)
         }
@@ -413,11 +425,12 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
     }
 
     private static func preferredSize(for mode: DropZoneMode) -> CGSize {
+        let pad = shadowPadding * 2
         switch mode {
         case .edgeShelf:
-            return CGSize(width: 288, height: 468)
+            return CGSize(width: 272 + pad, height: 452 + pad)
         case .floatingPod:
-            return CGSize(width: 278, height: 396)
+            return CGSize(width: 278 + pad, height: 380 + pad)
         }
     }
 
@@ -426,12 +439,14 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
         if mode == .floatingPod && atCursorIfFloating {
-            let x = max(visible.minX + 16, min(mouse.x - size.width / 2, visible.maxX - size.width - 16))
-            let y = max(visible.minY + 16, min(mouse.y - size.height / 2, visible.maxY - size.height - 16))
+            let x = max(visible.minX + 16 - shadowPadding, min(mouse.x - size.width / 2, visible.maxX - size.width - 16 + shadowPadding))
+            let y = max(visible.minY + 16 - shadowPadding, min(mouse.y - size.height / 2, visible.maxY - size.height - 16 + shadowPadding))
             return CGRect(origin: CGPoint(x: x, y: y), size: size)
         }
-        let margin: CGFloat = mode == .edgeShelf ? 10 : 28
-        let x: CGFloat = edge == .right ? (visible.maxX - size.width - margin) : (visible.minX + margin)
+        let visibleMargin: CGFloat = mode == .edgeShelf ? 10 : 28
+        let x: CGFloat = edge == .right
+            ? (visible.maxX - size.width - visibleMargin + shadowPadding)
+            : (visible.minX + visibleMargin - shadowPadding)
         let y: CGFloat = visible.midY - size.height / 2
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
@@ -537,6 +552,7 @@ private final class EdgeSensorView: NSView {
         trackingArea = area
     }
 
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseEntered(with event: NSEvent) { isHovered = true; needsDisplay = true }
     override func mouseExited(with event: NSEvent) { isHovered = false; needsDisplay = true }
     override func mouseDown(with event: NSEvent) { onReveal?() }
@@ -644,7 +660,8 @@ private struct DropZoneRootView: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: model.mode == .floatingPod ? 24 : 20, style: .continuous)
+        let cornerRadius: CGFloat = model.mode == .floatingPod ? 24 : 20
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
             VStack(spacing: 0) {
                 headerBar
@@ -665,8 +682,11 @@ private struct DropZoneRootView: View {
             }
             .background(
                 ZStack {
-                    DropZoneVisualEffectBackground(isDark: theme.isDark)
+                    DropZoneVisualEffectBackground(isDark: theme.isDark, cornerRadius: cornerRadius)
                     theme.token(.popover).opacity(theme.isDark ? 0.56 : 0.68)
+                    if model.mode == .floatingPod {
+                        DropZoneWindowDragSurface()
+                    }
                 }
             )
             .clipShape(shape)
@@ -676,8 +696,8 @@ private struct DropZoneRootView: View {
                     lineWidth: model.isDropHovering ? 2 : 1
                 )
             }
-            .shadow(color: Color.black.opacity(theme.isDark ? 0.45 : 0.16), radius: 22, x: 0, y: 10)
-            .padding(8)
+            .shadow(color: Color.black.opacity(theme.isDark ? 0.36 : 0.14), radius: 14, x: 0, y: 6)
+            .padding(DropZonePanel.shadowPadding)
 
             if let preview = model.previewItem {
                 quickLookOverlay(for: preview)
@@ -687,10 +707,11 @@ private struct DropZoneRootView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 6) {
             Text(model.mode == .floatingPod ? "Dropover 悬浮舱" : "Drop Zone 暂存架")
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
 
             Text("\(store.items.count)")
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
@@ -737,8 +758,13 @@ private struct DropZoneRootView: View {
             .buttonStyle(.plain)
             .help("贴边收起 (Esc)")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 12)
         .padding(.vertical, 11)
+        .background {
+            if model.mode == .floatingPod {
+                DropZoneWindowDragSurface()
+            }
+        }
     }
 
     private var emptyDropBody: some View {
@@ -792,7 +818,8 @@ private struct DropZoneRootView: View {
                         .offset(x: dx, y: dy)
                 }
             }
-            .frame(height: 112)
+            .frame(width: 176, height: 118)
+            .contentShape(Rectangle())
             .overlay {
                 DropZoneNativeDragArea(
                     itemsProvider: { store.items },
@@ -924,8 +951,8 @@ private struct DropZoneRootView: View {
     private func quickLookOverlay(for item: DropZoneStore.Item) -> some View {
         ZStack {
             Color.black.opacity(0.35)
-                .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
-                .padding(8)
+                .clipShape(RoundedRectangle(cornerRadius: model.mode == .floatingPod ? 24 : 20, style: .continuous))
+                .padding(DropZonePanel.shadowPadding)
                 .onTapGesture { model.previewItem = nil }
 
             VStack(spacing: 10) {
@@ -986,7 +1013,7 @@ private struct DropZoneRootView: View {
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .strokeBorder(theme.token(.border), lineWidth: 1)
             }
-            .padding(20)
+            .padding(DropZonePanel.shadowPadding + 12)
         }
     }
 }
@@ -1091,6 +1118,15 @@ private final class DragSourceOverlayView: NSView, NSDraggingSource {
     private var didDrag = false
     private var draggingItems: [DropZoneStore.Item] = []
 
+    /// 显式禁止触发系统背景拖窗，并允许非激活状态首次点击直接启动文件拖出。
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
     override func mouseDown(with event: NSEvent) {
         downPoint = convert(event.locationInWindow, from: nil)
         didDrag = false
@@ -1099,7 +1135,7 @@ private final class DragSourceOverlayView: NSView, NSDraggingSource {
     override func mouseDragged(with event: NSEvent) {
         guard !didDrag else { return }
         let p = convert(event.locationInWindow, from: nil)
-        guard hypot(p.x - downPoint.x, p.y - downPoint.y) > 5 else { return }
+        guard hypot(p.x - downPoint.x, p.y - downPoint.y) > 4 else { return }
         guard let store, let targets = itemsProvider?(), !targets.isEmpty else { return }
         let urls = store.prepareDragURLs(for: targets)
         guard !urls.isEmpty else { return }
@@ -1142,25 +1178,110 @@ private final class DragSourceOverlayView: NSView, NSDraggingSource {
         if !operation.isEmpty {
             onDragCompleted?(items.count)
         } else if items.count == 1, let only = items.first,
-                  !(window?.frame.contains(screenPoint) ?? false),
+                  !(window?.frame.insetBy(dx: DropZonePanel.shadowPadding, dy: DropZonePanel.shadowPadding).contains(screenPoint) ?? false),
                   let image = store?.cgImage(for: only) {
             onFallbackPin?(image, screenPoint)
         }
     }
 }
 
+/// AppKit 直接驱动的悬浮舱拖窗背景面：
+/// 在 `.nonactivatingPanel` 无边框浮窗上首次按下即可 1:1 丝滑拖动，且不与上层按钮或卡片拖出冲突。
+private struct DropZoneWindowDragSurface: NSViewRepresentable {
+    func makeNSView(context: Context) -> DragMoveView {
+        DragMoveView()
+    }
+
+    func updateNSView(_ nsView: DragMoveView, context: Context) {}
+
+    final class DragMoveView: NSView {
+        private var isDraggingWindow = false
+        private var didMove = false
+        private var dragStartMouse: CGPoint = .zero
+        private var windowStartOrigin: CGPoint = .zero
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window, window.isMovable else { return }
+            isDraggingWindow = true
+            didMove = false
+            dragStartMouse = NSEvent.mouseLocation
+            windowStartOrigin = window.frame.origin
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard isDraggingWindow, let window else { return }
+            let now = NSEvent.mouseLocation
+            let dx = now.x - dragStartMouse.x
+            let dy = now.y - dragStartMouse.y
+            if !didMove, hypot(dx, dy) > 1 {
+                didMove = true
+                NSCursor.closedHand.set()
+            }
+            window.setFrameOrigin(CGPoint(x: windowStartOrigin.x + dx, y: windowStartOrigin.y + dy))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            guard isDraggingWindow else { return }
+            isDraggingWindow = false
+            if didMove {
+                NSCursor.arrow.set()
+            }
+            didMove = false
+        }
+    }
+}
+
+/// 带真实圆角 `maskImage` 遮罩的 AppKit 毛玻璃背景，彻底消除无边框浮窗上 `CABackdropLayer` 溢出的方正灰暗角。
 private struct DropZoneVisualEffectBackground: NSViewRepresentable {
     let isDark: Bool
+    let cornerRadius: CGFloat
 
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
+    func makeNSView(context: Context) -> RoundedVisualEffectView {
+        let view = RoundedVisualEffectView()
         view.blendingMode = .behindWindow
-        view.material = isDark ? .hudWindow : .popover
         view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerCurve = .continuous
+        view.layer?.masksToBounds = true
+        apply(to: view)
         return view
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = isDark ? .hudWindow : .popover
+    func updateNSView(_ nsView: RoundedVisualEffectView, context: Context) {
+        apply(to: nsView)
+    }
+
+    private func apply(to view: RoundedVisualEffectView) {
+        view.material = isDark ? .hudWindow : .popover
+        view.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        view.updateCornerRadius(cornerRadius)
+    }
+
+    final class RoundedVisualEffectView: NSVisualEffectView {
+        private var currentRadius: CGFloat = -1
+
+        func updateCornerRadius(_ radius: CGFloat) {
+            guard abs(currentRadius - radius) > 0.25 else { return }
+            currentRadius = radius
+            layer?.cornerRadius = radius
+            layer?.cornerCurve = .continuous
+            maskImage = Self.roundedMaskImage(cornerRadius: radius)
+        }
+
+        private static func roundedMaskImage(cornerRadius: CGFloat) -> NSImage {
+            let r = max(1, ceil(cornerRadius))
+            let side = r * 2 + 2
+            let image = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+                NSColor.black.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+                return true
+            }
+            image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+            image.resizingMode = .stretch
+            return image
+        }
     }
 }

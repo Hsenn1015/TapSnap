@@ -288,6 +288,79 @@ final class EditorDockLayoutTests: XCTestCase {
         XCTAssertEqual(controller.document.cropRect, expected)
     }
 
+    func testInPlaceToolbarPlacesBelowFlipsAboveNearBottomAndClampsHorizontally() {
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 830)
+        let pad = EditController.floatingToolbarShadowPadding
+        let barSize = CGSize(width: 520, height: 44)
+
+        // 1. 常规居中选区：贴在选区下方 10pt
+        let normalCanvas = CGRect(x: 420, y: 320, width: 600, height: 340)
+        let below = EditController.inPlaceToolbarFrame(for: normalCanvas, contentSize: barSize, visible: visible)
+            .insetBy(dx: pad, dy: pad)
+        XCTAssertEqual(below.midX, normalCanvas.midX, accuracy: 0.5)
+        XCTAssertEqual(below.maxY, normalCanvas.minY - 10, accuracy: 0.5)
+
+        // 2. 选区贴近屏幕底边：自动翻转到选区上方 10pt
+        let bottomCanvas = CGRect(x: 420, y: 48, width: 600, height: 240)
+        let flipped = EditController.inPlaceToolbarFrame(for: bottomCanvas, contentSize: barSize, visible: visible)
+            .insetBy(dx: pad, dy: pad)
+        XCTAssertEqual(flipped.minY, bottomCanvas.maxY + 10, accuracy: 0.5)
+
+        // 3. 角落极小选区：水平夹紧在屏幕可见区以内，不被裁切
+        let cornerCanvas = CGRect(x: 1360, y: 320, width: 64, height: 48)
+        let clamped = EditController.inPlaceToolbarFrame(for: cornerCanvas, contentSize: barSize, visible: visible)
+            .insetBy(dx: pad, dy: pad)
+        XCTAssertLessThanOrEqual(clamped.maxX, visible.maxX - 10 + 0.5)
+        XCTAssertGreaterThanOrEqual(clamped.minX, visible.minX + 10 - 0.5)
+
+        // 4. 全屏选区：内嵌悬浮在画布底部内侧
+        let full = EditController.inPlaceToolbarFrame(for: visible, contentSize: barSize, visible: visible)
+            .insetBy(dx: pad, dy: pad)
+        XCTAssertGreaterThanOrEqual(full.minY, visible.minY + 14 - 0.5)
+        XCTAssertLessThanOrEqual(full.maxY, visible.maxY - 14 + 0.5)
+    }
+
+    func testInPlaceEditorCreatesBorderlessOneToOneCanvasAndFloatingToolbar() throws {
+        _ = NSApplication.shared
+        let config = ConfigStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 640, height: 400, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let pinRect = CGRect(x: 240, y: 260, width: 320, height: 200)
+        let controller = EditController(
+            environment: AppEnvironment(config: config),
+            image: try XCTUnwrap(bitmap.makeImage()),
+            scale: 2,
+            style: EditItemStyle(),
+            editingPinID: UUID(),
+            pinFrame: pinRect,
+            inPlace: true
+        )
+        let geometry = try XCTUnwrap(controller.resolvedInPlaceGeometry())
+        XCTAssertEqual(geometry.canvasFrame, pinRect)
+
+        let (canvasWindow, toolbarPanel) = controller.makeInPlaceWindows(
+            canvasFrame: geometry.canvasFrame,
+            visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 830)
+        )
+        defer {
+            canvasWindow.delegate = nil
+            toolbarPanel.close()
+            canvasWindow.close()
+        }
+        XCTAssertEqual(canvasWindow.styleMask, [.borderless])
+        XCTAssertEqual(canvasWindow.frame, pinRect)
+        XCTAssertTrue(canvasWindow.canBecomeKey)
+        XCTAssertFalse(canvasWindow.isMovable)
+        XCTAssertTrue(toolbarPanel.styleMask.contains(.borderless))
+        XCTAssertTrue(toolbarPanel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(toolbarPanel.hasShadow)
+        let visibleBar = toolbarPanel.frame.insetBy(
+            dx: EditController.floatingToolbarShadowPadding,
+            dy: EditController.floatingToolbarShadowPadding
+        )
+        XCTAssertEqual(visibleBar.maxY, pinRect.minY - 10, accuracy: 1)
+    }
+
     private func canvasView(in view: NSView) -> EditItemLayerView? {
         if let canvas = view as? EditItemLayerView { return canvas }
         return view.subviews.lazy.compactMap { self.canvasView(in: $0) }.first

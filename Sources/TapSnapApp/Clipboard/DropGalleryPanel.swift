@@ -644,6 +644,9 @@ private final class DropGalleryCanvasView: NSView, NSDraggingSource {
         }
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
     override func mouseDown(with event: NSEvent) {
         let p = convert(event.locationInWindow, from: nil)
         updateHover(at: p)

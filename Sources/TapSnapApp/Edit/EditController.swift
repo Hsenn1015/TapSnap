@@ -22,6 +22,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     @Published private(set) var document: EditDocument
     @Published var selectedTool: ActionKind?
+    @Published var openFloatingStyle: ActionKind?
     @Published var canUndo = false
     @Published var canRedo = false
     /// 文档内容每变一次就 +1，画布靠它刷新（`EditDocument` 是引用类型，自己不会发通知）。
@@ -54,11 +55,19 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     /// 窗口关闭时回调，让环境释放对控制器的引用。
     var onClose: (() -> Void)?
 
+    static let floatingToolbarShadowPadding: CGFloat = 18
+
     let environment: AppEnvironment
     let longShotDirection: LongShotDirection?
     private let editingPinID: UUID?
+    private let pinFrame: CGRect?
+    let prefersInPlace: Bool
     private let undoManager = UndoManager()
     private var window: NSWindow?
+    private var floatingToolbarWindow: NSPanel?
+    private var isPresentingInPlace = false
+    private var inPlaceCanvasFrame: CGRect = .zero
+    private var inPlaceVisibleFrame: CGRect = .zero
     private var keyMonitor: Any?
     private let captureRect: CGRect?
     private let captureScreen: ScreenDescriptor?
@@ -78,11 +87,13 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
          captureRect: CGRect? = nil, captureScreen: ScreenDescriptor? = nil,
          outputOptions: ScreenshotOutputOptions? = nil, scanPrivacyOnOpen: Bool = false,
          requiresPrivacyReview: Bool = false, reviewedAction: ActionKind? = nil, longShotDirection: LongShotDirection? = nil,
-         editingPinID: UUID? = nil,
+         editingPinID: UUID? = nil, pinFrame: CGRect? = nil, inPlace: Bool = false,
          restoring document: EditDocument? = nil) {
         self.environment = environment
         self.longShotDirection = longShotDirection
         self.editingPinID = editingPinID
+        self.pinFrame = pinFrame
+        self.prefersInPlace = inPlace
         let document = document ?? EditDocument(baseImage: image, scale: scale, sourceTopLeft: captureRect?.origin)
         self.document = document
         self.style = style
@@ -114,6 +125,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     var theme: Theme { environment.theme }
     var outputTopLeft: CGPoint? { document.outputTopLeft }
+    var usesInPlaceWindow: Bool { isPresentingInPlace }
 
     var confirmationTitle: String {
         if editingPinID != nil { return "更新贴图" }
@@ -145,21 +157,195 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     func present() {
         if scanPrivacyOnOpen || requiresPrivacyReview || reviewedAction != nil { scanPrivacy() }
-        let window = makeWindow()
-        self.window = window
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        if let geometry = resolvedInPlaceGeometry() {
+            isPresentingInPlace = true
+            inPlaceCanvasFrame = geometry.canvasFrame
+            inPlaceVisibleFrame = geometry.visibleFrame
+            let (canvasWindow, toolbarPanel) = makeInPlaceWindows(canvasFrame: geometry.canvasFrame,
+                                                                  visibleFrame: geometry.visibleFrame)
+            self.window = canvasWindow
+            self.floatingToolbarWindow = toolbarPanel
+            canvasWindow.addChildWindow(toolbarPanel, ordered: .above)
+            canvasWindow.makeKeyAndOrderFront(nil)
+            toolbarPanel.orderFrontRegardless()
+            NSApp.activate(ignoringOtherApps: true)
+        } else {
+            isPresentingInPlace = false
+            let window = makeWindow()
+            self.window = window
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        }
 
-        // 画布上的快捷键装在窗口级，避免焦点跑到工具栏按钮上就失灵。
+        // 画布与原位悬浮工具栏共享窗口级快捷键监听，避免焦点切到工具栏按钮后失灵。
+        installKeyMonitor()
+    }
+
+    private func installKeyMonitor() {
+        removeKeyMonitor()
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, event.window === self.window else { return event }
+            guard let self,
+                  event.window === self.window || event.window === self.floatingToolbarWindow
+            else { return event }
             return self.handleKeyEvent(event) ? nil : event
         }
     }
 
     func bringForward() {
         window?.makeKeyAndOrderFront(nil)
+        floatingToolbarWindow?.orderFrontRegardless()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// 将当前原位编辑无缝展开为带标题栏的独立编辑窗（用于需要宽敞弹窗的导出/拼图或用户主动展开）。
+    func popOutToWindow() {
+        guard isPresentingInPlace else { return }
+        openFloatingStyle = nil
+        teardownFloatingToolbar()
+        if let old = window {
+            old.delegate = nil
+            old.orderOut(nil)
+            old.close()
+        }
+        window = nil
+        isPresentingInPlace = false
+
+        let standard = makeWindow()
+        window = standard
+        standard.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        installKeyMonitor()
+    }
+
+    /// 计算原位直编模式的 1:1 屏幕画布区域与可用屏幕范围；若不在原屏幕内则自动回退到独立窗口。
+    func resolvedInPlaceGeometry() -> (canvasFrame: CGRect, visibleFrame: CGRect)? {
+        guard prefersInPlace, longShotDirection == nil else { return nil }
+        if let pinFrame, pinFrame.width >= 2, pinFrame.height >= 2 {
+            let center = CGPoint(x: pinFrame.midX, y: pinFrame.midY)
+            let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main ?? NSScreen.screens.first
+            return (pinFrame, screen?.visibleFrame ?? Self.activeScreenBounds())
+        }
+        guard let captureRect, let captureScreen else { return nil }
+        let sourceDisplay = NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == captureScreen.id
+        }
+        guard let display = sourceDisplay,
+              let selection = Self.captureImageFrame(capture: captureRect, capturedScreen: captureScreen,
+                                                     screen: display.frame, canvasSize: document.canvasSize)
+        else { return nil }
+        return (selection, display.visibleFrame)
+    }
+
+    /// 计算原位编辑悬浮工具栏的屏幕坐标：优先贴在画布下方，底边不足自动翻到上方，全屏时内嵌到底部内侧。
+    static func inPlaceToolbarFrame(
+        for canvasFrame: CGRect,
+        contentSize: CGSize,
+        visible: CGRect,
+        shadowPadding: CGFloat = floatingToolbarShadowPadding
+    ) -> CGRect {
+        let gap: CGFloat = 10
+        let margin: CGFloat = 10
+        let width = min(max(120, contentSize.width), max(120, visible.width - margin * 2))
+        let height = max(36, contentSize.height)
+        let minX = visible.minX + margin
+        let maxX = max(minX, visible.maxX - margin - width)
+        let x = min(max(minX, (canvasFrame.midX - width / 2).rounded()), maxX)
+        let belowY = canvasFrame.minY - gap - height
+        let aboveY = canvasFrame.maxY + gap
+        let y: CGFloat
+        if belowY >= visible.minY + margin {
+            y = belowY.rounded()
+        } else if aboveY + height <= visible.maxY - margin {
+            y = aboveY.rounded()
+        } else {
+            let minInsideY = visible.minY + 14
+            let maxInsideY = max(minInsideY, visible.maxY - height - 14)
+            y = min(max(minInsideY, canvasFrame.minY + 14), maxInsideY).rounded()
+        }
+        return CGRect(
+            x: x - shadowPadding,
+            y: y - shadowPadding,
+            width: width + shadowPadding * 2,
+            height: height + shadowPadding * 2
+        )
+    }
+
+    func makeInPlaceWindows(canvasFrame: CGRect, visibleFrame: CGRect) -> (canvas: NSWindow, toolbar: NSPanel) {
+        let canvas = InPlaceEditorWindow(
+            contentRect: canvasFrame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        canvas.isOpaque = false
+        canvas.backgroundColor = .clear
+        canvas.hasShadow = true
+        canvas.level = .floating
+        canvas.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        canvas.isReleasedWhenClosed = false
+        canvas.isMovable = false
+        canvas.isMovableByWindowBackground = false
+        canvas.animationBehavior = .none
+        canvas.delegate = self
+        canvas.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        let canvasHost = NSHostingController(rootView: EditInPlaceCanvasView(controller: self))
+        canvasHost.view.wantsLayer = true
+        canvasHost.view.layer?.backgroundColor = NSColor.clear.cgColor
+        canvas.contentViewController = canvasHost
+        canvas.setFrame(canvasFrame, display: true)
+
+        let maxToolbarWidth = max(280, visibleFrame.width - 20)
+        let initialSize = EditInPlaceToolbarView.initialContentSize(for: self, maxWidth: maxToolbarWidth)
+        let toolbarFrame = Self.inPlaceToolbarFrame(for: canvasFrame, contentSize: initialSize, visible: visibleFrame)
+        let toolbar = InPlaceToolbarPanel(
+            contentRect: toolbarFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        toolbar.isOpaque = false
+        toolbar.backgroundColor = .clear
+        toolbar.hasShadow = false
+        toolbar.level = .floating
+        toolbar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        toolbar.hidesOnDeactivate = false
+        toolbar.isReleasedWhenClosed = false
+        toolbar.animationBehavior = .none
+        toolbar.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+        let toolbarView = EditInPlaceToolbarView(
+            controller: self,
+            availableWidth: maxToolbarWidth,
+            onMeasuredSize: { [weak self] measured in
+                self?.repositionFloatingToolbar(contentSize: measured)
+            }
+        )
+        let toolbarHost = NSHostingController(rootView: toolbarView)
+        toolbarHost.view.wantsLayer = true
+        toolbarHost.view.layer?.backgroundColor = NSColor.clear.cgColor
+        toolbar.contentViewController = toolbarHost
+        toolbar.setFrame(toolbarFrame, display: true)
+        return (canvas, toolbar)
+    }
+
+    func repositionFloatingToolbar(contentSize: CGSize) {
+        guard isPresentingInPlace, let toolbar = floatingToolbarWindow,
+              contentSize.width > 10, contentSize.height > 10
+        else { return }
+        let target = Self.inPlaceToolbarFrame(for: inPlaceCanvasFrame, contentSize: contentSize, visible: inPlaceVisibleFrame)
+        guard abs(toolbar.frame.minX - target.minX) > 0.5
+            || abs(toolbar.frame.minY - target.minY) > 0.5
+            || abs(toolbar.frame.width - target.width) > 0.5
+            || abs(toolbar.frame.height - target.height) > 0.5
+        else { return }
+        toolbar.setFrame(target, display: true)
+    }
+
+    private func teardownFloatingToolbar() {
+        guard let toolbar = floatingToolbarWindow else { return }
+        window?.removeChildWindow(toolbar)
+        toolbar.orderOut(nil)
+        toolbar.close()
+        floatingToolbarWindow = nil
     }
 
     func makeWindow() -> NSWindow {
@@ -229,7 +415,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func updateWindowAppearance() {
-        if let window { applyAppearance(to: window) }
+        if let window {
+            if isPresentingInPlace {
+                let appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+                window.appearance = appearance
+                floatingToolbarWindow?.appearance = appearance
+            } else {
+                applyAppearance(to: window)
+            }
+        }
     }
 
     private func applyAppearance(to window: NSWindow) {
@@ -263,10 +457,28 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
             guard let selected = document.selectedItem else { return false }
             remove(selected)
             return true
-        case 36, 76: // Return：裁剪模式下应用裁剪
-            guard isCropping else { return false }
-            toggleCrop()
+        case 53: // Esc：在原位悬浮工具栏获焦时也能正常取消/关闭
+            guard isPresentingInPlace, event.window === floatingToolbarWindow else { return false }
+            if isCropping {
+                updateCropRect(nil)
+                toggleCrop()
+            } else {
+                cancelFromCanvas()
+            }
             return true
+        case 13 where isPresentingInPlace && event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command: // ⌘W
+            close()
+            return true
+        case 36, 76: // Return：裁剪模式下应用裁剪；原位直编模式下回车直接完成确认
+            if isCropping {
+                toggleCrop()
+                return true
+            }
+            if isPresentingInPlace, textEditingItem == nil, !(canvasViewport?.canvas.hasPendingPolygon ?? false) {
+                perform(.confirm)
+                return true
+            }
+            return false
         default:
             return false
         }
@@ -311,6 +523,9 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         privacy.cancel()
         cancelMosaicDetection()
         removeKeyMonitor()
+        openFloatingStyle = nil
+        teardownFloatingToolbar()
+        isPresentingInPlace = false
         window?.close()
         window = nil
     }
@@ -321,12 +536,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         privacy.cancel()
         cancelMosaicDetection()
         removeKeyMonitor()
+        openFloatingStyle = nil
+        teardownFloatingToolbar()
+        isPresentingInPlace = false
         window = nil
         onClose?()
     }
 
     func cancelFromCanvas() {
-        if window != nil, captureRect != nil, document.selectedItem == nil {
+        if window != nil, (captureRect != nil || editingPinID != nil || isPresentingInPlace), document.selectedItem == nil {
             close()
         } else {
             clearSelection()
@@ -849,14 +1067,20 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func perform(_ action: ActionKind) {
         if action.isAnnotationTool {
             requestFinishTextEditing()
+            isCropping = false
+            // 再次点击已选中的标注工具时取消选中，回到普通选择态
+            if selectedTool == action {
+                selectedTool = nil
+                clearSelection()
+                return
+            }
             if !action.hasOptionsPanel || EditItemFactory.itemKind(for: action) != activeItemKind {
                 clearSelection()
             }
-            isCropping = false
             if action == .privacy, document.selectedItem?.kind != .privacy {
                 toolOptions.privacyAppearance = environment.config.settings.privacy.appearance
             }
-            selectedTool = action == .eraser && selectedTool == action ? nil : action
+            selectedTool = action
             return
         }
         requestFinishTextEditing(commit: action != .cancel)
@@ -910,13 +1134,24 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         case .save:
             if save(chooseLocation: true), action == .confirm { close() }
         case .exportImage:
-            if let image = renderedImage() { imageOutput = .export(image) }
+            if let image = renderedImage() {
+                if isPresentingInPlace && (inPlaceCanvasFrame.width < 460 || inPlaceCanvasFrame.height < 360) {
+                    popOutToWindow()
+                }
+                imageOutput = .export(image)
+            }
         case .combineImages:
             guard let first = renderedImage() else { return }
             let picker = NSOpenPanel()
             picker.allowedContentTypes = [.image]
             guard picker.runModal() == .OK, let url = picker.url else { return }
-            do { imageOutput = .combine(first, try ImageCodec.decode(Data(contentsOf: url))) }
+            do {
+                let second = try ImageCodec.decode(Data(contentsOf: url))
+                if isPresentingInPlace && (inPlaceCanvasFrame.width < 460 || inPlaceCanvasFrame.height < 360) {
+                    popOutToWindow()
+                }
+                imageOutput = .combine(first, second)
+            }
             catch { environment.toast.error("图片读取失败：\(error.localizedDescription)") }
         case .print:
             printImage()
@@ -1214,4 +1449,14 @@ extension CGSize {
     var asRect: CGRect {
         CGRect(origin: .zero, size: self)
     }
+}
+
+private final class InPlaceEditorWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+private final class InPlaceToolbarPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
 }

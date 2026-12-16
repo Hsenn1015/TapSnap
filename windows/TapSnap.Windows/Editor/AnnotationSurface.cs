@@ -22,6 +22,7 @@ internal sealed class AnnotationSurface : FrameworkElement
     private readonly Brush backdrop;
     private readonly List<PrivacyBadgeHit> activeBadges = new();
     internal const double Padding = 6;
+    internal double CanvasPadding { get; set; } = Padding;
     internal IReadOnlyList<Annotation> Items { get; set; } = Array.Empty<Annotation>();
     internal IReadOnlyList<PendingRedaction> Candidates { get; set; } = Array.Empty<PendingRedaction>();
     internal Annotation? Draft { get; set; }
@@ -96,8 +97,8 @@ internal sealed class AnnotationSurface : FrameworkElement
         return size;
     }
 
-    internal double FitScale(Size size) => Math.Max(0.001, Math.Min((size.Width - 2 * Padding) / imageRect.Width,
-                                                                   (size.Height - 2 * Padding) / imageRect.Height));
+    internal double FitScale(Size size) => Math.Max(0.001, Math.Min((size.Width - 2 * CanvasPadding) / imageRect.Width,
+                                                                   (size.Height - 2 * CanvasPadding) / imageRect.Height));
 
     internal void SetZoom(double? scale)
     {

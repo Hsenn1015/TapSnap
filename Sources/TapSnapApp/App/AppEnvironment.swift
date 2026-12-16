@@ -338,7 +338,8 @@ final class AppEnvironment {
 
     func openEditor(image: CGImage, scale: CGFloat, captureRect: CGRect? = nil, captureScreen: ScreenDescriptor? = nil,
                     outputOptions: ScreenshotOutputOptions? = nil, forcePrivacy: Bool = false, reviewedAction: ActionKind? = nil,
-                    initialAction: ActionKind? = nil, editingPinID: UUID? = nil, restoring document: EditDocument? = nil) {
+                    initialAction: ActionKind? = nil, editingPinID: UUID? = nil, pinFrame: CGRect? = nil,
+                    inPlace: Bool = false, restoring document: EditDocument? = nil) {
         let requiresPrivacyReview = forcePrivacy || config.settings.privacy.enabled || reviewedAction == .copy || reviewedAction == .save
             || reviewedAction == .confirm || reviewedAction == .print || reviewedAction == .qrCode
         let controller = EditController(
@@ -351,18 +352,20 @@ final class AppEnvironment {
             outputOptions: outputOptions,
             scanPrivacyOnOpen: forcePrivacy || config.settings.privacy.enabled,
             requiresPrivacyReview: requiresPrivacyReview,
-            reviewedAction: reviewedAction, editingPinID: editingPinID, restoring: document
+            reviewedAction: reviewedAction, editingPinID: editingPinID, pinFrame: pinFrame, inPlace: inPlace,
+            restoring: document
         )
         presentEditor(controller, initialAction: initialAction)
     }
 
-    /// 右键贴图「重新编辑…」：将当前贴图送入标注编辑器，确认或贴图后原地更新原贴图并后台复制。
+    /// 右键贴图「重新编辑…」：在贴图原位直接浮出无边框标注画布与悬浮工具栏，确认后原地更新贴图并后台复制。
     func reeditPin(_ item: PinItem) {
         let desktopTop = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
         let sourceTopLeft = CGPoint(x: item.frame.minX, y: desktopTop - item.frame.maxY)
         let document = EditDocument(baseImage: item.image, scale: item.scale, capturedAt: item.createdAt,
                                     sourceTopLeft: sourceTopLeft)
-        openEditor(image: item.image, scale: item.scale, editingPinID: item.id, restoring: document)
+        openEditor(image: item.image, scale: item.scale, editingPinID: item.id, pinFrame: item.frame,
+                   inPlace: true, restoring: document)
     }
 
     func rememberCapture(_ document: EditDocument, privateCapture: Bool) {
