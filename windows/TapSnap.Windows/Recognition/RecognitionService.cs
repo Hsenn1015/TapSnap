@@ -229,8 +229,8 @@ public static class RecognitionService
             var lines = await ReadTextAsync(image, Settings.OcrLanguages, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             var document = OcrTextDocument.From(lines);
-            string text = document.CopyText(false).Trim();
-            if (text.Length == 0)
+            string text = document.CopyText(false);
+            if (string.IsNullOrWhiteSpace(text))
             {
                 toast.Show("没有识别到文字");
                 return;

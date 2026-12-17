@@ -509,6 +509,8 @@ internal sealed class RecognitionSettingsWindow : Window
         var downloadModel = Button("下载中文模型");
         downloadModel.Margin = new Thickness(8, 0, 0, 0);
         var serverModelBtn = Button("升级极致精度模型");
+        var resampledModel = Button("下载压缩图增强模型");
+        resampledModel.ToolTip = "PP-OCRv6 Small 仅复核疑似缩放过的图片。需要中英 Mobile 模型，离线运行，可能增加识别耗时。";
         serverModelBtn.Margin = new Thickness(8, 0, 0, 0);
         serverModelBtn.ToolTip = "下载 PP-OCRv5 Server 模型（约 165 MB），显著提升小字、代码与复杂版面识别率";
         void RefreshOcrModelStatus()
@@ -518,6 +520,9 @@ internal sealed class RecognitionSettingsWindow : Window
             downloadModel.Visibility = modelStatus.Ready ? Visibility.Collapsed : Visibility.Visible;
             serverModelBtn.Visibility = modelStatus.Ready ? Visibility.Visible : Visibility.Collapsed;
             serverModelBtn.Content = modelStatus.IsServer ? "切回内置模型" : "升级极致精度 (Server)";
+            resampledModel.IsEnabled = modelStatus.Ready && !modelStatus.IsServer;
+            resampledModel.Content = RapidOcrService.HasResampledModels
+                ? "移除压缩图增强模型" : "下载压缩图增强模型（约 21 MB）";
         }
         RefreshOcrModelStatus();
         downloadModel.Click += async (_, _) =>
@@ -555,7 +560,7 @@ internal sealed class RecognitionSettingsWindow : Window
                 status.Text = "已切回内置 PP-OCRv5 轻量高精度模型";
                 return;
             }
-            serverModelBtn.IsEnabled = false;
+            resampledModel.IsEnabled = serverModelBtn.IsEnabled = false;
             ocrStatusText.Text = "正在下载 PP-OCRv5 Server 极致精度模型（约 165 MB）…";
             var progress = new Progress<(string FileName, double Fraction)>(p =>
             {
@@ -577,6 +582,7 @@ internal sealed class RecognitionSettingsWindow : Window
             finally
             {
                 serverModelBtn.IsEnabled = true;
+                resampledModel.IsEnabled = !RapidOcrService.GetChineseModelStatus().IsServer;
             }
         };
         var ocrModelRow = new DockPanel();
@@ -586,6 +592,30 @@ internal sealed class RecognitionSettingsWindow : Window
         ocrModelRow.Children.Add(downloadModel);
         ocrModelRow.Children.Add(ocrStatusText);
         stack.Children.Add(Row("高精度模型状态", ocrModelRow));
+        resampledModel.Click += async (_, _) =>
+        {
+            resampledModel.IsEnabled = serverModelBtn.IsEnabled = false;
+            try
+            {
+                bool removing = RapidOcrService.HasResampledModels;
+                if (removing)
+                    RapidOcrService.RemoveResampledModels();
+                else
+                    await RapidOcrService.DownloadResampledModelsAsync(
+                        new Progress<(string FileName, double Fraction)>(p =>
+                            status.Text = $"正在下载 {p.FileName}（{p.Fraction:P0}）…"), lifetime.Token);
+                status.Text = !removing ? "压缩图增强模型已安装" :
+                    RapidOcrService.HasResampledModels ? "压缩图增强模型仍在使用，请稍后再试" : "压缩图增强模型已移除";
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+            catch (Exception error) { status.Text = $"压缩图增强模型操作失败，{error.Message}"; }
+            finally
+            {
+                serverModelBtn.IsEnabled = true;
+                RefreshOcrModelStatus();
+            }
+        };
+        stack.Children.Add(Row("压缩图复核", resampledModel));
 
         language.Text = original.OcrLanguages;
         language.ToolTip = "留空自动识别中英文。纯英文可填 en；Windows 语言如 zh-CN、en-US；Tesseract 语言如 chi_sim+eng";

@@ -36,16 +36,38 @@ internal static class RapidOcrModelCatalog
     internal const string ServerDetModelName = "ch_PP-OCRv5_server_det.onnx";
     internal const string ServerRecModelName = "ch_PP-OCRv5_rec_server_infer.onnx";
 
-    internal static readonly (string Name, string Url)[] ServerModels =
+    internal static readonly RapidOcrModelFile[] ResampledModels =
     [
-        (
+        new("PP-OCRv6_rec_small.onnx",
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv6/rec/PP-OCRv6_rec_small.onnx",
+            "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884", true),
+        new("ppocrv6_dict.txt",
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv6/rec/PP-OCRv6_rec_small/ppocrv6_dict.txt",
+            "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d", true)
+    ];
+
+    // Keep the v5 detector. A partial download must never pair a v6 recognizer with the v5 dictionary.
+    internal static RapidOcrResolvedModels? ResolveResampled(RapidOcrResolvedModels source, string directory)
+    {
+        if (source.Pack != RapidOcrLanguagePack.Chinese || source.IsServer) return null;
+        string rec = Path.Combine(directory, ResampledModels[0].Name);
+        string keys = Path.Combine(directory, ResampledModels[1].Name);
+        return File.Exists(rec) && File.Exists(keys)
+            ? source with { RecPath = rec, KeysPath = keys, IsBundled = false } : null;
+    }
+
+    internal static readonly RapidOcrModelFile[] ServerModels =
+    [
+        new(
             ServerDetModelName,
-            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_server_det.onnx"
-        ),
-        (
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/det/ch_PP-OCRv5_det_server.onnx",
+            "0f8846b1d4bba223a2a2f9d9b44022fbc22cc019051a602b41a7fda9667e4cad",
+            true),
+        new(
             ServerRecModelName,
-            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server_infer.onnx"
-        )
+            "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv5/rec/ch_PP-OCRv5_rec_server.onnx",
+            "e09385400eaaaef34ceff54aeb7c4f0f1fe014c27fa8b9905d4709b65746562a",
+            true)
     ];
 
     internal static readonly RapidOcrModelFile[] DefaultManifest =
@@ -97,29 +119,24 @@ internal static class RapidOcrModelCatalog
         if (cls is null)
             return null;
 
-        string? serverDet = FindFile(roots, ServerDetModelName);
         string? mobileDet = FindFile(roots, DetModelName);
-        string? det = serverDet ?? mobileDet;
-        if (det is null)
-            return null;
-
         var requested = SelectPack(language);
-        if (requested == RapidOcrLanguagePack.Latin)
+        if (requested == RapidOcrLanguagePack.Latin && mobileDet is not null)
         {
             if (FindFile(roots, LatinRecModelName) is { } latinRec && FindFile(roots, LatinDictName) is { } latinDict)
-                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Latin, det, cls, latinRec, latinDict,
-                    IsUnder(latinRec, bundledModelsDirectory), serverDet is not null);
+                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Latin, mobileDet, cls, latinRec, latinDict,
+                    IsUnder(latinRec, bundledModelsDirectory));
         }
 
         string? chDict = FindFile(roots, ChineseDictName);
         if (chDict is not null)
         {
-            if (FindFile(roots, ServerRecModelName) is { } serverRec)
-                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, det, cls, serverRec, chDict,
+            if (FindFile(roots, ServerDetModelName) is { } serverDet && FindFile(roots, ServerRecModelName) is { } serverRec)
+                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, serverDet, cls, serverRec, chDict,
                     IsUnder(serverRec, bundledModelsDirectory), IsServer: true);
-            if (FindFile(roots, ChineseRecModelName) is { } chRec)
-                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, det, cls, chRec, chDict,
-                    IsUnder(chRec, bundledModelsDirectory), IsServer: serverDet is not null);
+            if (mobileDet is not null && FindFile(roots, ChineseRecModelName) is { } chRec)
+                return new RapidOcrResolvedModels(RapidOcrLanguagePack.Chinese, mobileDet, cls, chRec, chDict,
+                    IsUnder(chRec, bundledModelsDirectory));
         }
 
         return null;
@@ -240,7 +257,7 @@ internal static class RapidOcrModelCatalog
     internal static RecognizedLine? BuildLine(string text, RectangleF lineBounds,
         IReadOnlyList<(string Text, RectangleF Bounds)>? words, int offsetX, int offsetY)
     {
-        string trimmed = text.Trim();
+        string trimmed = text.TrimEnd();
         if (trimmed.Length == 0 || lineBounds.Width <= 0 || lineBounds.Height <= 0)
             return null;
 

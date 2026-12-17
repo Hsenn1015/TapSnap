@@ -25,6 +25,54 @@ Require(paragraphs.Paragraphs.Length == 2 && paragraphs.LineRows.Length == 4 &&
     paragraphs.Paragraphs[1].Text == "Another paragraph starts here and is joined with a space." &&
     paragraphs.CopyText(true).Split(Environment.NewLine).Length == 4, "OCR 可按版面合并中英文段落并保留原图行和定位框");
 
+foreach (var texts in new[]
+{
+    new[] { "if ready:", "    send(message)", "    save(message)" },
+    new[] { "for item in items:", "if item is None:", "continue" },
+    new[] { "    let count = 2", "\tprint(count)", "notify()" },
+    new[] { "2026-12-17 10:15:21 INFO ready", "2026-12-17 10:15:22 WARN retry", "10:15:23 INFO done" },
+    new[] { "https://example.com/api/username", "Details?group=abc&id=123" },
+    new[] { "docs.example.org/guide/setup", "notes?user=li", "ops@example.org" },
+    new[] { "/Users/test/My Files", @"D:\Work\report.txt", "../src/main.swift" },
+    new[] { "001245", "09.50", "192.0.2.1:8080" }
+})
+{
+    var structured = OcrTextDocument.From(texts.Select((value, index) => OcrLine(value, 10, index * 20, 220)).ToArray());
+    Require(structured.CopyText(false) == string.Join(Environment.NewLine, texts) &&
+        structured.CopyText(true) == structured.CopyText(false), $"OCR 保留结构化行原文、空格和换行 {texts[0]}");
+}
+var fieldRows = new[] { "处理完成", "批次 CM-7381-R", "同步时间 17:52" };
+var queryRows = new[] { "SELECT name, score", "FROM audit_log", "WHERE score > 0" };
+foreach (var rows in new[] { fieldRows, queryRows })
+{
+    var fields = OcrTextDocument.From(rows.Select((t, i) => OcrLine(t, 10, i * 22, t.Length * 10)).ToArray());
+    Require(fields.CopyText(false) == string.Join(Environment.NewLine, rows), $"按段复制时保留字段行 {rows[0]}");
+}
+var snippet = new[] { "def write(data):", "if data:", "save(data)", "    return data" };
+var codeOffsets = new[] { 0, 39, 81, 40 };
+var codeCopy = OcrTextDocument.From(snippet.Select((t, i) => OcrLine(t, 10 + codeOffsets[i], i * 24, t.Length * 10)).ToArray());
+Require(codeCopy.CopyText(false) == string.Join(Environment.NewLine, snippet[0], "    if data:", "        save(data)", snippet[3]) &&
+    codeCopy.CopyText(true) == string.Join(Environment.NewLine, snippet), "仅按段复制时根据代码位置还原缩进，保留已有空格");
+var clockWrap = OcrTextDocument.From([OcrLine("We met at 10:45 to discuss", 10, 0, 210),
+    OcrLine("the latest report.", 10, 20, 140)]);
+Require(clockWrap.CopyText(false) == "We met at 10:45 to discuss the latest report.", "带时间的普通段落可自然换行");
+
+var addressWrap = OcrTextDocument.From([OcrLine("The gateway responds from", 10, 0, 180),
+    OcrLine("192.0.2.26 during deployment.", 10, 20, 190)]);
+Require(addressWrap.CopyText(false) == "The gateway responds from 192.0.2.26 during deployment.",
+    "OCR 以 IP 开头的续行仍按正文连接");
+
+var menuLabels = OcrTextDocument.From([OcrLine("打开最近项目", 10, 10, 84),
+    OcrLine("保存", 11, 39, 33), OcrLine("另存为", 10, 70, 49)]);
+Require(menuLabels.Paragraphs.Length == 3 && menuLabels.CopyText(false) == menuLabels.CopyText(true),
+    "单列短菜单标签按原图行复制");
+var shortProse = OcrTextDocument.From([OcrLine("天气转凉", 10, 10, 65),
+    OcrLine("出门请记得", 10, 35, 80), OcrLine("带外套。", 10, 60, 65)]);
+var denseProse = OcrTextDocument.From([OcrLine("一段短文", 10, 10, 65),
+    OcrLine("刚好分成", 10, 28, 65), OcrLine("三行", 10, 46, 33)]);
+Require(shortProse.CopyText(false) == "天气转凉出门请记得带外套。" &&
+    denseProse.CopyText(false) == "一段短文刚好分成三行", "有标点或紧密换行的中文正文仍按段连接");
+
 var columns = OcrTextDocument.From([
     OcrLine("Across two columns", 10, 0, 415, 24),
     OcrLine("Right column sentence", 230, 41, 142),
@@ -293,11 +341,31 @@ try
     File.WriteAllText(Path.Combine(bundledDir, RapidOcrModelCatalog.ChineseDictName), "ch-dict");
     Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsBundled: false, IsServer: false },
         "支持用户目录中的中文识别模型与内置检测/字典文件组合解析");
+    var mobile = RapidOcrModelCatalog.Resolve("", userDir, bundledDir)!;
+    var supplement = RapidOcrModelCatalog.ResampledModels;
+    File.WriteAllText(Path.Combine(userDir, supplement[0].Name), "rec6");
+    Require(RapidOcrModelCatalog.ResolveResampled(mobile, userDir) is null, "增强模型缺少字典时保留 v5");
+    File.WriteAllText(Path.Combine(userDir, supplement[1].Name), "dict6");
+    Require(RapidOcrModelCatalog.ResolveResampled(mobile, userDir) is { } retryModels &&
+        retryModels.DetPath == mobile.DetPath && retryModels.RecPath != mobile.RecPath &&
+        retryModels.KeysPath != mobile.KeysPath && supplement.All(m => m.Sha256.Length == 64) &&
+        RapidOcrModelCatalog.ResolveResampled(mobile with { IsServer = true }, userDir) is null &&
+        RapidOcrModelCatalog.ResolveResampled(mobile with { Pack = RapidOcrLanguagePack.Latin }, userDir) is null,
+        "仅中英 Mobile 可搭配独立增强模型及字典");
 
     File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ServerDetModelName), "server-det");
+    Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { IsServer: false } partial &&
+        partial.DetPath == Path.Combine(bundledDir, RapidOcrModelCatalog.DetModelName),
+        "Server 下载中断时继续用完整的 Mobile，不能混用检测与识别模型");
     File.WriteAllText(Path.Combine(userDir, RapidOcrModelCatalog.ServerRecModelName), "server-rec");
     Require(RapidOcrModelCatalog.Resolve("", userDir, bundledDir) is { Pack: RapidOcrLanguagePack.Chinese, IsServer: true },
         "安装 PP-OCRv5 Server 模型后自动优先使用 Server 检测与识别模型");
+    Require(RapidOcrModelCatalog.ServerModels.Select(entry => Path.GetFileName(entry.Url))
+        .SequenceEqual(["ch_PP-OCRv5_det_server.onnx", "ch_PP-OCRv5_rec_server.onnx"]) &&
+        RapidOcrModelCatalog.ServerModels.All(entry => entry.Sha256.Length == 64 && entry.Sha256.All(Uri.IsHexDigit)),
+        "Server 下载路径和 SHA-256 清单与 RapidOCR v3.10.0 对齐");
+    Require(RapidOcrModelCatalog.Resolve("en-US", userDir, bundledDir) is { IsServer: false, Pack: RapidOcrLanguagePack.Latin },
+        "纯英文保持使用配套的 Latin 与 Mobile 检测器");
 
     var smallPlan = RapidOcrModelCatalog.ComputePreprocessPlan(320, 60, 2200);
     Require(smallPlan.Scale == 2 && smallPlan.Pad >= 12, "小图或窄条截图自动启用 2x 超分与安全留白");
@@ -315,6 +383,179 @@ try
     ]);
     Require(visualRows.Select(l => l.Text).SequenceEqual(["左列标签", "右列内容", "第二行"]),
         "视觉行聚类按阅读顺序从左到右排列同行轻微错位的文本框");
+
+    Require(RapidOcrLayout.DetectorLimit(880, 148) == 512 &&
+        RapidOcrLayout.DetectorLimit(200, 144) <= 736 &&
+        RapidOcrLayout.DetectorLimit(1000, 840) >= 1280,
+        "窄条、小菜单与密集页面分开设置检测尺度");
+    var faint = new int[256];
+    faint[0] = faint[255] = 2;
+    faint[52] = 9000;
+    faint[90] = 996;
+    Require(RapidOcrLayout.ContrastRange(faint, 380) == (52, 90) &&
+        RapidOcrLayout.ContrastRange(faint, 0) == default &&
+        RapidOcrLayout.ContrastRange(faint, 6000) == default,
+        "分位拉伸忽略孤立亮点和暗点，平滑渐变与噪声不拉伸");
+    Require(RapidOcrLayout.HasStrongContrast(faint), "大面积浅色背景也不能拉伸掉零星高对比文字");
+    Require(!RapidOcrLayout.PreferEnhanced("", "字", 0, .61f, smoothed: true) &&
+        RapidOcrLayout.PreferEnhanced("", "字", 0, .98f, smoothed: true) &&
+        RapidOcrLayout.PreferEnhanced("", "字", 0, .61f, smoothed: false) &&
+        RapidOcrLayout.PreferEnhanced("", "文字", 0, .61f, smoothed: true),
+        "仅舍弃原图无检测且平滑后低置信的孤立单字，保留强单字及弱对比增强结果");
+    Require(!RapidOcrLayout.PreferEnhanced("example.org/docs/release_42", "org", .82f, .99f) &&
+        !RapidOcrLayout.PreferEnhanced("v1.2.12", "v1.2.72", .95f, .99f) &&
+        !RapidOcrLayout.PreferEnhanced("example.org/a_b", "example.org/ab", .95f, .99f) &&
+        RapidOcrLayout.PreferEnhanced("example org", "example.org/docs", .81f, .95f),
+        "原图与增强图择优时拒绝缺行、改写可靠数字或删除符号的结果");
+    faint[90] = 0;
+    Require(RapidOcrLayout.ContrastRange(faint, 380) == default, "近乎纯色图不放大背景噪点");
+    faint[215] = 996;
+    Require(RapidOcrLayout.ContrastRange(faint, 380) == default, "清晰高对比度文字保留原像素");
+    Require(RapidOcrLayout.NeedsSharpening(1200, 305) &&
+        !RapidOcrLayout.NeedsSharpening(1200, 550) && !RapidOcrLayout.NeedsSharpening(40, 5),
+        "只锐化有足够连续缓变边缘的模糊图，保留清晰边缘及像素块");
+    Require(RapidOcrLayout.NeedsSmoothing([20000, 3000], [7000, 8000, 8000]) &&
+        RapidOcrLayout.NeedsSmoothing([11000, 11000], [5000, 12000, 5000]) &&
+        !RapidOcrLayout.NeedsSmoothing([10500, 11000], [7400, 7600, 6500]) &&
+        !RapidOcrLayout.NeedsSmoothing([60, 10], [40, 15, 15]),
+        "等距像素块边界才做平滑候选，清晰图和少量孤立边缘保持原样");
+    Require(RapidOcrLayout.ShouldReadV6(true, 640, 200, [Line("abcdefgh")]) &&
+        !RapidOcrLayout.ShouldReadV6(false, 640, 200, [Line("abcdefgh")]) &&
+        !RapidOcrLayout.ShouldReadV6(true, 2400, 200, [Line("abcdefgh")]) &&
+        !RapidOcrLayout.ShouldReadV6(true, 640, 200, [Line("a   1")]) &&
+        !RapidOcrLayout.ShouldReadV6(true, 640, 200, []),
+        "仅小图平滑路径且已有足量文字时才尝试额外识别，空白、短噪声与多块图跳过");
+    var reliableLink = Line("docs.example.org/api/items");
+    var reliableId = Line("编号 4831");
+    var reliable = new HashSet<RecognizedLine> { reliableLink, reliableId };
+    Require(RapidOcrLayout.AcceptV6([Line("文字识别测式通过")], [Line("文字识别测试通过")], reliable) &&
+        !RapidOcrLayout.AcceptV6([reliableLink], [Line("docs.example.org/api/itens")], reliable) &&
+        !RapidOcrLayout.AcceptV6([Line(reliableLink.Text)], [Line("==" + reliableLink.Text)], reliable) &&
+        !RapidOcrLayout.AcceptV6([reliableId], [Line("编号 4832")], reliable) &&
+        !RapidOcrLayout.AcceptV6([Line("订单 800386")], [Line("订单 8003869")], reliable) &&
+        !RapidOcrLayout.AcceptV6([Line("第一段和第二段")], [Line("第一段")], reliable),
+        "额外识别保护可信网址和数字，拒绝图标前缀与大幅缺字");
+    int[] coverage = new int[50];
+    coverage[10] = coverage[20] = coverage[30] = 90;
+    Require(RapidOcrLayout.HasGridLines(coverage, 120) &&
+        !RapidOcrLayout.HasGridLines(coverage, 200) &&
+        !RapidOcrLayout.HasGridLines(Enumerable.Repeat(90, 50).ToArray(), 120),
+        "只处理间隔分布且贯穿背景的多条网格线，不抹除短笔画或实体色块");
+    Require(RapidOcrLayout.NeedsOriginal("sample.org/index7id=42", .97f) &&
+        !RapidOcrLayout.NeedsOriginal("sample.org/index?id=42", .97f) &&
+        !RapidOcrLayout.NeedsOriginal("id=42", .97f) &&
+        !RapidOcrLayout.PreferEnhanced("sample.org/index?id=42", "sample.org/index7id=42", .97f, .99f),
+        "增强后网址有赋值却缺少问号时回查原图，避免高分误改查询参数");
+    var isolated = new RectangleF(38, 67, 21, 24);
+    Require(RapidOcrLayout.NeedsConfirmation("字", .48f, isolated, 640, 360) &&
+        !RapidOcrLayout.NeedsConfirmation("字", .95f, isolated, 640, 360) &&
+        !RapidOcrLayout.NeedsConfirmation("字", .48f, isolated, 60, 94) &&
+        !RapidOcrLayout.NeedsConfirmation("文字", .48f, isolated, 640, 360),
+        "只复核大面积背景中的低分孤立字符，保留小选区和可靠单字");
+    foreach (var (w, h) in new[] { (800, 80), (50, 1800), (2, 2200), (2200, 2), (2200, 2200),
+             (999, 500), (2560, 1440), (900, 5400), (3840, 2160) })
+    {
+        var tiles = RapidOcrLayout.Tiles(w, h).ToArray();
+        Require(tiles[0].Location == Point.Empty && tiles[^1].Right == w && tiles[^1].Bottom == h &&
+            tiles.All(tile => tile.Width <= 2200 && tile.Height <= 2200 &&
+                (tile.Width >= Math.Min(640, w) && tile.Height >= Math.Min(640, h))),
+            $"大图按均衡的重叠块覆盖，不产生过窄尾块 {w}×{h}");
+        foreach (var tile in tiles)
+        {
+            var plan = RapidOcrModelCatalog.ComputePreprocessPlan(tile.Width, tile.Height, 2200);
+            static int Round32(double n) => Math.Max(32, (int)Math.Round(n / 32) * 32);
+            int width = Round32((tile.Width + 2 * plan.Pad) * plan.Scale);
+            int height = Round32((tile.Height + 2 * plan.Pad) * plan.Scale);
+            if (width > height * 8) height = width / 4;
+            float ratio = Math.Max(1, RapidOcrLayout.DetectorLimit(tile.Width, tile.Height) / (float)Math.Min(width, height));
+            width = Round32((int)(ratio * width));
+            height = Round32((int)(ratio * height));
+            Require(Math.Max(width, height) <= 3584 && width * height <= 5 * 1024 * 1024,
+                $"RapidOcrNet 的最终长边和像素数有界 {tile.Width}×{tile.Height}");
+        }
+    }
+    Require(RapidOcrLayout.SameRun(new RectangleF(5, 8, 130, 16), new RectangleF(120, 9, 120, 16)) &&
+        !RapidOcrLayout.SameRun(new RectangleF(5, 8, 130, 16), new RectangleF(140, 24, 120, 16)) &&
+        !RapidOcrLayout.SameRun(new RectangleF(190, 8, 120, 16), new RectangleF(5, 8, 130, 16)) &&
+        !RapidOcrLayout.SameRun(new RectangleF(5, 8, 130, 16), new RectangleF(190, 8, 120, 16)),
+        "同行碎框可重读，相邻行与远距离表格列分开");
+    Require(!RapidOcrLayout.Duplicate(new RectangleF(100, 10, 96, 16), new RectangleF(108, 10, 248, 16)) &&
+        RapidOcrLayout.Duplicate(new RectangleF(108, 10, 96, 16), new RectangleF(106, 11, 248, 16)),
+        "接缝两侧各有独有字符时重读而非丢弃较短框");
+    var bands = RapidOcrLayout.Tiles(700, 2500).ToArray();
+    Require(RapidOcrLayout.OwnsRow(bands[0], 2500, 1195) && !RapidOcrLayout.OwnsRow(bands[1], 2500, 1195) &&
+        !RapidOcrLayout.OwnsRow(bands[0], 2500, 1305) && RapidOcrLayout.OwnsRow(bands[1], 2500, 1305) &&
+        RapidOcrLayout.OwnsRow(bands[0], 2500, 1251) && RapidOcrLayout.OwnsRow(bands[1], 2500, 1249),
+        "横缝处剔除半行，分界线附近的小幅定位差交给重叠框去重，避免两块都丢行");
+    Require(RapidOcrLayout.MayMissEnding("文件复制完毕，请关闭窗口") &&
+        !RapidOcrLayout.MayMissEnding("文件复制完毕，请关闭窗口。") &&
+        !RapidOcrLayout.MayMissEnding("实付金额，合计 138.50元") &&
+        !RapidOcrLayout.ShouldRetry("已处理 32 项，还剩 8 项", .999f, 0) &&
+        !RapidOcrLayout.MayMissEnding("文件复制完毕") &&
+        RapidOcrLayout.AcceptRetry(["文件复制完毕，请关闭窗口"], "文件复制完毕，请关闭窗口。", .999f, .99f, false, .98f) &&
+        RapidOcrLayout.AcceptRetry(["文件复制完毕，", "请关闭窗口"], "文件复制完毕，请关闭窗口。", .92f, .92f, false, .80f) &&
+        !RapidOcrLayout.AcceptRetry(["文件复制完毕，请关闭窗口"], "文件复制完成，请关闭窗口。", .999f, .99f, false, .98f) &&
+        !RapidOcrLayout.AcceptRetry(["文件复制完毕，请关闭窗口"], "文件复制完毕，请关闭窗口。", .999f, .99f, false, .40f),
+        "句末检查只接受高置信标点，不改动前文");
+    Require(RapidOcrLayout.ShouldRetry("docs:some= org/page?idx=49", .985f, 0) &&
+        RapidOcrLayout.AcceptRetry(["my.site. io/page_tec"], "my.site.io/page_tech", .96f, .996f, false) &&
+        RapidOcrLayout.AcceptRetry(["docs:some= org/page?idx=49"], "docs.some.org/page?idx=49", .985f, .998f, false) &&
+        !RapidOcrLayout.AcceptRetry(["docs:some= org/page?idx=49"], "docs.some.org/page?idx=46", .985f, .998f, false) &&
+        !RapidOcrLayout.AcceptRetry(["docs:some= org/page?idx=49"], "docs.site.org/page?idx=49", .985f, .998f, false) &&
+        !RapidOcrLayout.AcceptRetry(["part-one.local/file"], "part.one.local/file", .985f, .998f, false),
+        "只恢复损坏的主机名分隔符，保护域名、路径、参数与合法连字符");
+    RecognizedLine MixedLabel(string text, int gap) => new(text, new RectangleF(0, 0, 150, 20),
+        [new("合计", new RectangleF(0, 0, 30, 20)), new("72", new RectangleF(30 + gap, 0, 20, 20)),
+            new("元", new RectangleF(50 + 2 * gap, 0, 12, 20))]);
+    var amount = MixedLabel("合计72元", 4);
+    var spacedCopy = OcrTextDocument.From([amount]);
+    Require(spacedCopy.CopyText(false) == "合计 72 元" && spacedCopy.CopyText(true) == "合计72元" &&
+        spacedCopy.Paragraphs[0].Lines[0] == amount, "按段补空格不改写按行复制内容和表格关联");
+    Require(RapidOcrLayout.RestoreSpacing(amount) == "合计 72 元" &&
+        RapidOcrLayout.RestoreSpacing(MixedLabel("合计72元", 1)) == "合计72元" &&
+        RapidOcrLayout.RestoreSpacing(MixedLabel("合计 72元", 4)) == "合计 72 元" &&
+        amount.Text == "合计72元" && amount.BoundsFor(2, 2) == amount.Words[1].Bounds,
+        "按词框间距恢复混排空格，不触碰紧排文本、原始行或数字定位");
+    Require(RapidOcrLayout.ShouldRetry("订单 id_32", .85f, 0) &&
+        !RapidOcrLayout.ShouldRetry("订单 id_32", .99f, 0) &&
+        !RapidOcrLayout.ShouldRetry("普通正文", .85f, 0) &&
+        !RapidOcrLayout.ShouldRetry("订单 id_32", .85f, 8),
+        "只对低分技术行二次识别，限制密集数字表格的重试次数");
+    Require(!RapidOcrLayout.AcceptRetry(["  send(a_b);"], "send(ab);", .9f, .99f, false) &&
+        !RapidOcrLayout.AcceptRetry(["score=14302"], "score=14802", .9f, .99f, false) &&
+        !RapidOcrLayout.AcceptRetry(["example.org/", "a_b?k=1"], "example.org/ab?k=1", .9f, .99f, false) &&
+        RapidOcrLayout.AcceptRetry(["example.org/a_", "a_b?k=1"], "example.org/a_b?k=1", .99f, .98f, true),
+        "重读保留缩进、连续数字和标点，重叠片段允许去重");
+    Require(!RapidOcrLayout.AcceptRetry(["abc1234", "1234/xy"], "abc9999/xy", .91f, .99f, true) &&
+        !RapidOcrLayout.AcceptRetry(["abc1234", "1234/xy"], "abc1234xy", .91f, .99f, true) &&
+        !RapidOcrLayout.AcceptRetry(["a/b/c", "c/xy"], "abc/xy", .91f, .99f, true) &&
+        RapidOcrLayout.AcceptRetry(["abc12345", "345678/xy"], "abc12345678/xy", .91f, .99f, true),
+        "重叠框整行重读不可替换已有长数字或丢失斜杠");
+    Require(!RapidOcrLayout.AcceptRetry(["操作完成，", "请关闭页面。"], "操作完成，请关闭页面", .97f, .99f, false) &&
+        RapidOcrLayout.AcceptRetry(["操作完成，", "请关闭页面。"], "操作完成，请关闭页面。", .97f, .99f, false),
+        "碎框重读不能丢失原有句末标点");
+    Require(!RapidOcrLayout.AcceptRetry(["v1.2.12"], "v1.2.72", .9f, .99f, false) &&
+        !RapidOcrLayout.AcceptRetry(["10.0.2.12"], "10.0.2.112", .9f, .99f, false) &&
+        RapidOcrLayout.AcceptRetry(["ver1.2.12"], "Ver1.2.12", .9f, .99f, false),
+        "单框技术行重读不可改写或增删短数字");
+    Require(RapidOcrModelCatalog.BuildLine("  run(param_1);", new RectangleF(5, 5, 50, 15), null, 0, 0)?.Text == "  run(param_1);",
+        "代码行保留缩进和原始标点");
+    var wideBox = new RectangleF(16, 10, 600, 32);
+    const string link = "example.org/reports/row_23";
+    Require(RapidOcrLayout.MayContainLink("example.org/reports/ row_23", wideBox) &&
+        !RapidOcrLayout.MayContainLink("curl example.org/reports/row_23", wideBox) &&
+        !RapidOcrLayout.MayContainLink("/example.org/reports/row_23", wideBox) &&
+        !RapidOcrLayout.MayContainLink("Label:example.org/reports/row_23", wideBox) &&
+        !RapidOcrLayout.MayContainLink(link, new RectangleF(0, 0, 240, 24)),
+        "只检查有断字迹象的长网址，不裁切命令、标签、目录或普通网址");
+    Require(RapidOcrLayout.AcceptLink("example.org/reports/ row_23", link, false) &&
+        RapidOcrLayout.AcceptLink("==" + link, link, true) &&
+        RapidOcrLayout.AcceptLink("example.or/reports/row_23", link, true) &&
+        !RapidOcrLayout.AcceptLink("==" + link, link, false) &&
+        !RapidOcrLayout.AcceptLink("tag/" + link, link, true) &&
+        !RapidOcrLayout.AcceptLink("example.org/reports/row_2", link, true) &&
+        !RapidOcrLayout.AcceptLink("example.org/reports/row-23", link, true),
+        "两个裁剪均支持的完整域名路径只允许补回漏字、剔除图标杂符或确认行内空格，保留原数字与路径符号");
 
     string manifestPath = Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "../../../../../TapSnap.Windows/Recognition/ocr-models.json"));

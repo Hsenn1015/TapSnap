@@ -7,34 +7,63 @@ using System.Text.RegularExpressions;
 
 namespace TapSnap.Windows;
 
-internal sealed class OcrReviewRow(RecognizedLine[] lines)
+internal sealed class OcrReviewRow(RecognizedLine[] lines, string? text = null)
 {
     public RecognizedLine[] Lines { get; } = lines;
     public RectangleF Bounds { get; } = lines.Select(line => line.Bounds).Aggregate(RectangleF.Union);
-    public string Text { get; } = OcrTextDocument.Join(lines);
+    public string Text { get; } = text ?? OcrTextDocument.Join(lines);
 }
 
 internal sealed class OcrTextDocument
 {
     private static readonly Regex Structured = new(
-        @"^(?:\s{2,}|[$%#>]\s|\d{1,2}:\d{2}(?::\d{2})?$|[{}\[\]]$|[A-Za-z_]\w*\s*=(?!=)|(?:let|var|func|import|class|return|const|def)\s+\S+.*[()=;{}])");
+        @"^(?:\s{2,}|[$%#>]\s|[{}\[\]];?$|[A-Za-z_]\w*\s*=(?!=)|[A-Za-z_][\w.]*\(.*\);?$" +
+        @"|(?:let|var|func|import|class|return|const|def)\s+\S+.*[()=;{}]" +
+        @"|(?:if|elif|else|while|for|try|except|switch|catch|finally)\b.*[:{]$" +
+        @"|\[?(?:\d{4}[-/]\d\d[-/]\d\d[ T])?\d{1,2}:\d\d(?:[:.,]\d+)*\]?(?:\s|$)" +
+        @"|\[?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\]?(?:[ :]|$)|[+-]?\d[\d .,:/%-]*$" +
+        @"|(?:[\w-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]|$)" +
+        @"|(?:[A-Za-z]+://|www\.|[\w.%+-]+@|[A-Za-z]:[\\/]|\\\\|(?:\.{1,2}|~)?/)\S)");
     private static readonly Regex ListStart = new(
         @"^\s*(?:[•●▪‣◦·]|[-*+]\s+|(?:\d+|[A-Za-z])[.)](?=\s|$|[\u3400-\u9fff])|[\d一二三四五六七八九十]+、|[（(]\d+[）)])");
+    private static readonly Regex CodeHeader = new(
+        @"^\s*(?:(?:def|func|function|class)\s+\w+.*[(:{]|(?:if|while|for|try|switch)\b.*[:{]$|.*\)\s*\{$)");
+    private static readonly Regex Field = new(
+        @"\d{1,2}:\d{2}|\d{2}[-.,/]\d{2}|[A-Za-z0-9]{2,}[-_][A-Za-z0-9]*\d{2}|^(?:SELECT|FROM|WHERE|GROUP BY|ORDER BY|LIMIT)\s|^\w+\s+(?:--?\w|\.{1,2}/)");
+    private readonly bool preserveRows;
 
     private OcrTextDocument(RecognizedLine[][] rows)
     {
         OriginalLines = rows.SelectMany(row => row).ToArray();
-        LineRows = OriginalLines.Select(line => new OcrReviewRow([line])).ToArray();
-        Paragraphs = Read(rows).Select(lines => new OcrReviewRow(lines)).ToArray();
+        LineRows = OriginalLines.Select(line => new OcrReviewRow([line], line.Text)).ToArray();
+        var formatted = IsLabelList(OriginalLines) ? LineRows : FieldOrCodeRows(rows);
+        preserveRows = formatted != null;
+        Paragraphs = formatted ?? Read(rows).Select(lines => new OcrReviewRow(lines)).ToArray();
     }
 
     public RecognizedLine[] OriginalLines { get; }
     public OcrReviewRow[] LineRows { get; }
     public OcrReviewRow[] Paragraphs { get; }
 
-    public string CopyText(bool byLine) => byLine
-        ? string.Join(Environment.NewLine, OriginalLines.Select(line => line.Text))
-        : string.Join(Environment.NewLine + Environment.NewLine, Paragraphs.Select(row => row.Text));
+    public string CopyText(bool byLine)
+    {
+        if (byLine || preserveRows)
+            return string.Join(Environment.NewLine, (byLine ? LineRows : Paragraphs).Select(row => row.Text));
+        var result = new StringBuilder();
+        bool previousStructured = false;
+        foreach (var row in Paragraphs)
+        {
+            bool structured = row.Lines.Length == 1 && IsStructured(row.Text);
+            if (result.Length > 0)
+            {
+                result.AppendLine();
+                if (!previousStructured && !structured) result.AppendLine();
+            }
+            result.Append(row.Text);
+            previousStructured = structured;
+        }
+        return result.ToString();
+    }
 
     public static OcrTextDocument From(IReadOnlyList<RecognizedLine> lines)
     {
@@ -48,6 +77,49 @@ internal sealed class OcrTextDocument
                 rows.Add([line]);
         }
         return new OcrTextDocument(rows.Select(row => row.OrderBy(line => line.Bounds.Left).ToArray()).ToArray());
+    }
+
+    // Restore physical breaks for aligned fields or code without changing the original selection boxes.
+    private static OcrReviewRow[]? FieldOrCodeRows(RecognizedLine[][] rows)
+    {
+        if (rows.Length < 2) return null;
+        var first = rows[0][0];
+        double height = Quantile(rows.Select(r => (double)r[0].Bounds.Height), .5) ?? 0;
+        if (height <= 0) return null;
+        if (!CodeHeader.IsMatch(first.Text))
+        {
+            if (rows.Any(r => r.Length != 1 || Math.Abs(r[0].Bounds.Left - first.Bounds.Left) >= height * .65)) return null;
+            int count = rows.Count(r => IsStructured(r[0].Text) ||
+                (!"。！？.!?".Contains(r[0].Text[^1]) && Field.IsMatch(r[0].Text)));
+            if (count < 2 || count * 2 < rows.Length) return null;
+            return rows.Select(r => new OcrReviewRow(r)).ToArray();
+        }
+        if (rows.Zip(rows.Skip(1)).Any(p => p.Second[0].Bounds.Top - p.First[0].Bounds.Bottom > height * 2) ||
+            rows.Any(r => r.Zip(r.Skip(1)).Any(p => p.Second.Bounds.Left - p.First.Bounds.Right >= height * .8)))
+            return null;
+        // Estimate the monospace cell from long tokens, excluding short punctuation boxes.
+        double pitch = Quantile(rows.SelectMany(r => r)
+            .Where(l => l.Text.Length >= 5 && !char.IsWhiteSpace(l.Text[0]) && l.Text.All(char.IsAscii))
+            .Select(l => (double)l.Bounds.Width / l.Text.Length), .5) ?? height * .5;
+        return rows.Select(row =>
+        {
+            double offset = row[0].Bounds.Left - first.Bounds.Left;
+            int spaces = !char.IsWhiteSpace(row[0].Text[0]) && pitch > 0 && offset >= pitch * .85 && offset <= pitch * 32
+                ? (int)Math.Round(offset / pitch, MidpointRounding.AwayFromZero) : 0;
+            return new OcrReviewRow(row, new string(' ', spaces) + string.Join(" ", row.Select(RapidOcrLayout.RestoreSpacing)));
+        }).ToArray();
+    }
+
+    private static bool IsLabelList(RecognizedLine[] lines)
+    {
+        if (lines.Length is < 3 or > 12) return false;
+        double height = Quantile(lines.Select(line => (double)line.Bounds.Height), .5) ?? 0;
+        if (height <= 0 || !lines.All(line => Math.Abs(line.Bounds.Left - lines[0].Bounds.Left) <= height * .2 &&
+            line.Bounds.Width <= height * 6 && line.Text.Length <= 12 &&
+            line.Text.All(c => char.IsLetterOrDigit(c) || c == ' '))) return false;
+        var steps = lines.Zip(lines.Skip(1), (a, b) => MidY(b.Bounds) - MidY(a.Bounds)).ToArray();
+        // Detector boxes include padding, so use the shortest box as the glyph height estimate.
+        return steps.Min() >= lines.Min(line => line.Bounds.Height) * 1.2 && steps.Max() <= steps.Min() * 1.15;
     }
 
     private static IEnumerable<RecognizedLine[]> Read(RecognizedLine[][] rows, int depth = 0)
@@ -201,9 +273,9 @@ internal sealed class OcrTextDocument
 
     internal static string Join(IReadOnlyList<RecognizedLine> lines)
     {
-        var text = new StringBuilder(lines[0].Text);
+        var text = new StringBuilder(RapidOcrLayout.RestoreSpacing(lines[0]));
         for (int i = 1; i < lines.Count; i++)
-            text.Append(Separator(lines[i - 1].Text, lines[i].Text)).Append(lines[i].Text);
+            text.Append(Separator(lines[i - 1].Text, lines[i].Text)).Append(RapidOcrLayout.RestoreSpacing(lines[i]));
         return text.ToString();
     }
 

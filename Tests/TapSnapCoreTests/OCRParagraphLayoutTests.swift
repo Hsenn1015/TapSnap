@@ -65,6 +65,61 @@ struct OCRParagraphLayoutTests {
         #expect(layout.blocks.map(\.lines.count) == [2, 1, 1])
     }
 
+    @Test func copiesStructuredRowsWithOneLineBreakAndPreservesWhitespace() {
+        let examples = [
+            ["if ready:", "    send(message)", "    save(message)"],
+            ["for item in items:", "if item is None:", "continue"],
+            ["    let count = 2", "\tprint(count)", "notify()"],
+            ["2026-12-17 10:15:21 INFO ready", "2026-12-17 10:15:22 WARN retry", "10:15:23 INFO done"],
+            ["https://example.com/api/username", "Details?group=abc&id=123"],
+            ["docs.example.org/guide/setup", "notes?user=li", "ops@example.org"],
+            ["/Users/test/My Files", #"D:\Work\report.txt"#, "../src/main.swift"],
+            ["001245", "09.50", "192.0.2.1:8080"],
+        ]
+        for texts in examples {
+            let lines = texts.enumerated().map { line($0.element, x: 30, y: 20 + CGFloat($0.offset) * 24, width: 240) }
+            let layout = OCRParagraphLayout.layout(lines, sourceSize: size)
+            let document = OCRDocument(blocks: layout.blocks, languages: [], sourceSize: size,
+                                       originalLines: layout.originalLines)
+            #expect(document.paragraphText == texts.joined(separator: "\n"))
+            #expect(document.originalLinesText == document.paragraphText)
+        }
+    }
+
+    @Test func preservesAlignedFieldsAndRebuildsCodeIndentationOnlyInParagraphMode() {
+        func copy(_ texts: [String], _ offsets: [CGFloat]) -> String {
+            let input = texts.indices.map { line(texts[$0], x: 20 + offsets[$0], y: 20 + CGFloat($0) * 24,
+                                                width: CGFloat(texts[$0].count) * 10) }
+            let layout = OCRParagraphLayout.layout(input, sourceSize: size)
+            #expect(layout.originalLines == input)
+            return OCRDocument(blocks: layout.blocks, languages: [], sourceSize: size).paragraphText
+        }
+
+        let fields = ["处理完成", "批次 CM-7381-R", "同步时间 17:52"]
+        #expect(copy(fields, [0, 1, 0]) == fields.joined(separator: "\n"))
+        let sql = ["SELECT name, score", "FROM audit_log", "WHERE score > 0"]
+        #expect(copy(sql, [0, 0, 1]) == sql.joined(separator: "\n"))
+        let code = ["def write(data):", "if data:", "save(data)", "    return data"]
+        #expect(copy(code, [0, 39, 81, 40]) == "def write(data):\n    if data:\n        save(data)\n    return data")
+        #expect(copy(["We met at 10:45 to discuss", "the latest report."], [0, 0])
+                == "We met at 10:45 to discuss the latest report.")
+    }
+
+    @Test func copiesAlignedShortLabelsWithoutSplittingWrappedBodyText() {
+        func document(_ texts: [String], pitch: CGFloat, widths: [CGFloat]) -> OCRDocument {
+            let lines = texts.indices.map { line(texts[$0], x: 15, y: 20 + CGFloat($0) * pitch, width: widths[$0]) }
+            let layout = OCRParagraphLayout.layout(lines, sourceSize: size)
+            return OCRDocument(blocks: layout.blocks, languages: [], sourceSize: size, originalLines: layout.originalLines)
+        }
+        let menu = document(["打开最近项目", "保存", "另存为"], pitch: 32, widths: [90, 33, 49])
+        #expect(menu.blocks.count == 3)
+        #expect(menu.paragraphText == "打开最近项目\n保存\n另存为")
+        let prose = document(["天气转凉", "出门请记得", "带外套。"], pitch: 29, widths: [65, 80, 65])
+        #expect(prose.paragraphText == "天气转凉出门请记得带外套。")
+        let dense = document(["一段短文", "刚好分成", "三行"], pitch: 20, widths: [65, 65, 33])
+        #expect(dense.paragraphText == "一段短文刚好分成三行")
+    }
+
     @Test func readsColumnsInOrderWithoutBreakingTheFullWidthIntro() {
         let introFirst = line("A full-width introduction begins before the two columns", x: 30, y: 20, width: 654)
         let introSecond = line("and continues within this full-width block.", x: 30, y: 44, width: 488)

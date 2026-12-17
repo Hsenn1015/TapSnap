@@ -14,6 +14,19 @@ public struct OCRTextLine: Identifiable, Hashable, Sendable {
         self.normalizedBounds = normalizedBounds
         self.confidence = confidence
     }
+
+    // Code, console output, standalone values and paths retain physical line breaks.
+    var isStructured: Bool {
+        text.contains("\t") || text.contains(" | ") || text.range(of:
+            #"^(?:\s{2,}|[$%#>]\s|[{}\[\]];?$|[A-Za-z_]\w*\s*=(?!=)|[A-Za-z_][\w.]*\(.*\);?$"# +
+            #"|(?:let|var|func|import|class|return|const|def)\s+\S+.*[()=;{}]"# +
+            #"|(?:if|elif|else|while|for|try|except|switch|catch|finally)\b.*[:{]$"# +
+            #"|\[?(?:\d{4}[-/]\d\d[-/]\d\d[ T])?\d{1,2}:\d\d(?:[:.,]\d+)*\]?(?:\s|$)"# +
+            #"|\[?(?:TRACE|DEBUG|INFO|WARN|ERROR|FATAL)\]?(?:[ :]|$)|[+-]?\d[\d .,:/%-]*$"# +
+            #"|(?:[\w-]+\.)+[A-Za-z]{2,}(?::\d+)?(?:[/?#]|$)"# +
+            #"|(?:[A-Za-z]+://|www\.|[\w.%+-]+@|[A-Za-z]:[\\/]|\\\\|(?:\.{1,2}|~)?/)\S)"#,
+            options: .regularExpression) != nil
+    }
 }
 
 /// 由若干行组成的识别文本块。
@@ -21,6 +34,7 @@ public struct OCRTextBlock: Identifiable, Hashable, Sendable {
     public let id = UUID()
     public var lines: [OCRTextLine]
     public var normalizedBounds: CGRect
+    var rowIndent: Int?
 
     public init(lines: [OCRTextLine], normalizedBounds: CGRect) {
         self.lines = lines
@@ -34,6 +48,9 @@ public struct OCRTextBlock: Identifiable, Hashable, Sendable {
     /// 用于连续阅读。只决定两行之间插入什么，保留 OCR 返回的文字。
     public var paragraphText: String {
         guard let first = lines.first else { return "" }
+        if let rowIndent {
+            return String(repeating: " ", count: rowIndent) + lines.map(\.text).joined(separator: " ")
+        }
         var previous = first.text
         var result = previous
         for line in lines.dropFirst() {
@@ -65,7 +82,15 @@ public struct OCRDocument: Sendable {
     }
 
     public var paragraphText: String {
-        blocks.map(\.paragraphText).joined(separator: "\n\n")
+        var result = ""
+        var previousStructured = false
+        for block in blocks {
+            let structured = block.rowIndent != nil || (block.lines.count == 1 && block.lines[0].isStructured)
+            if !result.isEmpty { result += previousStructured || structured ? "\n" : "\n\n" }
+            result += block.paragraphText
+            previousStructured = structured
+        }
+        return result
     }
 
     /// 识别到的原图行，按图中位置顺序排列。

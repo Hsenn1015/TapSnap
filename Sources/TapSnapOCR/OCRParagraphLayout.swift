@@ -9,11 +9,6 @@ enum OCRParagraphLayout {
         let index: Int
 
         var text: String { observation.text }
-        var isStructured: Bool {
-            text.range(of: #"^(?:[\s\t]{2,}|(?:[$%#>]\s)|(?:\d{1,2}:\d{2}(?::\d{2})?$)|(?:[{}\[\]]$)|(?:[A-Za-z_]\w*\s*=(?!=))|(?:(?:let|var|func|import|class|return|const|def)\s+\S+.*[()=;{}]))"#,
-                       options: .regularExpression) != nil
-                || text.contains("\t") || text.contains(" | ")
-        }
         var isListStart: Bool {
             text.range(of: #"^\s*(?:[•●▪‣◦·]|[-*+]\s+|(?:\d+|[A-Za-z])[.)](?=\s|$|\p{Han})|[\d一二三四五六七八九十]+、|[（(]\d+[）)])"#,
                        options: .regularExpression) != nil
@@ -28,13 +23,70 @@ enum OCRParagraphLayout {
         -> (originalLines: [OCRTextLine], blocks: [OCRTextBlock]) {
         let physicalRows = rows(makeLines(observations, sourceSize: sourceSize))
         let physicalLines = physicalRows.flatMap { $0 }
-        let paragraphs = groupParagraphs ? read(physicalRows) : physicalLines.map { [$0] }
-        let blocks = paragraphs.map { paragraph in
+        let labels = groupParagraphs && isLabelList(physicalLines)
+        let indents = groupParagraphs && !labels ? fieldOrCodeRows(physicalRows) : nil
+        let paragraphs: [[Line]]
+        if indents != nil { paragraphs = physicalRows }
+        else if groupParagraphs && !labels { paragraphs = read(physicalRows) }
+        else { paragraphs = physicalLines.map { [$0] } }
+        let blocks = paragraphs.enumerated().map { index, paragraph in
             let observations = paragraph.map(\.observation)
             let bounds = observations.reduce(CGRect.null) { $0.union($1.normalizedBounds) }
-            return OCRTextBlock(lines: observations, normalizedBounds: bounds)
+            var block = OCRTextBlock(lines: observations, normalizedBounds: bounds)
+            block.rowIndent = labels ? 0 : indents?[index]
+            return block
         }
         return (physicalLines.map(\.observation), blocks)
+    }
+
+    // A stack of fields or a code snippet has hard line breaks even at normal body pitch.
+    // Keep its source observations unchanged for selection, tables and by-line copying.
+    private static func fieldOrCodeRows(_ rows: [[Line]]) -> [Int]? {
+        guard rows.count >= 2, let first = rows.first?.first,
+              let height = median(rows.map { $0[0].rect.height }), height > 0 else { return nil }
+        let header = first.text.folding(options: .widthInsensitive, locale: nil)
+        let code = header.range(of: #"^\s*(?:(?:def|func|function|class)\s+\w+.*[(:{]|(?:if|while|for|try|switch)\b.*[:{]$|.*\)\s*\{$)"#,
+                                options: .regularExpression) != nil
+        guard rows.allSatisfy({ row in
+            if !code { return row.count == 1 && abs(row[0].rect.minX - first.rect.minX) < height * 0.65 }
+            return zip(row, row.dropFirst()).allSatisfy { $1.rect.minX - $0.rect.maxX < height * 0.8 }
+        }) else { return nil }
+        if !code {
+            let field = #"\d{1,2}:\d{2}|\d{2}[-.,/]\d{2}|[A-Za-z0-9]{2,}[-_][A-Za-z0-9]*\d{2}|^(?:SELECT|FROM|WHERE|GROUP BY|ORDER BY|LIMIT)\s|^\w+\s+(?:--?\w|\.{1,2}/)"#
+            let count = rows.count { row in
+                let line = row[0]
+                return line.observation.isStructured ||
+                    (!line.endsSentence && line.text.range(of: field, options: .regularExpression) != nil)
+            }
+            guard count >= 2, count * 2 >= rows.count else { return nil }
+            return Array(repeating: 0, count: rows.count)
+        }
+        guard zip(rows, rows.dropFirst()).allSatisfy({ $0[0].rect.minY - $1[0].rect.maxY <= height * 2 }) else { return nil }
+        // Estimate a monospace cell from long tokens. Short punctuation boxes are noisy.
+        let pitches = rows.flatMap { $0 }.compactMap { line -> CGFloat? in
+            let count = line.text.count
+            guard count >= 5, line.text.first?.isWhitespace == false, line.text.allSatisfy({ $0.isASCII }) else { return nil }
+            return line.rect.width / CGFloat(count)
+        }
+        let pitch = median(pitches) ?? height * 0.5
+        return rows.map { row in
+            let offset = row[0].rect.minX - first.rect.minX
+            guard row[0].text.first?.isWhitespace == false, pitch > 0, offset >= pitch * 0.85,
+                  offset <= pitch * 32 else { return 0 }
+            return Int((offset / pitch).rounded())
+        }
+    }
+
+    private static func isLabelList(_ lines: [Line]) -> Bool {
+        guard (3...12).contains(lines.count), let height = median(lines.map(\.rect.height)), height > 0 else { return false }
+        let first = lines[0].rect
+        guard lines.allSatisfy({ line in
+            abs(line.rect.minX - first.minX) <= height * 0.2 && line.rect.width <= height * 6 &&
+            line.text.count <= 12 && line.text.allSatisfy { $0.isLetter || $0.isNumber || $0 == " " }
+        }) else { return false }
+        let steps = zip(lines, lines.dropFirst()).map { $0.rect.midY - $1.rect.midY }
+        let pitch = steps.min() ?? 0
+        return pitch >= height * 1.3 && steps.allSatisfy { $0 <= pitch * 1.15 }
     }
 
     private static func makeLines(_ observations: [OCRTextLine], sourceSize: CGSize) -> [Line] {
@@ -204,7 +256,7 @@ enum OCRParagraphLayout {
 
     private static func canContinue(_ previous: Line, with next: Line, paragraph: [Line],
                                     localStep: CGFloat?, columnRight: CGFloat?) -> Bool {
-        guard !previous.isStructured, !next.isStructured, !next.isListStart else { return false }
+        guard !previous.observation.isStructured, !next.observation.isStructured, !next.isListStart else { return false }
         let a = previous.rect, b = next.rect
         let height = max(a.height, b.height)
         guard height > 0, min(a.height, b.height) >= height * 0.73 else { return false }

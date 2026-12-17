@@ -3,10 +3,10 @@ import Foundation
 import os
 import TapSnapConfig
 import TapSnapCore
+import TapSnapOCR
 import TapSnapSystem
 import TapSnapTheme
 import TapSnapToast
-import Vision
 
 /// 一个贴图面板。
 ///
@@ -454,43 +454,30 @@ final class PinImageView: NSView {
         }
     }
 
-    private nonisolated static func recognizeCharacterDocument(in image: CGImage) -> PinTextDocument {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = true
-
-        let handler = VNImageRequestHandler(cgImage: image, options: [:])
-        do {
-            try handler.perform([request])
-        } catch {
-            return PinTextDocument(lines: [], chars: [])
-        }
-        guard let observations = request.results, !observations.isEmpty else {
+    nonisolated static func recognizeCharacterDocument(in image: CGImage) -> PinTextDocument {
+        let reader = ScreenshotOCR(image, languages: ["zh-Hans", "zh-Hant", "en-US"], automatic: true)
+        guard let observations = try? reader.read(), !observations.isEmpty else {
             return PinTextDocument(lines: [], chars: [])
         }
 
         // 按视觉阅读顺序排序（自上而下，同行自左而右；Vision 原点在左下，故 midY 大者在上方）。
         let sorted = observations.sorted { a, b in
-            let rowTol = max(a.boundingBox.height, b.boundingBox.height) * 0.55
-            if abs(a.boundingBox.midY - b.boundingBox.midY) > rowTol {
-                return a.boundingBox.midY > b.boundingBox.midY
+            let rowTol = max(a.normalizedBounds.height, b.normalizedBounds.height) * 0.55
+            if abs(a.normalizedBounds.midY - b.normalizedBounds.midY) > rowTol {
+                return a.normalizedBounds.midY > b.normalizedBounds.midY
             }
-            return a.boundingBox.minX < b.boundingBox.minX
+            return a.normalizedBounds.minX < b.normalizedBounds.minX
         }
 
         var lines: [PinTextLine] = []
         var chars: [PinTextCharacter] = []
 
         for obs in sorted {
-            guard let candidate = obs.topCandidates(1).first else { continue }
-            let text = candidate.string
-            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            let text = obs.text
             let lineIdx = lines.count
             let charStart = chars.count
             let totalCount = max(1, text.count)
-            let lineBox = obs.boundingBox
+            let lineBox = obs.normalizedBounds
 
             var pos = 0
             var idx = text.startIndex
@@ -498,7 +485,8 @@ final class PinImageView: NSView {
                 let next = text.index(after: idx)
                 let ch = String(text[idx..<next])
                 let box: CGRect
-                if let exact = try? candidate.boundingBox(for: idx..<next)?.boundingBox,
+                // Vision can return the entire URL for every character in it.
+                if let exact = obs.bounds(for: idx..<next), totalCount == 1 || exact.width < lineBox.width * 0.95,
                    !exact.isEmpty, exact.width.isFinite, exact.height.isFinite {
                     box = exact
                 } else {
@@ -507,7 +495,7 @@ final class PinImageView: NSView {
                     box = CGRect(
                         x: lineBox.minX + lineBox.width * fracStart,
                         y: lineBox.minY,
-                        width: max(0.001, lineBox.width * fracW),
+                        width: lineBox.width * fracW,
                         height: lineBox.height
                     )
                 }
@@ -543,8 +531,7 @@ final class PinImageView: NSView {
             }
             output.append(textDoc.chars[i].character)
         }
-        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        return output.allSatisfy(\.isWhitespace) ? nil : output
     }
 
     private func clearTextSelection() {

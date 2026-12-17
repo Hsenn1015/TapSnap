@@ -1335,8 +1335,8 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
                     sb.AppendLine();
                 sb.Append(chars[i].Text);
             }
-            string result = sb.ToString().Trim();
-            return result.Length > 0 ? result : null;
+            string result = sb.ToString();
+            return string.IsNullOrWhiteSpace(result) ? null : result;
         }
     }
 
@@ -1349,6 +1349,7 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         int lineIdx = 0;
         foreach (var line in lines)
         {
+            if (string.IsNullOrWhiteSpace(line.Text)) continue;
             int charStart = charList.Count;
             Rect union = Rect.Empty;
 
@@ -1356,42 +1357,41 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
             {
                 if (string.IsNullOrEmpty(text) || bounds.IsEmpty || bounds.Width <= 0 || bounds.Height <= 0) return;
                 union = union.IsEmpty ? bounds : Rect.Union(union, bounds);
-                int len = text.Length;
-                if (len == 1)
+                var starts = StringInfo.ParseCombiningCharacters(text);
+                if (starts.Length == 1)
                 {
                     charList.Add(new CharBox(lineIdx, text, bounds));
                     return;
                 }
-                double step = bounds.Width / len;
-                for (int k = 0; k < len; k++)
+                double step = bounds.Width / starts.Length;
+                for (int k = 0; k < starts.Length; k++)
                 {
                     var slice = new Rect(bounds.X + step * k, bounds.Y, Math.Max(1, step), bounds.Height);
-                    charList.Add(new CharBox(lineIdx, text[k].ToString(), slice));
+                    int end = k + 1 < starts.Length ? starts[k + 1] : text.Length;
+                    charList.Add(new CharBox(lineIdx, text[starts[k]..end], slice));
                 }
             }
 
-            if (line.Words.Count > 0)
+            // Word boxes locate text. Only the recognized line decides which spaces to copy.
+            int cursor = 0;
+            double gapLeft = line.Bounds.Left;
+            foreach (var word in line.Words)
             {
-                string? prevWord = null;
-                Rect prevRect = Rect.Empty;
-                foreach (var w in line.Words)
-                {
-                    if (string.IsNullOrWhiteSpace(w.Text) || w.Bounds.IsEmpty) continue;
-                    var rect = new Rect(w.Bounds.X, w.Bounds.Y, w.Bounds.Width, w.Bounds.Height);
-                    if (prevWord is not null && NeedsSpace(prevWord, w.Text))
-                    {
-                        double gapLeft = Math.Min(prevRect.Right, rect.Left);
-                        double gapWidth = Math.Max(1, Math.Abs(rect.Left - prevRect.Right));
-                        var gapRect = new Rect(gapLeft, Math.Min(prevRect.Top, rect.Top), gapWidth, Math.Max(prevRect.Height, rect.Height));
-                        charList.Add(new CharBox(lineIdx, " ", gapRect));
-                    }
-                    AppendToken(w.Text, rect);
-                    prevWord = w.Text;
-                    prevRect = rect;
-                }
+                if (string.IsNullOrWhiteSpace(word.Text) || word.Bounds.IsEmpty) continue;
+                int start = line.Text.IndexOf(word.Text, cursor, StringComparison.Ordinal);
+                if (start < 0 || !line.Text.AsSpan(cursor, start - cursor).IsWhiteSpace()) break;
+                var bounds = new Rect(word.Bounds.X, word.Bounds.Y, word.Bounds.Width, word.Bounds.Height);
+                if (start > cursor)
+                    AppendToken(line.Text[cursor..start], new Rect(gapLeft, line.Bounds.Top,
+                        Math.Max(1, bounds.Left - gapLeft), line.Bounds.Height));
+                AppendToken(word.Text, bounds);
+                cursor = start + word.Text.Length;
+                gapLeft = bounds.Right;
             }
-            else if (!string.IsNullOrWhiteSpace(line.Text) && !line.Bounds.IsEmpty)
+            if (cursor != line.Text.Length)
             {
+                charList.RemoveRange(charStart, charList.Count - charStart);
+                union = Rect.Empty;
                 AppendToken(line.Text, new Rect(line.Bounds.X, line.Bounds.Y, line.Bounds.Width, line.Bounds.Height));
             }
 
@@ -1697,12 +1697,5 @@ internal sealed class PinTextSelectionOverlay : FrameworkElement
         var pen = new Pen(CreateFrozenBrush(color), thickness);
         pen.Freeze();
         return pen;
-    }
-
-    private static bool NeedsSpace(string left, string right)
-    {
-        if (left.Length == 0 || right.Length == 0) return false;
-        char a = left[^1], b = right[0];
-        return char.IsAscii(a) && char.IsAscii(b) && !char.IsWhiteSpace(a) && !char.IsWhiteSpace(b);
     }
 }

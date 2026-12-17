@@ -52,6 +52,7 @@ internal static partial class Program
                 using var preview = (RecordingPreview)after.Preview;
                 await CheckStaticFrameEdits(args[2]);
                 CheckAnnotationHits();
+                CheckPinTextCopy();
                 await CheckRecognitionImagePreview();
                 await CheckTextRecognitionWindow();
                 await CheckEditorZoom();
@@ -139,6 +140,21 @@ internal static partial class Program
             "An outlined ellipse should be selectable along its outline.");
         Require((oval with { Style = style with { Fill = ShapeFill.Fill } }).Hit(new Point(80, 60), 3),
             "A filled ellipse should be selectable from its interior.");
+    }
+
+    private static void CheckPinTextCopy()
+    {
+        var overlay = new PinTextSelectionOverlay(_ => { });
+        const string text = "  foo.bar  🖥️";
+        overlay.SetLines([new RecognizedLine(text, new(0, 0, 110, 16),
+            [new("foo", new(20, 0, 30, 16)), new(".", new(50, 0, 5, 16)),
+             new("bar", new(55, 0, 30, 16)), new("🖥️", new(95, 0, 15, 16))])], 110, 16);
+        typeof(PinTextSelectionOverlay).GetField("anchorIndex", Private)!.SetValue(overlay, 0);
+        int last = new System.Globalization.StringInfo(text).LengthInTextElements - 1;
+        typeof(PinTextSelectionOverlay).GetField("currentIndex", Private)!.SetValue(overlay, last);
+        Require(overlay.SelectedText == text, "Pin copy should preserve indentation, punctuation and whole graphemes.");
+        typeof(PinTextSelectionOverlay).GetField("anchorIndex", Private)!.SetValue(overlay, last);
+        Require(overlay.SelectedText == "🖥️", "A character selection should include the full emoji.");
     }
 
     private static async Task CheckRecognitionImagePreview()

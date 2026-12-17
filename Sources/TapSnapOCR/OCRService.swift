@@ -1,6 +1,5 @@
 import CoreGraphics
 import Foundation
-import TapSnapVision
 import Vision
 
 public enum OCRError: Error {
@@ -106,35 +105,20 @@ public final class OCRService {
     // MARK: - 实现
 
     private static func performRecognize(_ image: CGImage, options: Options) throws -> OCRDocument {
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.usesLanguageCorrection = true
-        request.automaticallyDetectsLanguage = false
-
-        let supported = (try? request.supportedRecognitionLanguages()) ?? []
+        let supported = supportedLanguages()
         let languages = supported.isEmpty
             ? options.languages
             : options.languages.filter { supported.contains($0) }
-        if !languages.isEmpty {
-            request.recognitionLanguages = languages
-        }
 
+        let lines: [OCRTextLine]
         do {
-            try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+            lines = try ScreenshotOCR(image, languages: languages).read().map {
+                OCRTextLine(text: $0.text, normalizedBounds: $0.normalizedBounds, confidence: $0.confidence)
+            }
         } catch {
             throw OCRError.recognitionFailed(underlying: error)
         }
 
-        let lines = (request.results ?? []).compactMap { observation -> OCRTextLine? in
-            guard let candidate = observation.topCandidates(1).first else { return nil }
-            let text = candidate.string.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { return nil }
-            return OCRTextLine(
-                text: text,
-                normalizedBounds: observation.boundingBox,
-                confidence: candidate.confidence
-            )
-        }
         let sourceSize = CGSize(width: image.width, height: image.height)
         let layout = OCRParagraphLayout.layout(lines, sourceSize: sourceSize, groupParagraphs: options.recognizeParagraphs)
 
