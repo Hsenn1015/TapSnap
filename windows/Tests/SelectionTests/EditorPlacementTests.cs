@@ -50,5 +50,17 @@ internal static class EditorPlacementTests
         var moved = offset.Align(new Rectangle(-520, 460, 900, 360), 20, 325);
         Check(moved == new Rectangle(-450, 460, 900, 360), "Move only far enough to put title and toolbar back on a real display.");
         Console.WriteLine("PASS editor capture anchoring across horizontal, vertical, offset and mixed-DPI displays.");
+
+        Check(EditorPlacement.AllowsInPlaceMove(true, null, false, false, false) &&
+              !EditorPlacement.AllowsInPlaceMove(true, null, false, true, false),
+              "An idle pointer moves the screenshot only when it misses existing annotations.");
+        foreach (var tool in Enum.GetValues<AnnotationTool>())
+            Check(!EditorPlacement.AllowsInPlaceMove(true, tool, false, false, false),
+                  $"An active {tool} tool must own its drag.");
+        Check(EditorPlacement.AllowsInPlaceMove(true, AnnotationTool.Arrow, true, true, false) &&
+              !EditorPlacement.AllowsInPlaceMove(true, AnnotationTool.Text, true, false, true) &&
+              !EditorPlacement.AllowsInPlaceMove(false, null, true, false, false),
+              "Space overrides drawing and annotation hits only in the in-place editor outside text input.");
+        Console.WriteLine("PASS in-place screenshot drag, annotation priority and Space override.");
     }
 }

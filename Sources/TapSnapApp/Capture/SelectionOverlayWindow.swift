@@ -827,8 +827,8 @@ final class SelectionOverlayView: NSView {
         default:
             if window?.isVisible == true {
                 pendingAction = .confirm
-                // 贴图在本次事件里直接交接，避免工具栏先闪出一次禁用状态。
-                if action != .pin { updateBar() }
+                // 原位编辑和贴图直接接管选区，避免工具栏先闪出一次禁用状态。
+                if action != .pin && action != .edit && !action.isAnnotationTool { updateBar() }
             }
             onQuickAction(action == .confirm ? quickConfirmationAction : action, selection)
         }
@@ -1423,11 +1423,43 @@ final class SelectionOverlayView: NSView {
               let selected = selection, selected.width >= 1, selected.height >= 1 else { return nil }
         let selection = SelectionBorderView.outlineRect(for: selected, in: bounds)
         let area = barBounds.insetBy(dx: 8, dy: 8)
+        func background(width: CGFloat, height: CGFloat) -> CGRect {
+            let gap: CGFloat = 10
+            let x = min(max(area.minX, selection.midX - width / 2), area.maxX - width)
+            var y = selection.minY - height - gap
+            if y < area.minY {
+                let above = selection.maxY + (showsSizeLabel && screenImage != nil ? 28 : gap)
+                // 上方需要留出尺寸标签；全屏等没有外部空间的选区，把工具栏放在内部下方。
+                y = above + height <= area.maxY ? above : selection.minY + gap
+            }
+            return CGRect(x: x, y: min(max(area.minY, y), area.maxY - height), width: width, height: height)
+        }
+
+        if onHorizontalLongShot != nil {
+            let directionWidth = SelectionActionBar.directionButtonWidth
+            let cancelWidth: CGFloat = 56
+            let spacing: CGFloat = 6
+            let rowWidth = cancelWidth + 2 * directionWidth + 4 * spacing
+            let stacked = rowWidth > area.width
+            let width = stacked ? min(directionWidth, max(1, area.width - 2 * spacing)) : directionWidth
+            let height: CGFloat = stacked ? 32 : 34
+            let bar = background(width: stacked ? width + 2 * spacing : rowWidth,
+                                 height: stacked ? 3 * height + 4 * spacing : height + 2 * spacing)
+            let actions: [BarButton] = [.cancel, .confirm, .horizontalLongShot]
+            var x = bar.minX + spacing
+            var y = bar.maxY - spacing - height
+            let buttons = actions.map { action in
+                let rect = CGRect(x: x, y: y, width: action == .cancel && !stacked ? cancelWidth : width, height: height)
+                if stacked { y -= height + spacing } else { x = rect.maxX + spacing }
+                return (action: action, rect: rect)
+            }
+            return (bar, buttons, .confirm)
+        }
+
         var actions: [BarButton] = [.cancel]
         if onLongShot != nil { actions.append(.longShot) }
         if onRecord != nil { actions.append(.record) }
         actions.append(.confirm)
-        if onHorizontalLongShot != nil { actions.append(.horizontalLongShot) }
         let primaryAction: BarButton = onCopy == nil ? .confirm : .copy
         if onCopy != nil { actions.append(.copy) }
         let buttonWidth: CGFloat = min(64, max(1, area.width - 16))
@@ -1435,22 +1467,14 @@ final class SelectionOverlayView: NSView {
         let rows = (actions.count + columns - 1) / columns
         let width = CGFloat(columns) * (buttonWidth + 4) + 8
         let height = CGFloat(rows) * 36 + 4
-        let gap: CGFloat = 10
-        let x = min(max(area.minX, selection.midX - width / 2), area.maxX - width)
-        var y = selection.minY - height - gap
-        if y < area.minY {
-            let above = selection.maxY + (showsSizeLabel && screenImage != nil ? 28 : gap)
-            // 上方需要留出尺寸标签；全屏等没有外部空间的选区，把工具栏放在内部下方。
-            y = above + height <= area.maxY ? above : selection.minY + gap
-        }
-        y = min(max(area.minY, y), area.maxY - height)
+        let bar = background(width: width, height: height)
 
         let buttons = actions.enumerated().map { index, action in
-            (action: action, rect: CGRect(x: x + 6 + CGFloat(index % columns) * (buttonWidth + 4),
-                                         y: y + height - 36 - CGFloat(index / columns) * 36,
+            (action: action, rect: CGRect(x: bar.minX + 6 + CGFloat(index % columns) * (buttonWidth + 4),
+                                         y: bar.maxY - 36 - CGFloat(index / columns) * 36,
                                          width: buttonWidth, height: 32))
         }
-        return (CGRect(x: x, y: y, width: width, height: height), buttons, primaryAction)
+        return (bar, buttons, primaryAction)
     }
 
     private func barButton(at point: CGPoint) -> BarButton? {

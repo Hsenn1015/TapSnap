@@ -60,6 +60,7 @@ internal sealed class SelectionWindow : Window
     private int dockWidthKey = -1;
     private bool minimalToolbarExpanded;
     private bool ShowsEditorDock => action is CaptureAction.Edit or CaptureAction.Privacy;
+    private bool ShowsLongShotChoices => action is CaptureAction.LongShot or CaptureAction.HorizontalLongShot;
     private bool ConfirmsOnRelease => action is CaptureAction.QuickCapture or CaptureAction.QuickOcr or CaptureAction.QuickTranslate;
     private bool CanEditSizeLabel => settings.ShowSelectionSize && locked && !windowsOnly && !ConfirmsOnRelease;
     private readonly Border sizeEditor;
@@ -194,15 +195,27 @@ internal sealed class SelectionWindow : Window
         }
         else
         {
-            buttons.Children.Add(Choice("取消 ⎋", "取消框选 Esc", null));
-            buttons.Children.Add(Choice(action switch
+            if (ShowsLongShotChoices)
             {
-                CaptureAction.Record => "开始录屏", CaptureAction.LongShot => "开始长截图", CaptureAction.HorizontalLongShot => "横向长截",
-                CaptureAction.Pin => "贴图 ↵", CaptureAction.QuickTranslate => "秒译 ↵", _ => "确认 ↵"
-            }, "确认当前选区 ↵", action, primary: true));
-            if (action == CaptureAction.LongShot)
-                buttons.Children.Add(Choice("横向长截", "向右滚动截取长图", CaptureAction.HorizontalLongShot));
-            toolbar.Padding = new Thickness(6, 4, 6, 4);
+                AutomationProperties.SetName(toolbar, "长截图方向");
+                buttons.Children.Add(Choice("取消", "取消框选（Esc）", null));
+                bool vertical = action == CaptureAction.LongShot;
+                buttons.Children.Add(Choice("纵向长截", vertical ? "向下滚动截取长图（Enter）" : "向下滚动截取长图",
+                    CaptureAction.LongShot, primary: vertical));
+                buttons.Children.Add(Choice("横向长截", vertical ? "向右滚动截取长图" : "向右滚动截取长图（Enter）",
+                    CaptureAction.HorizontalLongShot, primary: !vertical));
+                toolbar.Padding = new Thickness(3);
+            }
+            else
+            {
+                buttons.Children.Add(Choice("取消 ⎋", "取消框选 Esc", null));
+                buttons.Children.Add(Choice(action switch
+                {
+                    CaptureAction.Record => "开始录屏", CaptureAction.Pin => "贴图 ↵",
+                    CaptureAction.QuickTranslate => "秒译 ↵", _ => "确认 ↵"
+                }, "确认当前选区 ↵", action, primary: true));
+                toolbar.Padding = new Thickness(6, 4, 6, 4);
+            }
             ToolbarStyleChrome.StyleActionChoiceBar(toolbar, settings.ToolbarStyle, settings.DarkTheme);
             toolbar.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 16, ShadowDepth = 3, Direction = 270, Opacity = .34 };
         }
@@ -1015,7 +1028,7 @@ internal sealed class SelectionWindow : Window
         rim.Intersect(full);
         if (rim.IsEmpty) return;
         Rect available = full;
-        if (ShowsEditorDock || action == CaptureAction.Record)
+        if (ShowsEditorDock || ShowsLongShotChoices || action == CaptureAction.Record)
         {
             var work = System.Windows.Forms.Screen.FromRectangle(monitor).WorkingArea;
             available = new Rect(Local(work.Location), Local(new DrawingPoint(work.Right, work.Bottom)));
@@ -1170,6 +1183,28 @@ internal sealed class SelectionWindow : Window
         var surface = new FrameworkElementFactory(typeof(Border)) { Name = "Surface" };
         surface.SetValue(Border.CornerRadiusProperty, new CornerRadius(corner));
         surface.SetValue(Border.BackgroundProperty, new TemplateBindingExtension(BackgroundProperty));
+        if (ShowsLongShotChoices)
+        {
+            button.Width = button.Height = double.NaN;
+            button.MinWidth = act is null ? 56 : 106;
+            button.MinHeight = 34;
+            button.Margin = new Thickness(3);
+            button.FontSize = 13;
+            button.Padding = act is null ? new Thickness(10, 6, 10, 6) : new Thickness(15, 6, 15, 6);
+            surface.SetValue(Border.PaddingProperty, new TemplateBindingExtension(Control.PaddingProperty));
+            AutomationProperties.SetName(button, title);
+            AutomationProperties.SetHelpText(button, help);
+            if (act is null) button.Foreground = SnapTheme.Brush(0xffffff, 194);
+            else
+            {
+                if (!primary) button.Background = SnapTheme.Brush(0xffffff, 22);
+                var row = new StackPanel { Orientation = Orientation.Horizontal, IsHitTestVisible = false };
+                row.Children.Add(ToolbarGlyph.Make(act == CaptureAction.LongShot ? "↕" : "↔", 16));
+                row.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center,
+                    Margin = new Thickness(6, 0, 0, 0) });
+                button.Content = row;
+            }
+        }
         var label = new FrameworkElementFactory(typeof(ContentPresenter));
         label.SetValue(HorizontalAlignmentProperty, HorizontalAlignment.Center);
         label.SetValue(VerticalAlignmentProperty, VerticalAlignment.Center);

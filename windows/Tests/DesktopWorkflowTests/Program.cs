@@ -344,8 +344,22 @@ internal static partial class Program
 
         var (longShotOverlay, longShotOpening) = await DrawSelection("longShot");
         var choices = Descendants<Button>(longShotOverlay).Where(button => button.IsVisible).ToList();
-        Require(choices.Any(button => Equals(button.Tag, CaptureAction.LongShot)), "Missing original vertical long-shot action.");
-        Invoke(choices.Single(button => Equals(button.Tag, CaptureAction.HorizontalLongShot)));
+        var vertical = choices.Single(button => Equals(button.Tag, CaptureAction.LongShot));
+        var horizontal = choices.Single(button => Equals(button.Tag, CaptureAction.HorizontalLongShot));
+        Require(Math.Abs(vertical.ActualWidth - horizontal.ActualWidth) <= 1 && vertical.ToolTip is string enter && enter.Contains("Enter") &&
+                choices.Any(b => AutomationProperties.GetName(b) == "取消" && b.ToolTip is string hint && hint.Contains("Esc")),
+                "Long-shot choices should be balanced and expose the Enter and Esc shortcuts.");
+        foreach (var (choice, title) in new[] { (vertical, "纵向长截"), (horizontal, "横向长截") })
+        {
+            var icon = Descendants<Viewbox>(choice).Single();
+            var label = Descendants<TextBlock>(choice).Single(t => t.Text == title);
+            double iconLeft = icon.TranslatePoint(new Point(), choice).X;
+            double labelLeft = label.TranslatePoint(new Point(), choice).X;
+            Require(AutomationProperties.GetName(choice) == title && iconLeft >= 10 &&
+                    labelLeft >= iconLeft + icon.ActualWidth + 4 && choice.ActualWidth - labelLeft - label.ActualWidth >= 10,
+                    $"Missing spacing or accessible name in {title}.");
+        }
+        Invoke(horizontal);
         await Until(() => Application.Current.Windows.OfType<LongShotWindow>().Any(w => w.IsVisible), "horizontal long-shot from shortcut");
         await longShotOpening;
         var longShot = Application.Current.Windows.OfType<LongShotWindow>().Single(w => w.IsVisible);

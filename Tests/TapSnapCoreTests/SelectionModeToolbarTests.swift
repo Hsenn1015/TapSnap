@@ -150,6 +150,38 @@ final class SelectionModeToolbarTests: XCTestCase {
         XCTAssertEqual(down, [region])
     }
 
+    func testLongShotDirectionsKeepIconAndTextPaddingInsideHitTargets() throws {
+        for width: CGFloat in [600, 320, 160] {
+            let view = makeView(size: CGSize(width: width, height: 140))
+            view.onHorizontalLongShot = { _ in }
+            view.synchronizeSelection(CGRect(x: width - 50, y: 0, width: 50, height: 40), showToolbar: true)
+            let layout = try XCTUnwrap(view.barLayout())
+            let bar = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionActionBar }.first)
+            XCTAssertTrue(view.bounds.insetBy(dx: 8, dy: 8).contains(layout.background))
+            XCTAssertEqual(layout.buttons[1].rect.width, layout.buttons[2].rect.width)
+            XCTAssertEqual(Set(layout.buttons.map { $0.rect.midY }).count, width == 160 ? 3 : 1)
+            for (index, title) in ["取消", "纵向长截", "横向长截"].enumerated() {
+                let hit = layout.buttons[index].rect
+                XCTAssertTrue(layout.background.contains(hit))
+                XCTAssertFalse(layout.buttons.dropFirst(index + 1).contains { $0.rect.intersects(hit) })
+                let local = hit.offsetBy(dx: -bar.frame.minX, dy: -bar.frame.minY)
+                let button = try XCTUnwrap(bar.layer?.sublayers?.first { $0.frame == local })
+                let label = try XCTUnwrap(button.sublayers?.first as? CATextLayer)
+                let text = try XCTUnwrap(label.string as? NSAttributedString)
+                XCTAssertEqual(text.string, title)
+                let size = AnnotateDrawing.measure(text)
+                XCTAssertGreaterThanOrEqual(label.frame.width, size.width)
+                XCTAssertGreaterThanOrEqual(label.frame.height, size.height)
+                let rightPadding = button.bounds.maxX - label.frame.midX - size.width / 2
+                XCTAssertGreaterThanOrEqual(rightPadding, 12)
+                if index == 0 { continue }
+                let icon = try XCTUnwrap(button.sublayers?.last as? CAShapeLayer)
+                XCTAssertEqual(icon.frame.minX, rightPadding, accuracy: 0.5)
+                XCTAssertGreaterThanOrEqual(label.frame.minX - icon.frame.maxX, 5)
+            }
+        }
+    }
+
     func testCopyButtonAndCommandCUseOnlyTheFinalSelection() throws {
         let view = makeView()
         var copied: [CGRect] = []

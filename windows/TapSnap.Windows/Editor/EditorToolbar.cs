@@ -25,9 +25,9 @@ public sealed partial class EditorWindow
     private DispatcherTimer? styleCloseTimer;
     private (DockTool Entry, FrameworkElement Anchor)? pendingStyleHover;
     private FrameworkElement? activeStyleAnchor;
-    private static readonly (string Value, string Label)[] InstalledFonts = Fonts.SystemFontFamilies
+    private static readonly Lazy<(string Value, string Label)[]> InstalledFonts = new(() => Fonts.SystemFontFamilies
         .Select(family => (Value: family.Source, Label: family.Source))
-        .Distinct().OrderBy(font => font.Label, StringComparer.CurrentCultureIgnoreCase).ToArray();
+        .Distinct().OrderBy(font => font.Label, StringComparer.CurrentCultureIgnoreCase).ToArray());
 
     internal void ApplyToolbarStyle(ActionsBarStyle style)
     {
@@ -38,6 +38,7 @@ public sealed partial class EditorWindow
             toolbarDock.Height = Math.Max(44, ActionsBarStyleCatalog.BarHeight(style));
         else if (inPlaceMode)
             toolbarDock.MinHeight = Math.Max(42, ActionsBarStyleCatalog.BarHeight(style));
+        if (!IsLoaded) return;
         LayoutToolbar(force: true);
         if (inPlaceMode) PositionInPlaceToolbar();
     }
@@ -851,7 +852,7 @@ public sealed partial class EditorWindow
         if (kind is AnnotationTool.Text or AnnotationTool.Watermark or AnnotationTool.Number)
         {
             Range("字号", 8, 96, style.FontSize, (last, value) => last with { FontSize = value });
-            Choice("字体", style.FontFamily, InstalledFonts, (last, value) => last with { FontFamily = value });
+            Choice("字体", style.FontFamily, InstalledFonts.Value, (last, value) => last with { FontFamily = value });
             if (kind == AnnotationTool.Text)
             {
                 var formats = new UniformGrid { Rows = 1, Columns = 4 };

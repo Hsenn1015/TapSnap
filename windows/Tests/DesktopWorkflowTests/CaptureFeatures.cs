@@ -25,6 +25,7 @@ internal static partial class Program
                 CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
                 CheckDetachedCropReleasesSource();
+                await CheckInPlaceEditor();
                 await CheckPinActions();
                 if (!FindMonitorSeam(640, 320).IsEmpty)
                 {
@@ -40,6 +41,73 @@ internal static partial class Program
             }
         };
         return app.Run();
+    }
+
+    private static async Task CheckInPlaceEditor()
+    {
+        static DrawingRect Frame(Window window) => Desktop.TryWindowBounds(window, out var frame)
+            ? frame : throw new InvalidOperationException("Cannot read editor window bounds.");
+
+        const int width = 360, height = 200;
+        var bitmap = BitmapSource.Create(width, height, 96, 96, PixelFormats.Bgr32, null, new byte[width * height * 4], width * 4);
+        bitmap.Freeze();
+        var cursor = Desktop.Cursor;
+        var screen = Desktop.CursorMonitor;
+        var capture = new DrawingRect(screen.Left + (screen.Width - width) / 2, screen.Top + (screen.Height - height) / 3, width, height);
+        var editor = new EditorWindow(bitmap, _ => { }, _ => { }, _ => { }, () => { }, () => { }, _ => { });
+        editor.AnchorInPlace(capture, false);
+        editor.Show();
+        try
+        {
+            await editor.Dispatcher.InvokeAsync(editor.UpdateLayout, DispatcherPriority.ApplicationIdle);
+            var canvas = Descendants<AnnotationSurface>(editor).Single();
+            var toolbar = editor.OwnedWindows.OfType<Window>().Single(w => w.IsVisible);
+            var initial = Frame(editor);
+            var bar = Frame(toolbar);
+            var crop = new Rect(10, 15, 320, 165);
+            editor.RestoreDraft(new EditorWindow.Draft(bitmap, DateTime.Now, [], crop));
+            var start = new Point(70, 65);
+            var end = new Point(120, 95);
+            var from = canvas.ToWindow(start);
+            var to = canvas.ToWindow(end);
+            var delta = canvas.PointToScreen(to) - canvas.PointToScreen(from);
+            await Drag(canvas, from, to);
+            await Until(() => Math.Abs(Frame(editor).Left - initial.Left - delta.X) <= 2 &&
+                Math.Abs(Frame(editor).Top - initial.Top - delta.Y) <= 2 &&
+                Math.Abs(Frame(toolbar).Top - bar.Top - delta.Y) <= 2, "editor and floating toolbar follow the pointer");
+            var moved = Frame(editor);
+            Require(moved.Size == initial.Size && editor.PixelCrop == new Int32Rect(10, 15, 320, 165) &&
+                    canvas.Items.Count == 0 && !canvas.IsMouseCaptured, "Moving the screenshot changed its document or kept the mouse captured.");
+
+            editor.PickTool(AnnotationTool.Arrow);
+            await Drag(canvas, from, to);
+            Require(Frame(editor) == moved && canvas.Items is [{ Tool: AnnotationTool.Arrow } arrow] &&
+                    (arrow.Points[0] - start).Length < 2 && (arrow.Points[^1] - end).Length < 2,
+                    "The arrow tool must draw in image coordinates after moving the editor.");
+            editor.PickTool(AnnotationTool.Arrow);
+            await Drag(canvas, canvas.ToWindow(new Point(95, 80)), canvas.ToWindow(new Point(115, 90)));
+            Require(Frame(editor) == moved && canvas.Items.Count == 1 &&
+                    (canvas.Items[0].Points[0] - new Point(90, 75)).Length < 3,
+                    "Dragging an existing arrow should move the annotation alone.");
+        }
+        finally
+        {
+            editor.Close();
+            SetCursorPos(cursor.X, cursor.Y);
+        }
+
+        Clipboard.SetText("before automatic copy");
+        await Images.CopyOriginalAsync(bitmap, () => true);
+        Require(Clipboard.ContainsData("PNG") && Images.ClipboardImage() is { PixelWidth: width, PixelHeight: height },
+                "Automatic copy must preserve the original screenshot dimensions and PNG format.");
+        var pending = Images.CopyOriginalAsync(bitmap, () => true);
+        Require(!pending.IsCompleted, "Automatic copy must yield to the editor before committing the clipboard.");
+        Clipboard.SetText("newer clipboard content");
+        await pending;
+        Require(Clipboard.GetText() == "newer clipboard content", "Delayed screenshot encoding overwrote a newer clipboard write.");
+        await Images.CopyOriginalAsync(bitmap, () => false);
+        Require(Clipboard.GetText() == "newer clipboard content", "A superseded capture should not update the clipboard.");
+        Console.WriteLine("PASS in-place editor drag, drawing coordinates and clipboard ordering.");
     }
 
     private static void CheckFrozenDesktopCrop()

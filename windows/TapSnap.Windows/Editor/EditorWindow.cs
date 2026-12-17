@@ -34,6 +34,7 @@ public sealed partial class EditorWindow : Window
     private double inPlaceToolbarMaxWidth = 680;
     private Window? inPlaceToolbarWindow;
     private ScreenRect inPlaceAnchor;
+    private (System.Drawing.Point Cursor, ScreenRect Bounds)? inPlaceDrag;
     private readonly ScrollViewer canvasViewport;
     private readonly Border status = new() { Height = 30, Visibility = Visibility.Collapsed };
     private readonly DockPanel statusContent = new() { Margin = new Thickness(9, 0, 8, 0) };
@@ -267,6 +268,11 @@ public sealed partial class EditorWindow : Window
         };
         canvas.LostMouseCapture += (_, _) =>
         {
+            if (inPlaceDrag is not null)
+            {
+                inPlaceDrag = null;
+                RefreshSurface();
+            }
             if (isPeekHolding)
             {
                 isPeekHolding = false;
@@ -317,7 +323,7 @@ public sealed partial class EditorWindow : Window
         if (dpi <= 0) dpi = 1;
         inPlaceMode = true;
         inPlaceAnchor = captured;
-        inPlaceToolbarMaxWidth = Math.Clamp(screen.WorkingArea.Width / dpi - 32, 360, 820);
+        inPlaceToolbarMaxWidth = ToolbarWidthFor(screen.WorkingArea, dpi);
 
         if (opensWithPrivacyScan)
         {
@@ -390,20 +396,29 @@ public sealed partial class EditorWindow : Window
             ResizeMode = ResizeMode.NoResize,
             Topmost = true,
             ShowInTaskbar = false,
+            ShowActivated = false,
             SizeToContent = SizeToContent.WidthAndHeight,
             WindowStartupLocation = WindowStartupLocation.Manual,
             Content = stack
         };
         barWindow.PreviewKeyDown += HandleKey;
+        barWindow.SourceInitialized += (_, _) => Desktop.DisableTransitions(barWindow);
         barWindow.SizeChanged += (_, _) => PositionInPlaceToolbar();
+        barWindow.DpiChanged += (_, _) => PositionInPlaceToolbar();
         inPlaceToolbarWindow = barWindow;
 
-        SourceInitialized += (_, _) => Desktop.Place(this, captured);
+        LocationChanged += (_, _) => PositionInPlaceToolbar();
+        SizeChanged += (_, _) => PositionInPlaceToolbar();
+        SourceInitialized += (_, _) =>
+        {
+            Desktop.DisableTransitions(this);
+            Desktop.Place(this, captured);
+        };
         RoutedEventHandler? onLoaded = null;
         onLoaded = (_, _) =>
         {
             Loaded -= onLoaded;
-            Desktop.Place(this, captured);
+            if (!Desktop.TryWindowBounds(this, out var frame) || frame != captured) Desktop.Place(this, captured);
             LayoutToolbar(force: true);
             if (inPlaceToolbarWindow is { } bar)
             {
@@ -418,16 +433,24 @@ public sealed partial class EditorWindow : Window
         RefreshSurface();
     }
 
+    private static double ToolbarWidthFor(ScreenRect work, double dpi) => Math.Clamp(work.Width / dpi - 32, 360, 820);
+
     private void PositionInPlaceToolbar()
     {
         if (!inPlaceMode || inPlaceToolbarWindow is not { IsVisible: true } bar) return;
+        if (Desktop.TryWindowBounds(this, out var frame)) inPlaceAnchor = frame;
         var screen = System.Windows.Forms.Screen.FromRectangle(inPlaceAnchor);
         var work = screen.WorkingArea;
         double dpi = VisualTreeHelper.GetDpi(bar).DpiScaleX;
         if (dpi <= 0) dpi = Desktop.ScaleForMonitor(screen.Bounds);
         if (dpi <= 0) dpi = 1;
+        double maxWidth = ToolbarWidthFor(work, dpi);
+        if (maxWidth != inPlaceToolbarMaxWidth)
+        {
+            inPlaceToolbarMaxWidth = maxWidth;
+            LayoutToolbar();
+        }
 
-        bar.UpdateLayout();
         double padDip = 16;
         double contentW = Math.Max(120, bar.ActualWidth - padDip * 2);
         double contentH = Math.Max(40, bar.ActualHeight - padDip * 2);
@@ -1123,6 +1146,21 @@ public sealed partial class EditorWindow : Window
             RefreshSurface();
         }
 
+        int hit = HitIndex(point);
+        AnnotationHandle? selectedGrip = selected >= 0 && items[selected].Tool != AnnotationTool.Number
+            ? canvas.HitHandle(items[selected], point) : null;
+        bool spaceHeld = Keyboard.IsKeyDown(Key.Space) && Keyboard.Modifiers == ModifierKeys.None;
+        if ((spaceHeld || args.ClickCount < 2) &&
+            EditorPlacement.AllowsInPlaceMove(inPlaceMode, tool, spaceHeld, hit >= 0 || selectedGrip.HasValue, wasEditingText) &&
+            Desktop.TryWindowBounds(this, out var frame) && canvas.CaptureMouse())
+        {
+            if (!spaceHeld && selected >= 0) { Select(-1); RefreshSurface(); }
+            inPlaceDrag = (Desktop.Cursor, frame);
+            canvas.Cursor = Cursors.SizeAll;
+            args.Handled = true;
+            return;
+        }
+
         if (tool == AnnotationTool.Privacy)
         {
             PendingRedaction? candidate = candidates.LastOrDefault(item => item.Bounds.Contains(point));
@@ -1134,7 +1172,6 @@ public sealed partial class EditorWindow : Window
             }
         }
 
-        int hit = HitIndex(point);
         if (tool == AnnotationTool.Polygon)
         {
             if (args.ClickCount == 2 || polygon.Count >= 3 && (point - polygon[0]).Length < 10 / canvas.Scale)
@@ -1170,8 +1207,7 @@ public sealed partial class EditorWindow : Window
             Select(hit);
             BeginText(items[hit], hit);
         }
-        else if (selected >= 0 && items[selected].Tool != AnnotationTool.Number &&
-                 canvas.HitHandle(items[selected], point) is AnnotationHandle handle)
+        else if (selectedGrip is AnnotationHandle handle)
         {
             BeginTransform(point, selected, handle);
         }
@@ -1197,8 +1233,30 @@ public sealed partial class EditorWindow : Window
         args.Handled = true;
     }
 
+    private void MoveInPlace()
+    {
+        if (inPlaceDrag is not { } drag) return;
+        var cursor = Desktop.Cursor;
+        int dx = cursor.X - drag.Cursor.X, dy = cursor.Y - drag.Cursor.Y;
+        if (drag.Bounds.Location == inPlaceAnchor.Location)
+        {
+            var dpi = VisualTreeHelper.GetDpi(this);
+            if (Math.Abs(dx) < SystemParameters.MinimumHorizontalDragDistance * dpi.DpiScaleX &&
+                Math.Abs(dy) < SystemParameters.MinimumVerticalDragDistance * dpi.DpiScaleY) return;
+        }
+        var target = drag.Bounds;
+        target.Offset(dx, dy);
+        if (target.Location != inPlaceAnchor.Location) Desktop.Place(this, target, keepSize: true);
+    }
+
     private void CanvasMove(object sender, MouseEventArgs args)
     {
+        if (inPlaceDrag is not null)
+        {
+            MoveInPlace();
+            args.Handled = true;
+            return;
+        }
         Point point = Clamp(canvas.ToImage(args.GetPosition(canvas)));
         if (start is Point down && args.LeftButton == MouseButtonState.Pressed)
         {
@@ -1255,6 +1313,13 @@ public sealed partial class EditorWindow : Window
 
     private void CanvasUp(object sender, MouseButtonEventArgs args)
     {
+        if (inPlaceDrag is not null)
+        {
+            MoveInPlace();
+            canvas.ReleaseMouseCapture();
+            args.Handled = true;
+            return;
+        }
         if (isPeekHolding)
         {
             isPeekHolding = false;
@@ -1387,6 +1452,7 @@ public sealed partial class EditorWindow : Window
 
     private void EndDrag()
     {
+        inPlaceDrag = null;
         start = null;
         dragOriginal = null;
         dragBefore = null;
@@ -1533,7 +1599,12 @@ public sealed partial class EditorWindow : Window
         }
         if (args.Key == Key.Escape)
         {
-            if (start is not null) CancelDrag();
+            if (inPlaceDrag is { } drag)
+            {
+                EndDrag();
+                Desktop.Place(this, drag.Bounds);
+            }
+            else if (start is not null) CancelDrag();
             else if (polygon.Count > 0) { polygon.Clear(); draft = null; }
             else if (tool == AnnotationTool.Crop)
             {
@@ -1757,7 +1828,8 @@ public sealed partial class EditorWindow : Window
         canvas.Candidates = candidates;
         canvas.SelectedCandidate = focusedCandidate;
         canvas.InvalidateVisual();
-        canvas.Cursor = tool == AnnotationTool.Number && draft is not null ? Cursors.None :
+        canvas.Cursor = inPlaceMode && tool is null ? Cursors.SizeAll :
+            tool == AnnotationTool.Number && draft is not null ? Cursors.None :
             tool == AnnotationTool.Text ? Cursors.IBeam : tool is null ? Cursors.Arrow : Cursors.Cross;
         status.Visibility = showStatus || transientNotice is not null ? Visibility.Visible : Visibility.Collapsed;
         review.Content = $"待打码 {candidates.Count}";

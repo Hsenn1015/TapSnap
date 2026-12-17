@@ -150,8 +150,11 @@ struct EditInPlaceCanvasView: View {
 
     var body: some View {
         let theme: Theme = config.settings.appearance.useDarkTheme ? .dark : .light
-        EditorCanvas(controller: controller, onCanvasPress: { controller.openFloatingStyle = nil }, onZoom: { _ in })
+        EditorCanvas(controller: controller, onCanvasPress: {
+            if controller.openFloatingStyle != nil { controller.openFloatingStyle = nil }
+        }, onZoom: { _ in })
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityHint("拖动空白处移动截图。标注时按住空格键也可拖动截图。")
             .overlay {
                 Rectangle()
                     .strokeBorder(theme.token(.ring).opacity(0.88), lineWidth: 1.5)
@@ -171,16 +174,14 @@ struct EditInPlaceToolbarView: View {
     @ObservedObject var controller: EditController
     @ObservedObject private var config: ConfigStore
     @ObservedObject private var privacy: PrivacyEditing
-    let availableWidth: CGFloat
     let onMeasuredSize: (CGSize) -> Void
 
     @State private var isMinimalExpanded = false
 
-    init(controller: EditController, availableWidth: CGFloat, onMeasuredSize: @escaping (CGSize) -> Void) {
+    init(controller: EditController, onMeasuredSize: @escaping (CGSize) -> Void) {
         self.controller = controller
         self.config = controller.environment.config
         self.privacy = controller.privacy
-        self.availableWidth = availableWidth
         self.onMeasuredSize = onMeasuredSize
     }
 
@@ -200,6 +201,7 @@ struct EditInPlaceToolbarView: View {
     var body: some View {
         let theme: Theme = config.settings.appearance.useDarkTheme ? .dark : .light
         let style = config.settings.capture.selectionToolbarStyle
+        let availableWidth = controller.inPlaceToolbarWidth
         let layout = Self.toolbarModel.layout(
             availableWidth: availableWidth,
             style: style,
@@ -478,6 +480,7 @@ final class EditItemLayerView: NSView {
 
     private enum Mode {
         case idle
+        case movingCanvas(anchor: CGPoint)
         case creating(kind: EditItemKind, start: CGPoint)
         case moving(item: any EditItem, start: CGPoint, original: CGRect)
         case resizing(item: any EditItem, handle: Handle, original: CGRect, originalTextWidth: CGFloat?)
@@ -559,7 +562,7 @@ final class EditItemLayerView: NSView {
     }
 
     override func resetCursorRects() {
-        addCursorRect(visibleRect, cursor: annotationCursor)
+        addCursorRect(visibleRect, cursor: controller?.isSpacePressed == true ? .openHand : annotationCursor)
     }
 
     /// 工具、颜色、缩放或撤销重做变化时，刷新当前序号光标，不修改文档。
@@ -760,6 +763,11 @@ final class EditItemLayerView: NSView {
             needsDisplay = true
         }
 
+        if controller.isSpacePressed {
+            mode = .movingCanvas(anchor: event.locationInWindow)
+            NSCursor.closedHand.set()
+            return
+        }
         if controller.isCropping {
             mode = .cropping(start: point)
             return
@@ -823,12 +831,22 @@ final class EditItemLayerView: NSView {
             needsDisplay = true
             return
         }
+        if controller.usesInPlaceWindow && controller.selectedTool == nil {
+            mode = .movingCanvas(anchor: event.locationInWindow)
+            if controller.document.selectedItem == nil { return }
+        }
         controller.clearSelection()
         needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let controller else { return }
+        if case .movingCanvas(let anchor) = mode, let window {
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            controller.moveInPlaceCanvas(anchor: anchor, pointer: pointer)
+            NSCursor.closedHand.set()
+            return
+        }
         if scrollsDuringDrag { _ = autoscroll(with: event) }
         let point = docPoint(event)
         hoverPoint = point
@@ -862,7 +880,7 @@ final class EditItemLayerView: NSView {
             erase(at: point)
         case .polygon, .peekingMask:
             break
-        case .idle:
+        case .idle, .movingCanvas:
             return
         }
         needsDisplay = true
@@ -910,6 +928,9 @@ final class EditItemLayerView: NSView {
             controller.registerBoundsUndo(for: item, original: original)
         case .resizing(let item, _, let original, let originalTextWidth):
             controller.registerBoundsUndo(for: item, original: original, originalTextWidth: originalTextWidth)
+        case .movingCanvas:
+            mode = .idle
+            updateHoverCursor(at: docPoint(event))
         case .cropping, .erasing, .polygon, .peekingMask, .idle:
             break
         }
@@ -961,6 +982,8 @@ final class EditItemLayerView: NSView {
         guard let controller else { NSCursor.arrow.set(); return }
         if badgeAction(at: point) != nil { NSCursor.pointingHand.set(); return }
         if case .moving = mode { NSCursor.closedHand.set(); return }
+        if case .movingCanvas = mode { NSCursor.closedHand.set(); return }
+        if controller.isSpacePressed { NSCursor.openHand.set(); return }
         if case .resizing(_, let handle, _, _) = mode { cursor(for: handle).set(); return }
         if let selected = controller.document.selectedItem,
            controller.document.canResizeSelectedItem,
@@ -978,6 +1001,8 @@ final class EditItemLayerView: NSView {
             NSCursor.iBeam.set()
         } else if controller.selectedTool != nil || controller.isCropping {
             NSCursor.crosshair.set()
+        } else if controller.usesInPlaceWindow {
+            NSCursor.openHand.set()
         } else {
             NSCursor.arrow.set()
         }

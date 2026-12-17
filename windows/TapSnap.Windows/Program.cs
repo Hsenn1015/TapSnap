@@ -560,13 +560,16 @@ internal sealed class TapSnapHost : IDisposable
         {
             case CaptureAction.Edit:
             case CaptureAction.Privacy:
+                long editingCapture = captureSequence;
+                OpenEditor(shot.Image, shot.ScreenRegion, shot.Action == CaptureAction.Privacy || autoPrivacy, preset: preset,
+                    captureID: editingCapture, capturedAt: shot.CapturedAt, initialTool: shot.InitialTool,
+                    sourceAppName: shot.SourceAppName, onPresented: dismissOverlay);
                 if (shot.Action == CaptureAction.Edit && !autoPrivacy && settings.CopyAfterConfirm)
                 {
-                    try { Images.Copy(shot.Image); } catch { }
+                    var original = shot.Image;
+                    _ = Images.CopyOriginalAsync(original, () => !exiting && settings.CopyAfterConfirm &&
+                        editingCapture == captureSequence && ReferenceEquals(recentScreenshot?.Image, original), history);
                 }
-                OpenEditor(shot.Image, shot.ScreenRegion, shot.Action == CaptureAction.Privacy || autoPrivacy, preset: preset,
-                    captureID: captureSequence, capturedAt: shot.CapturedAt, initialTool: shot.InitialTool,
-                    sourceAppName: shot.SourceAppName, onPresented: dismissOverlay);
                 break;
             case CaptureAction.Confirm:
             case CaptureAction.QuickCapture:
@@ -2196,7 +2199,7 @@ internal sealed class TapSnapHost : IDisposable
         var list = new StackPanel { Margin = new Thickness(15) };
         var items = new (string Title, string Steps, Action Start)[]
         {
-            ("区域截图与标注", "拖动框选，按回车打开编辑器。拖动标题栏可移动整个编辑窗口。", () => Select(CaptureAction.Edit)),
+            ("区域截图与标注", "框选后点击编辑。拖动图片空白处可移动图片和工具栏，标注时可按住空格拖动。", () => Select(CaptureAction.Edit)),
             ("长截图", "框选后滚动内容，可以指定实际滚动视口。", () => Select(CaptureAction.LongShot)),
             ("录屏和 GIF", "选择区域，完成后在预览中选择区间并复制 GIF。", ToggleRecording),
             ("贴图", "截图后点贴图，或把剪贴板图片贴在桌面上。", () => Select(CaptureAction.Pin)),

@@ -102,6 +102,55 @@ final class CaptureModeHandoffTests: XCTestCase {
     }
 
     @MainActor
+    func testEditCopyYieldsBeforeWritingAndKeepsOnlyTheLatestCapture() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let environment = AppEnvironment()
+        let display = screen(origin: .zero, scale: 2)
+        let point = CGPoint(x: -120, y: 40)
+        let first = EditDocument(baseImage: try image(for: display, color: CGColor(gray: 0, alpha: 1)))
+        let second = EditDocument(baseImage: try image(for: display, color: CGColor(gray: 1, alpha: 1)),
+                                  scale: 2, sourceTopLeft: point)
+        let count = board.changeCount
+        environment.rememberCapture(first, privateCapture: false)
+        let oldCopy = environment.pinTransfer.copyForEditing(first, to: board)
+        environment.rememberCapture(second, privateCapture: false)
+        let newCopy = environment.pinTransfer.copyForEditing(second, to: board)
+        XCTAssertEqual(board.changeCount, count)
+        let oldWritten = await oldCopy.value
+        let newWritten = await newCopy.value
+        XCTAssertFalse(oldWritten)
+        XCTAssertTrue(newWritten)
+        let (copied, metadata) = try XCTUnwrap(environment.pinTransfer.imagePayload(from: board))
+        XCTAssertEqual(metadata?.scale, 2)
+        XCTAssertEqual(metadata?.sourceTopLeft, point)
+        XCTAssertEqual(metadata?.kind, .screenshot)
+        XCTAssertEqual(copied.width, second.baseImage.width)
+        XCTAssertEqual(copied.height, second.baseImage.height)
+        let color = try XCTUnwrap(NSBitmapImageRep(cgImage: copied).colorAt(x: 0, y: 0)?.usingColorSpace(.deviceRGB))
+        XCTAssertEqual(color.redComponent, 1, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testPendingEditCopyRespectsNewerClipboardContentAndPrivacyReview() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let environment = AppEnvironment()
+        let original = EditDocument(baseImage: try image(for: screen(origin: .zero, scale: 2), color: CGColor(gray: 1, alpha: 1)))
+        environment.rememberCapture(original, privateCapture: false)
+        let pending = environment.pinTransfer.copyForEditing(original, to: board)
+        environment.pinTransfer.copy("后来复制的文字", to: board)
+        let written = await pending.value
+        XCTAssertFalse(written)
+        let privateCopy = environment.pinTransfer.copyForEditing(original, to: board)
+        environment.protectOriginal(original)
+        let originalWritten = await privateCopy.value
+        XCTAssertFalse(originalWritten)
+        XCTAssertEqual(board.string(forType: .string), "后来复制的文字")
+        XCTAssertNil(board.data(forType: .png))
+    }
+
+    @MainActor
     func testSelectionOverlayDisablesWindowDismissAnimationToPreventBlurryLongShotFirstFrame() {
         let overlay = SelectionOverlayWindow(screen: screen(origin: .zero, scale: 2))
         XCTAssertEqual(overlay.animationBehavior, .none,

@@ -403,7 +403,7 @@ private final class LongShotPreviewContentView: NSView {
         self.backdrop = LiquidGlassBackdropView(isDark: isDark)
         self.topBadgeIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: nil)
         self.topControlsIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: nil)
-        self.bottomDockIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: nil)
+        self.bottomDockIsland = LiquidGlassIslandView(isDark: isDark, cornerRadius: live ? 22 : nil)
         self.dragOutChip = LiquidGlassDragOutChip(title: "拖出发送", isDark: isDark)
         self.minimap = LongShotMinimapView(isDark: isDark, direction: direction)
         self.cropToggleButton = LiquidGlassPillButton(title: "首尾裁切", target: nil, action: nil)
@@ -659,9 +659,9 @@ private final class LongShotPreviewContentView: NSView {
             let dockH: CGFloat = 44
             let dockY = max(statusY + 30, h - dockH - 10)
             let headerBottom: CGFloat = statusY + 30
-            scroll.frame = CGRect(x: sidePad, y: headerBottom, width: max(1, w - sidePad * 2),
-                                  height: max(1, dockY - headerBottom - 10))
             layoutBottomDock(y: dockY, height: dockH, showDragChip: false)
+            scroll.frame = CGRect(x: sidePad, y: headerBottom, width: max(1, w - sidePad * 2),
+                                  height: max(1, bottomDockIsland.frame.minY - headerBottom - 10))
         } else {
             // 结果工作台：单行液态玻璃顶栏（左徽章 + 右控制岛），紧致布局
             let isCompact = w < 520
@@ -773,6 +773,21 @@ private final class LongShotPreviewContentView: NSView {
         }
         let totalSpacing = spacing * CGFloat(max(0, items.count - 1))
         let naturalTotal = naturalWidths.reduce(0, +) + totalSpacing + innerPad * 2
+        if live, buttons.count == 4, naturalTotal > maxDockW {
+            // 窄屏将滚动设置放在上排，取消和完成放在下排，避免等比压缩按钮挤掉文字留白。
+            let cellW = min(naturalWidths.max() ?? 0, floor((maxDockW - innerPad * 2 - spacing) / 2))
+            let rowStep = 30 + spacing
+            let width = cellW * 2 + spacing + innerPad * 2
+            bottomDockIsland.frame = CGRect(x: (bounds.width - width) / 2, y: y - rowStep,
+                                            width: width, height: height + rowStep)
+            // contentContainer 使用 AppKit 左下角坐标。
+            for (index, button) in [buttons[0], buttons[3], buttons[1], buttons[2]].enumerated() {
+                button.frame = CGRect(x: innerPad + CGFloat(index % 2) * (cellW + spacing),
+                                      y: (height - 30) / 2 + CGFloat(index / 2) * rowStep,
+                                      width: cellW, height: 30)
+            }
+            return
+        }
         let dockW = min(maxDockW, naturalTotal)
         let scale = naturalTotal > maxDockW
             ? max(0.4, (maxDockW - innerPad * 2 - totalSpacing) / max(1, naturalWidths.reduce(0, +)))

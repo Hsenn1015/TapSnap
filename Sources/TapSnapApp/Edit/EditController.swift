@@ -65,9 +65,18 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     private let undoManager = UndoManager()
     private var window: NSWindow?
     private var floatingToolbarWindow: NSPanel?
-    private var isPresentingInPlace = false
-    private var inPlaceCanvasFrame: CGRect = .zero
-    private var inPlaceVisibleFrame: CGRect = .zero
+    private var isPresentingInPlace: Bool { floatingToolbarWindow != nil }
+    private var inPlaceCanvasFrame: CGRect { window?.frame ?? .zero }
+    @Published private var inPlaceVisibleFrame: CGRect = .zero
+    var inPlaceToolbarWidth: CGFloat { max(280, inPlaceVisibleFrame.width - 20) }
+    private var toolbarContentSize: CGSize = .zero
+    private(set) var isSpacePressed = false {
+        didSet {
+            if oldValue != isSpacePressed, let canvas = window?.firstResponder as? EditItemLayerView {
+                window?.invalidateCursorRects(for: canvas)
+            }
+        }
+    }
     private var keyMonitor: Any?
     private let captureRect: CGRect?
     private let captureScreen: ScreenDescriptor?
@@ -158,19 +167,12 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func present() {
         if scanPrivacyOnOpen || requiresPrivacyReview || reviewedAction != nil { scanPrivacy() }
         if let geometry = resolvedInPlaceGeometry() {
-            isPresentingInPlace = true
-            inPlaceCanvasFrame = geometry.canvasFrame
-            inPlaceVisibleFrame = geometry.visibleFrame
             let (canvasWindow, toolbarPanel) = makeInPlaceWindows(canvasFrame: geometry.canvasFrame,
                                                                   visibleFrame: geometry.visibleFrame)
-            self.window = canvasWindow
-            self.floatingToolbarWindow = toolbarPanel
-            canvasWindow.addChildWindow(toolbarPanel, ordered: .above)
             canvasWindow.makeKeyAndOrderFront(nil)
             toolbarPanel.orderFrontRegardless()
             NSApp.activate(ignoringOtherApps: true)
         } else {
-            isPresentingInPlace = false
             let window = makeWindow()
             self.window = window
             window.makeKeyAndOrderFront(nil)
@@ -183,7 +185,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func installKeyMonitor() {
         removeKeyMonitor()
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
             guard let self,
                   event.window === self.window || event.window === self.floatingToolbarWindow
             else { return event }
@@ -208,8 +210,6 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
             old.close()
         }
         window = nil
-        isPresentingInPlace = false
-
         let standard = makeWindow()
         window = standard
         standard.makeKeyAndOrderFront(nil)
@@ -271,6 +271,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     func makeInPlaceWindows(canvasFrame: CGRect, visibleFrame: CGRect) -> (canvas: NSWindow, toolbar: NSPanel) {
+        inPlaceVisibleFrame = visibleFrame
         let canvas = InPlaceEditorWindow(
             contentRect: canvasFrame,
             styleMask: [.borderless],
@@ -289,14 +290,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         canvas.delegate = self
         canvas.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
         let canvasHost = NSHostingController(rootView: EditInPlaceCanvasView(controller: self))
+        // 画布与工具栏的首帧已有精确尺寸，不让 SwiftUI 反推窗口大小再同步重绘。
+        canvasHost.sizingOptions = []
         canvasHost.view.wantsLayer = true
         canvasHost.view.layer?.backgroundColor = NSColor.clear.cgColor
         canvas.contentViewController = canvasHost
-        canvas.setFrame(canvasFrame, display: true)
+        if canvas.frame != canvasFrame { canvas.setFrame(canvasFrame, display: false) }
 
-        let maxToolbarWidth = max(280, visibleFrame.width - 20)
-        let initialSize = EditInPlaceToolbarView.initialContentSize(for: self, maxWidth: maxToolbarWidth)
-        let toolbarFrame = Self.inPlaceToolbarFrame(for: canvasFrame, contentSize: initialSize, visible: visibleFrame)
+        toolbarContentSize = EditInPlaceToolbarView.initialContentSize(for: self, maxWidth: inPlaceToolbarWidth)
+        let toolbarFrame = Self.inPlaceToolbarFrame(for: canvasFrame, contentSize: toolbarContentSize, visible: visibleFrame)
         let toolbar = InPlaceToolbarPanel(
             contentRect: toolbarFrame,
             styleMask: [.borderless, .nonactivatingPanel],
@@ -308,36 +310,57 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         toolbar.hasShadow = false
         toolbar.level = .floating
         toolbar.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        toolbar.becomesKeyOnlyIfNeeded = true
         toolbar.hidesOnDeactivate = false
         toolbar.isReleasedWhenClosed = false
         toolbar.animationBehavior = .none
         toolbar.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
         let toolbarView = EditInPlaceToolbarView(
             controller: self,
-            availableWidth: maxToolbarWidth,
             onMeasuredSize: { [weak self] measured in
                 self?.repositionFloatingToolbar(contentSize: measured)
             }
         )
         let toolbarHost = NSHostingController(rootView: toolbarView)
+        toolbarHost.sizingOptions = []
         toolbarHost.view.wantsLayer = true
         toolbarHost.view.layer?.backgroundColor = NSColor.clear.cgColor
         toolbar.contentViewController = toolbarHost
-        toolbar.setFrame(toolbarFrame, display: true)
+        if toolbar.frame != toolbarFrame { toolbar.setFrame(toolbarFrame, display: false) }
+        window = canvas
+        floatingToolbarWindow = toolbar
+        canvas.addChildWindow(toolbar, ordered: .above)
         return (canvas, toolbar)
+    }
+
+    /// 只移动编辑窗口，不改原图、裁剪和贴图所用的源坐标。即使拖到屏幕边缘也能再抓住画布。
+    func moveInPlaceCanvas(anchor: CGPoint, pointer: CGPoint) {
+        guard isPresentingInPlace, let window else { return }
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }),
+           screen.visibleFrame != inPlaceVisibleFrame {
+            inPlaceVisibleFrame = screen.visibleFrame
+        }
+        let visible = inPlaceVisibleFrame
+        let width = window.frame.width, height = window.frame.height
+        let dx = min(32, width), dy = min(32, height)
+        let x = min(max(pointer.x - anchor.x, visible.minX + dx - width), visible.maxX - dx)
+        let y = min(max(pointer.y - anchor.y, visible.minY + dy - height), visible.maxY - dy)
+        window.setFrameOrigin(CGPoint(x: x, y: y))
+        repositionFloatingToolbar(contentSize: toolbarContentSize)
     }
 
     func repositionFloatingToolbar(contentSize: CGSize) {
         guard isPresentingInPlace, let toolbar = floatingToolbarWindow,
               contentSize.width > 10, contentSize.height > 10
         else { return }
+        toolbarContentSize = contentSize
         let target = Self.inPlaceToolbarFrame(for: inPlaceCanvasFrame, contentSize: contentSize, visible: inPlaceVisibleFrame)
         guard abs(toolbar.frame.minX - target.minX) > 0.5
             || abs(toolbar.frame.minY - target.minY) > 0.5
             || abs(toolbar.frame.width - target.width) > 0.5
             || abs(toolbar.frame.height - target.height) > 0.5
         else { return }
-        toolbar.setFrame(target, display: true)
+        toolbar.setFrame(target, display: false)
     }
 
     private func teardownFloatingToolbar() {
@@ -434,6 +457,11 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     /// 返回 true 表示这个事件已被处理掉。
     /// 故意不做 private：单元测试拿真实 `NSEvent` 直接驱动它。
     func handleKeyEvent(_ event: NSEvent) -> Bool {
+        if event.type == .keyUp {
+            guard event.keyCode == 49, isSpacePressed else { return false }
+            isSpacePressed = false
+            return true
+        }
         // 样式面板中的文本输入由 field editor 自己处理删除、撤销和回车。
         if let responder = event.window?.firstResponder as? NSTextView, responder.isEditable { return false }
         if textEditingItem == nil, let shortcut = OperationShortcut.matching(event, in: environment.config.settings) {
@@ -453,6 +481,10 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
             return true
         }
         switch event.keyCode {
+        case 49 where isPresentingInPlace && event.window === window && textEditingItem == nil
+            && event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty:
+            isSpacePressed = true
+            return true
         case 51, 117: // Delete / Fn+Delete
             guard let selected = document.selectedItem else { return false }
             remove(selected)
@@ -485,10 +517,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     }
 
     private func removeKeyMonitor() {
+        isSpacePressed = false
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
         }
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        isSpacePressed = false
     }
 
     /// 按图片尺寸算窗口大小：默认按点显示（1:1），超出屏幕时等比缩小。
@@ -525,7 +562,6 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         removeKeyMonitor()
         openFloatingStyle = nil
         teardownFloatingToolbar()
-        isPresentingInPlace = false
         window?.close()
         window = nil
     }
@@ -538,7 +574,6 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         removeKeyMonitor()
         openFloatingStyle = nil
         teardownFloatingToolbar()
-        isPresentingInPlace = false
         window = nil
         onClose?()
     }
@@ -1224,7 +1259,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     private func startPrivacyScan(_ modelScan: PrivacyEditing.ModelScan? = nil) {
         environment.protectOriginal(document)
-        if privacy.phase == .idle, captureRect != nil, let window, let visible = window.screen?.visibleFrame {
+        if privacy.phase == .idle, !isPresentingInPlace, captureRect != nil, let window, let visible = window.screen?.visibleFrame {
             // Make room above the canvas when the status row first appears.
             var frame = window.frame
             frame.size.height = min(frame.height + PrivacyStatusView.height, visible.height)

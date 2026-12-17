@@ -342,11 +342,7 @@ final class EditorDockLayoutTests: XCTestCase {
             canvasFrame: geometry.canvasFrame,
             visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 830)
         )
-        defer {
-            canvasWindow.delegate = nil
-            toolbarPanel.close()
-            canvasWindow.close()
-        }
+        defer { controller.close() }
         XCTAssertEqual(canvasWindow.styleMask, [.borderless])
         XCTAssertEqual(canvasWindow.frame, pinRect)
         XCTAssertTrue(canvasWindow.canBecomeKey)
@@ -354,11 +350,105 @@ final class EditorDockLayoutTests: XCTestCase {
         XCTAssertTrue(toolbarPanel.styleMask.contains(.borderless))
         XCTAssertTrue(toolbarPanel.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(toolbarPanel.hasShadow)
+        XCTAssertTrue(toolbarPanel.parent === canvasWindow)
+        XCTAssertTrue(toolbarPanel.becomesKeyOnlyIfNeeded)
         let visibleBar = toolbarPanel.frame.insetBy(
             dx: EditController.floatingToolbarShadowPadding,
             dy: EditController.floatingToolbarShadowPadding
         )
         XCTAssertEqual(visibleBar.maxY, pinRect.minY - 10, accuracy: 1)
+    }
+
+    func testInPlaceSpaceDragResetsOnFocusLossAndLeavesTextAndControlsAlone() throws {
+        _ = NSApplication.shared
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let config = ConfigStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let controller = EditController(environment: AppEnvironment(config: config), image: try XCTUnwrap(bitmap.makeImage()),
+            scale: 1, style: EditItemStyle(), inPlace: true)
+        let (window, toolbar) = controller.makeInPlaceWindows(canvasFrame: CGRect(x: 200, y: 180, width: 320, height: 200),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        defer { controller.close() }
+        func pressSpace(in target: NSWindow, modifiers: NSEvent.ModifierFlags = []) throws -> Bool {
+            controller.handleKeyEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: 0, windowNumber: target.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                isARepeat: false, keyCode: 49)))
+        }
+        XCTAssertFalse(try pressSpace(in: toolbar))
+        XCTAssertFalse(try pressSpace(in: window, modifiers: .command))
+        XCTAssertTrue(try pressSpace(in: window))
+        controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: window))
+        XCTAssertFalse(controller.isSpacePressed)
+        controller.beginTextEditing(TextItem(bounds: CGRect(x: 25, y: 25, width: 80, height: 30)), isNew: true)
+        XCTAssertFalse(try pressSpace(in: window))
+        XCTAssertFalse(controller.isSpacePressed)
+    }
+
+    func testInPlaceDragMovesCanvasAndToolbarWithoutChangingTheDocument() throws {
+        _ = NSApplication.shared
+        let visible = try XCTUnwrap(NSScreen.main?.visibleFrame)
+        let frame = CGRect(x: floor(visible.midX - 160), y: floor(visible.midY - 100), width: 320, height: 200)
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 640, height: 400, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let config = ConfigStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let capture = CGRect(x: 180, y: 164, width: 320, height: 200)
+        let controller = EditController(environment: AppEnvironment(config: config), image: try XCTUnwrap(bitmap.makeImage()),
+            scale: 2, style: EditItemStyle(), captureRect: capture, inPlace: true)
+        let (window, toolbar) = controller.makeInPlaceWindows(canvasFrame: frame, visibleFrame: visible)
+        defer { controller.close() }
+        let host = try XCTUnwrap(window.contentView)
+        host.layoutSubtreeIfNeeded()
+        let canvas = try XCTUnwrap(canvasView(in: host))
+        func drag(_ start: CGPoint, by delta: CGPoint) throws {
+            func event(_ type: NSEvent.EventType, _ location: CGPoint) throws -> NSEvent {
+                try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                    timestamp: 0, windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+            }
+            let anchor = canvas.convert(start, to: nil)
+            let end = CGPoint(x: anchor.x + delta.x, y: anchor.y + delta.y)
+            let screenEnd = window.convertPoint(toScreen: end)
+            canvas.mouseDown(with: try event(.leftMouseDown, anchor))
+            canvas.mouseDragged(with: try event(.leftMouseDragged, end))
+            canvas.mouseUp(with: try event(.leftMouseUp, window.convertPoint(fromScreen: screenEnd)))
+        }
+        func space(_ type: NSEvent.EventType) throws -> Bool {
+            controller.handleKeyEvent(try XCTUnwrap(NSEvent.keyEvent(with: type, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ",
+                isARepeat: false, keyCode: 49)))
+        }
+        XCTAssertEqual(canvas.displayScale, 1, accuracy: 0.01)
+        let initialRevision = controller.revision
+        let start = CGPoint(x: 50, y: 70)
+        try drag(start, by: CGPoint(x: 30, y: 20))
+        let moved = frame.offsetBy(dx: 30, dy: 20)
+        XCTAssertEqual(window.frame, moved)
+        XCTAssertEqual(controller.revision, initialRevision)
+        XCTAssertFalse(controller.canUndo)
+        XCTAssertEqual(controller.outputTopLeft, capture.origin)
+        let barSize = CGSize(width: 410, height: 48)
+        controller.repositionFloatingToolbar(contentSize: barSize)
+        XCTAssertEqual(toolbar.frame, EditController.inPlaceToolbarFrame(for: moved, contentSize: barSize, visible: visible))
+
+        controller.perform(.rectangle)
+        try drag(start, by: CGPoint(x: 100, y: -50))
+        XCTAssertEqual(window.frame, moved)
+        let item = try XCTUnwrap(controller.document.items.first)
+        let original = item.bounds
+        XCTAssertEqual(original, CGRect(x: 50, y: 70, width: 100, height: 50))
+        XCTAssertTrue(try space(.keyDown))
+        try drag(start, by: CGPoint(x: -40, y: visible.minY + 8 - moved.minY))
+        XCTAssertTrue(try space(.keyUp))
+        let bottom = CGRect(x: moved.minX - 40, y: visible.minY + 8, width: 320, height: 200)
+        XCTAssertEqual(window.frame, bottom)
+        XCTAssertEqual(toolbar.frame, EditController.inPlaceToolbarFrame(for: bottom, contentSize: barSize, visible: visible))
+        XCTAssertEqual(item.bounds, original)
+        XCTAssertEqual(controller.selectedTool, .rectangle)
+        controller.perform(.rectangle)
+        try drag(CGPoint(x: 100, y: 70), by: CGPoint(x: 12, y: 16))
+        XCTAssertEqual(item.bounds, original.offsetBy(dx: 12, dy: -16))
+        XCTAssertEqual(window.frame, bottom)
+        XCTAssertEqual(try controller.document.render().width, bitmap.width)
+        XCTAssertEqual(try controller.document.render().height, bitmap.height)
     }
 
     private func canvasView(in view: NSView) -> EditItemLayerView? {

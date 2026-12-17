@@ -6,6 +6,15 @@ import TapSnapConfig
 final class SelectionActionBar: NSView {
     typealias Action = SelectionOverlayView.BarButton
 
+    private static let verticalTitle = "纵向长截"
+    private static let horizontalTitle = "横向长截"
+    private static let directionFontSize: CGFloat = 13
+    private static let iconSpace: CGFloat = 16 + 6
+    private static let directionTextWidth = [verticalTitle, horizontalTitle].map {
+        AnnotateDrawing.measure(AnnotateDrawing.attributedText($0, fontSize: directionFontSize, color: NSColor.white.cgColor)).width
+    }.max() ?? 0
+    static let directionButtonWidth = directionTextWidth + iconSpace + 2 * 16
+
     var style: ActionsBarStyle = .liquidGlass {
         didSet {
             guard style != oldValue else { return }
@@ -17,6 +26,7 @@ final class SelectionActionBar: NSView {
     private let tip = CALayer()
     private let tipLabel = CATextLayer()
     private var buttons: [Action: CALayer] = [:]
+    private var showsDirections: Bool { buttons[.horizontalLongShot] != nil }
     private var confirmationTitle = "确认 ⏎"
     private var primaryAction: Action = .confirm
 
@@ -72,9 +82,6 @@ final class SelectionActionBar: NSView {
             button.bounds = CGRect(origin: .zero, size: local.size)
             button.position = CGPoint(x: local.midX, y: local.midY)
             button.cornerRadius = buttonRadius
-            if let label = button.sublayers?.first as? CATextLayer {
-                configureLabel(label, in: button.bounds, title: title(for: action), size: 12)
-            }
         }
         CATransaction.commit()
     }
@@ -93,7 +100,8 @@ final class SelectionActionBar: NSView {
                 color = isPressed ? (accent.blended(withFraction: 0.22, of: .black) ?? accent)
                     : (isHovered ? (accent.blended(withFraction: 0.14, of: .white) ?? accent) : accent)
             } else {
-                color = .white.withAlphaComponent(isPressed ? 0.26 : (isHovered ? 0.14 : 0))
+                let idle: CGFloat = action == .horizontalLongShot ? 0.09 : 0
+                color = .white.withAlphaComponent(isPressed ? 0.26 : (isHovered ? 0.14 : idle))
             }
             let background = color.cgColor
             if button.backgroundColor != background {
@@ -110,9 +118,7 @@ final class SelectionActionBar: NSView {
                 button.transform = transform
             }
             button.opacity = pending == nil || isPending ? 1 : 0.45
-            if let label = button.sublayers?.first as? CATextLayer {
-                configureLabel(label, in: button.bounds, title: isPending ? "处理中…" : title(for: action), size: 12)
-            }
+            updateContent(of: button, action: action, pending: isPending)
         }
         CATransaction.commit()
     }
@@ -120,7 +126,7 @@ final class SelectionActionBar: NSView {
     func showTip(for action: Action, at button: CGRect, within screen: CGRect) {
         let title: String
         switch action {
-        case .confirm: title = confirmationTitle
+        case .confirm: title = showsDirections ? "向下长截 ⏎" : confirmationTitle
         case .cancel: title = "取消框选 Esc"
         case .copy: title = "复制当前选区 ⌘C"
         case .longShot: title = "用当前选区开始长截图"
@@ -152,19 +158,56 @@ final class SelectionActionBar: NSView {
 
     private func title(for action: Action) -> String {
         switch action {
-        case .confirm: return confirmationTitle
-        case .cancel: return "取消 ⎋"
+        case .confirm: return showsDirections ? Self.verticalTitle : confirmationTitle
+        case .cancel: return showsDirections ? "取消" : "取消 ⎋"
         case .copy: return "复制 ⌘C"
         case .longShot: return "长截图"
-        case .horizontalLongShot: return "→ 横向长截"
+        case .horizontalLongShot: return Self.horizontalTitle
         case .record: return "录屏"
         }
     }
 
+    private func updateContent(of button: CALayer, action: Action, pending: Bool) {
+        guard let label = button.sublayers?.first as? CATextLayer else { return }
+        var rect = button.bounds
+        let icon = button.sublayers?.last as? CAShapeLayer
+        let padding = (rect.width - Self.directionTextWidth - Self.iconSpace) / 2
+        if showsDirections, action != .cancel, !pending, padding >= 12 {
+            let arrow = icon ?? Self.directionArrow(horizontal: action == .horizontalLongShot)
+            if arrow.superlayer == nil { button.addSublayer(arrow) }
+            arrow.position = CGPoint(x: padding + arrow.bounds.midX, y: rect.midY)
+            rect = rect.insetBy(dx: padding, dy: 0)
+            rect.origin.x += Self.iconSpace
+            rect.size.width -= Self.iconSpace
+        } else {
+            icon?.removeFromSuperlayer()
+        }
+        label.opacity = showsDirections && action == .cancel ? 0.78 : 1
+        configureLabel(label, in: rect, title: pending ? "处理中…" : title(for: action),
+                       size: showsDirections ? Self.directionFontSize : 12)
+    }
+
+    private static func directionArrow(horizontal: Bool) -> CAShapeLayer {
+        let arrow = CAShapeLayer()
+        arrow.bounds = CGRect(x: 0, y: 0, width: 16, height: 16)
+        let path = CGMutablePath()
+        path.addLines(between: [CGPoint(x: 2, y: 8), CGPoint(x: 14, y: 8)])
+        path.addLines(between: [CGPoint(x: 6, y: 4), CGPoint(x: 2, y: 8), CGPoint(x: 6, y: 12)])
+        path.addLines(between: [CGPoint(x: 10, y: 4), CGPoint(x: 14, y: 8), CGPoint(x: 10, y: 12)])
+        arrow.path = path
+        arrow.setAffineTransform(CGAffineTransform(rotationAngle: horizontal ? 0 : .pi / 2))
+        arrow.strokeColor = NSColor.white.cgColor
+        arrow.fillColor = nil
+        arrow.lineWidth = 1.7
+        arrow.lineCap = .round
+        arrow.lineJoin = .round
+        return arrow
+    }
+
     private func configureLabel(_ layer: CATextLayer, in bounds: CGRect, title: String, size: CGFloat) {
         let scale = window?.backingScaleFactor ?? 1
-        let height = ceil(size * 1.45)
-        layer.frame = CGRect(x: 0, y: ((bounds.height - height) * scale / 2).rounded() / scale,
+        let height = ceil(size * (showsDirections ? 1.2 : 1.45))
+        layer.frame = CGRect(x: bounds.minX, y: ((bounds.height - height) * scale / 2).rounded() / scale,
                              width: bounds.width, height: height)
         layer.contentsScale = scale
         if (layer.string as? NSAttributedString)?.string != title {

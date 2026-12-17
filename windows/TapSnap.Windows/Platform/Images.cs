@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using Microsoft.Win32;
 using DrawingRect = System.Drawing.Rectangle;
 
@@ -29,12 +31,38 @@ internal static class Images
         try { return Read(dialog.FileName); }
         catch (Exception error) { MessageBox.Show(error.Message, "无法打开图片"); return null; }
     }
-    public static void Copy(BitmapSource image)
+    public static void Copy(BitmapSource image) => SetClipboard(image, EncodePng(image));
+
+    internal static async Task CopyOriginalAsync(BitmapSource image, Func<bool> isCurrent, ClipboardHistory? history = null)
     {
-        var data = new DataObject();
+        try
+        {
+            var dispatcher = Dispatcher.CurrentDispatcher;
+            uint sequence = ClipboardHistory.GetClipboardSequenceNumber();
+            var source = image.IsFrozen ? image : (BitmapSource)image.GetAsFrozen();
+            var png = await Task.Run(() => EncodePng(source)).ConfigureAwait(false);
+            await dispatcher.InvokeAsync(() =>
+            {
+                // A later user copy, another capture or a privacy scan supersedes the original.
+                if (!isCurrent() || ClipboardHistory.GetClipboardSequenceNumber() != sequence) return;
+                SetClipboard(source, png);
+                history?.RememberPng(source, png);
+            }, DispatcherPriority.Background);
+        }
+        catch { } // Automatic copy is best effort, even when the clipboard is busy.
+    }
+
+    private static byte[] EncodePng(BitmapSource image)
+    {
         using var stream = new MemoryStream();
         Encode(image, stream, ".png");
-        data.SetData("PNG", new MemoryStream(stream.ToArray()), false);
+        return stream.ToArray();
+    }
+
+    private static void SetClipboard(BitmapSource image, byte[] png)
+    {
+        var data = new DataObject();
+        data.SetData("PNG", new MemoryStream(png), false);
         data.SetImage(image);
         Clipboard.SetDataObject(data, true);
     }

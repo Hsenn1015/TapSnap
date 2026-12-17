@@ -236,7 +236,6 @@ final class CaptureCoordinator {
                 self?.finish(rect: rect, screen: screen, sessionID: id)
             }
             if outcome == .longShot {
-                view.confirmationTitle = "↓ 纵向长截"
                 view.onHorizontalLongShot = { [weak self] rect in
                     self?.finish(rect: rect, screen: screen, sessionID: id, switchingTo: .horizontalLongShot)
                 }
@@ -353,8 +352,9 @@ final class CaptureCoordinator {
 
         session.select(viewRect: rect, on: screen)
         let selectedOutcome = requestedOutcome ?? outcome
-        if selectedOutcome == .pin {
-            complete(session, outcome: .pin)
+        // 原位标注和贴图直接接替框选层，无需先显示处理中状态。
+        if selectedOutcome == .pin || selectedOutcome == .edit {
+            complete(session, outcome: selectedOutcome, initialAction: initialAction)
             return
         }
         let needsCleanFrame = selectedOutcome.isLongShot && !outcome.isLongShot
@@ -433,8 +433,9 @@ final class CaptureCoordinator {
             environment.rememberCapture(document, privateCapture: checksPrivacy)
         }
         if opensInPlaceEditor {
-            if outcome == .edit && !checksPrivacy && environment.config.settings.capture.autoCopyToClipboard {
-                environment.pinTransfer.copySilently(cropped, scale: document.scale, sourceTopLeft: document.sourceTopLeft, kind: .screenshot)
+            if outcome == .edit, initialAction != .privacy, !checksPrivacy,
+               environment.config.settings.capture.autoCopyToClipboard {
+                environment.pinTransfer.copyForEditing(document)
             }
             environment.openEditor(image: cropped, scale: document.scale, captureRect: globalRect, captureScreen: screen,
                                    outputOptions: outcome == .edit || outcome == .save ? session.outputOptions : nil,

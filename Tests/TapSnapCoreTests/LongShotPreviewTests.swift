@@ -381,6 +381,40 @@ final class LongShotPreviewTests: XCTestCase {
         XCTAssertTrue(visible.contains(try previewWindow().frame), "完成和取消不能落在屏幕外")
     }
 
+    func testLiveDockFitsAllFourActionsWithTextPadding() throws {
+        try requireWindowServer()
+        let panel = LongShotPreviewPanel()
+        defer { panel.close() }
+        for width: CGFloat in [480, 320] {
+            let visible = CGRect(x: 100, y: 100, width: width, height: 300)
+            panel.showLive(on: screen(visibleFrame: visible), avoiding: nil, direction: width == 320 ? .right : .down,
+                           onFinish: {}, onCancel: {},
+                           onSelectScrollRegion: {}, onToggleAutomaticScroll: {})
+            let window = try previewWindow()
+            let content = try XCTUnwrap(window.contentView)
+            for active in [false, true] {
+                panel.setAutomaticScroll(active)
+                content.layoutSubtreeIfNeeded()
+                let views = descendants(content)
+                let buttons = views.compactMap { $0 as? LiquidGlassPillButton }.filter { !$0.isHidden }
+                XCTAssertEqual(buttons.map(\.title), ["取消", "滚动区域…", active ? "暂停滚动" : "自动滚动", "完成"])
+                let scroll = try XCTUnwrap(views.compactMap { $0 as? NSScrollView }.first)
+                for (index, button) in buttons.enumerated() {
+                    let label = ceil(button.attributedTitle.size().width)
+                    let icon = button.image.map { ceil($0.size.width) + 4 } ?? 0
+                    XCTAssertGreaterThanOrEqual(button.frame.width, label + icon + 16, button.title)
+                    let rect = button.convert(button.bounds, to: content)
+                    XCTAssertTrue(content.bounds.contains(rect))
+                    XCTAssertFalse(scroll.frame.intersects(rect))
+                    for other in buttons.dropFirst(index + 1) {
+                        XCTAssertFalse(button.frame.intersects(other.frame))
+                    }
+                }
+                XCTAssertEqual(Set(buttons.map { $0.frame.midY }).count, width == 320 ? 2 : 1)
+            }
+        }
+    }
+
     func testResultHasScrollableReadableImageAndFixedActions() throws {
         try requireWindowServer()
         let panel = LongShotPreviewPanel()

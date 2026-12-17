@@ -30,6 +30,7 @@ internal sealed class ClipboardHistory : IDisposable
     private readonly Dictionary<Guid, BitmapSource> thumbnailCache = new();
     private List<ClipboardEntry> entries;
     private uint lastSequence;
+    private (uint Sequence, BitmapSource Image, byte[] Bytes)? preparedPng;
     private int maxItems;
 
     public ClipboardHistory(int maxItems = DefaultMaxItems)
@@ -170,9 +171,14 @@ internal sealed class ClipboardHistory : IDisposable
         return IntPtr.Zero;
     }
 
+    // Reuse our own encoded screenshot for the matching clipboard notification only.
+    internal void RememberPng(BitmapSource image, byte[] png) => preparedPng = (GetClipboardSequenceNumber(), image, png);
+
     private void ReadClipboard()
     {
         uint sequence = GetClipboardSequenceNumber();
+        var prepared = preparedPng?.Sequence == sequence ? preparedPng : null;
+        preparedPng = null;
         if (lastSequence == sequence) return;
         try
         {
@@ -196,11 +202,13 @@ internal sealed class ClipboardHistory : IDisposable
 
             var id = Guid.NewGuid();
             ClipboardEntry? entry = null;
-            if (Images.ClipboardImage() is { } image && (long)image.PixelWidth * image.PixelHeight <= 32_000_000)
+            if ((prepared?.Image ?? Images.ClipboardImage()) is { } image && (long)image.PixelWidth * image.PixelHeight <= 32_000_000)
             {
                 Directory.CreateDirectory(folder);
                 string name = id + ".png";
-                Images.Save(image, Path.Combine(folder, name));
+                string path = Path.Combine(folder, name);
+                if (prepared is { } cached) File.WriteAllBytes(path, cached.Bytes);
+                else Images.Save(image, path);
                 entry = new ClipboardEntry(id, null, name, DateTime.Now);
             }
             else if (Clipboard.ContainsText() && Clipboard.GetText() is { Length: > 0 and <= 524288 } text &&
@@ -279,7 +287,7 @@ internal sealed class ClipboardHistory : IDisposable
 
     [DllImport("user32.dll")] private static extern bool AddClipboardFormatListener(IntPtr window);
     [DllImport("user32.dll")] private static extern bool RemoveClipboardFormatListener(IntPtr window);
-    [DllImport("user32.dll")] private static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
 }
 
 internal sealed class ClipboardHistoryWindow : Window

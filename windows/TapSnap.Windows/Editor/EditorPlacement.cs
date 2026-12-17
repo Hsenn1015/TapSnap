@@ -12,6 +12,10 @@ internal sealed class EditorPlacement
     private readonly Rectangle[] workAreas;
     internal Rectangle Available { get; }
 
+    internal static bool AllowsInPlaceMove(bool inPlace, AnnotationTool? activeTool, bool spaceHeld,
+        bool hitAnnotation, bool editingText) =>
+        inPlace && !editingText && (spaceHeld || activeTool is null && !hitAnnotation);
+
     internal EditorPlacement(Rectangle capture, IEnumerable<(Rectangle Bounds, Rectangle Work)> monitors, Rectangle fallback)
     {
         workAreas = monitors.Where(m => m.Bounds.IntersectsWith(capture) && m.Work.Width > 0 && m.Work.Height > 0)

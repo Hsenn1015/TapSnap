@@ -45,7 +45,7 @@ public enum TutorialScene: String, CaseIterable, Sendable {
         switch self {
         case .captureAndAnnotate:
             return ["从菜单栏选择「截图」，按住鼠标拖出选区。",
-                    "按 ⌘C 直接复制，或按回车进入编辑器，添加箭头、文字或序号。",
+                    "点「编辑」后可拖动图片空白处移动整张图。使用标注工具时，按住空格键拖动。",
                     "编辑后可以复制、保存或贴图。Esc 可取消当前截图。"]
         case .clipboardPin:
             return ["先复制图片，再从菜单栏选择「剪贴板贴图」。",

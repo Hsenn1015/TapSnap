@@ -50,7 +50,27 @@ final class PinTransfer {
         return true
     }
 
-    /// 静默写入剪贴板（用于截图进入编辑页或贴图时后台自动复制，不弹多余提示）。
+    /// 编辑器直接使用原图。PNG 编码不占用主线程，也不能覆盖稍后复制的标注或其他内容。
+    @discardableResult
+    func copyForEditing(_ document: EditDocument, to pasteboard: NSPasteboard = .general) -> Task<Bool, Never> {
+        let count = pasteboard.changeCount
+        let image = document.baseImage
+        let meta = ClipMetaData(kind: .screenshot, pixelWidth: image.width, pixelHeight: image.height,
+                                scale: document.scale, sourceTopLeft: document.sourceTopLeft)
+        let encoding = Task.detached(priority: .userInitiated) {
+            try? ImageCodec.encode(image, as: .png)
+        }
+        return Task { @MainActor [environment] in
+            // 新截图或隐私复核会替换或清除最近文档，旧任务不能再写入原图。
+            guard let png = await encoding.value, environment.recentScreenshot === document,
+                  let item = Self.pasteboardItem(png: png, metadata: meta),
+                  pasteboard.changeCount == count else { return false }
+            pasteboard.clearContents()
+            return pasteboard.writeObjects([item])
+        }
+    }
+
+    /// 静默写入剪贴板，不弹多余提示。
     @discardableResult
     func copySilently(_ image: CGImage, scale: CGFloat = 1, sourceTopLeft: CGPoint? = nil,
                       kind: ClipMetaData.Kind = .screenshot, to pasteboard: NSPasteboard = .general) -> Bool {
@@ -74,10 +94,14 @@ final class PinTransfer {
     }
 
     static func pasteboardItem(for image: CGImage, metadata: ClipMetaData) -> NSPasteboardItem? {
-        let item = NSPasteboardItem()
         let bitmap = NSBitmapImageRep(cgImage: image)
-        guard let png = bitmap.representation(using: .png, properties: [:]), item.setData(png, forType: .png)
-        else { return nil }
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+        return pasteboardItem(png: png, metadata: metadata)
+    }
+
+    private static func pasteboardItem(png: Data, metadata: ClipMetaData) -> NSPasteboardItem? {
+        let item = NSPasteboardItem()
+        guard item.setData(png, forType: .png) else { return nil }
         if let data = try? JSONEncoder().encode(metadata) {
             let type = NSPasteboard.PasteboardType(ClipMetaData.pasteboardType)
             item.setString(String(decoding: data, as: UTF8.self), forType: type)
