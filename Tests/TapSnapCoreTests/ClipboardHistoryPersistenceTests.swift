@@ -58,6 +58,49 @@ final class ClipboardHistoryPersistenceTests: XCTestCase {
         XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
     }
 
+    func testGalleryExportsIndependentPNGWithOrWithoutArchive() throws {
+        let directory = storage()
+        let board = pasteboard()
+        let history = ClipboardHistory(storageDirectory: directory, pasteboard: board)
+        try writeImage(to: board, history: history)
+        history.stop()
+        let entry = try XCTUnwrap(history.recentImageEntries.first)
+        let stored = directory.appendingPathComponent(entry.id.uuidString + ".png")
+        let copy = directory.appendingPathComponent("copy.png")
+        let fallback = directory.appendingPathComponent("fallback.png")
+        let previous = board.changeCount
+        try history.exportDragImage(entry, to: copy)
+        XCTAssertEqual(try Data(contentsOf: stored), try Data(contentsOf: copy))
+        try FileManager.default.removeItem(at: stored)
+        try history.exportDragImage(entry, to: fallback)
+        for url in [copy, fallback] {
+            XCTAssertEqual(NSBitmapImageRep(data: try Data(contentsOf: url))?.pixelsWide, 12)
+        }
+        XCTAssertEqual(board.changeCount, previous)
+    }
+
+    func testGalleryDeleteRemovesOnlySelectedImageAndKeepsClipboard() throws {
+        let directory = storage()
+        let board = pasteboard()
+        let history = ClipboardHistory(storageDirectory: directory, pasteboard: board)
+        write("保留文字", to: board, history: history)
+        try writeImage(to: board, history: history)
+        let kept = try XCTUnwrap(history.recentImageEntries.first)
+        try writeImage(to: board, history: history)
+        let selected = try XCTUnwrap(history.recentImageEntries.first)
+        history.togglePin(kept.id)
+        let previous = board.changeCount
+        history.remove(selected.id)
+        history.stop()
+        let restored = ClipboardHistory(storageDirectory: directory, pasteboard: board)
+        XCTAssertEqual(restored.recentImageEntries.map(\.id), [kept.id])
+        XCTAssertEqual(restored.recentImageEntries.first?.isPinned, true)
+        XCTAssertTrue(restored.entries.contains { $0.textValue == "保留文字" })
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(selected.id.uuidString + ".png").path))
+        XCTAssertEqual(board.changeCount, previous)
+        restored.stop()
+    }
+
     func testClearRemovesPersistedImagesAndTextImmediately() throws {
         let directory = storage()
         let board = pasteboard()

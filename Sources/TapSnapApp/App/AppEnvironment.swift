@@ -102,7 +102,7 @@ final class AppEnvironment {
                     ?? NSScreen.main?.backingScaleFactor ?? 1
                 let size = CGSize(width: CGFloat(image.width) / max(1, scale), height: CGFloat(image.height) / max(1, scale))
                 let origin = CGPoint(x: point.x - size.width / 2, y: point.y - size.height / 2)
-                self.pinGroups.show(image, at: origin, scale: max(1, scale))
+                self.pinGroups.show(image, at: origin, scale: max(1, scale), focusNewPin: false)
             } else {
                 self.pinGroups.show(image, from: nil, scale: 1)
             }

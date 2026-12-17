@@ -285,10 +285,11 @@ final class PinGroupManager: ObservableObject {
     }
 
     @discardableResult
-    func show(_ image: CGImage, at origin: CGPoint, scale: CGFloat = 1, group: String? = nil, sourceText: String? = nil) -> PinItem {
+    func show(_ image: CGImage, at origin: CGPoint, scale: CGFloat = 1, group: String? = nil, sourceText: String? = nil,
+              focusNewPin: Bool = true) -> PinItem {
         let scale = max(0.1, scale)
         let size = CGSize(width: CGFloat(image.width) / scale, height: CGFloat(image.height) / scale)
-        return add(image, frame: CGRect(origin: origin, size: size), scale: scale, group: group, sourceText: sourceText, focusNewPin: true)
+        return add(image, frame: CGRect(origin: origin, size: size), scale: scale, group: group, sourceText: sourceText, focusNewPin: focusNewPin)
     }
 
     private func add(_ image: CGImage, frame: CGRect, scale: CGFloat, group: String? = nil, sourceText: String? = nil, focusNewPin: Bool = false) -> PinItem {

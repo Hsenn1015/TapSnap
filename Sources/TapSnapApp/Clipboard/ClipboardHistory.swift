@@ -196,6 +196,17 @@ final class ClipboardHistory: ObservableObject {
         return removed
     }
 
+    /// 拖动使用独立副本，接收方无需访问剪贴板历史目录。
+    func exportDragImage(_ entry: Entry, to url: URL) throws {
+        guard let image = entry.imageValue else { throw CocoaError(.fileWriteUnknown) }
+        do {
+            try archive.copyImage(entry.id, to: url)
+        } catch CocoaError.fileReadNoSuchFile, CocoaError.fileNoSuchFile {
+            // 新截图可能还在后台保存，不等待归档队列。
+            try ImageCodec.encode(image, as: .png).write(to: url, options: .atomic)
+        }
+    }
+
     /// 把某一条放回剪贴板，不把自己恢复的内容再次收录。
     func activate(_ entry: Entry) {
         pasteboard.clearContents()

@@ -6,13 +6,16 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using DrawingRect = System.Drawing.Rectangle;
+using DrawingPoint = System.Drawing.Point;
 
 namespace TapSnap.Windows;
 
@@ -93,11 +96,7 @@ internal sealed class DropGalleryWindow : Window
             notify("已复制到剪贴板");
             RetractAndClose();
         };
-        canvas.OnDraggedCopy = () =>
-        {
-            notify("已拖动复制图片");
-            RetractAndClose();
-        };
+        canvas.OnDraggedCopy = () => notify("已拖动复制图片");
         canvas.OnAddToDropZone = image =>
         {
             addToDropZone?.Invoke(image);
@@ -107,6 +106,17 @@ internal sealed class DropGalleryWindow : Window
             bool willPin = !entry.Pinned;
             history.TogglePin(entry.Id);
             notify(willPin ? "已钉住此图（清空时保留）" : "已取消钉住");
+        };
+        bool confirmingDelete = false;
+        canvas.ConfirmDeletePinned = () =>
+        {
+            confirmingDelete = true;
+            try
+            {
+                return MessageBox.Show(this, "这张图片已钉住。确定从画廊和剪贴板历史中删除这张图片吗？",
+                    "删除这张图片", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) == MessageBoxResult.Yes;
+            }
+            finally { confirmingDelete = false; }
         };
         canvas.OnClearUnpinned = () =>
         {
@@ -124,9 +134,9 @@ internal sealed class DropGalleryWindow : Window
             DrawingRect? region = null;
             if (screenPointPx is { } pt)
             {
-                double scale = Desktop.ScaleForMonitor(Desktop.CursorMonitor);
-                int w = Math.Max(64, (int)Math.Round(image.PixelWidth / Math.Max(1.0, scale) * scale));
-                int h = Math.Max(64, (int)Math.Round(image.PixelHeight / Math.Max(1.0, scale) * scale));
+                double scale = Desktop.ScaleForMonitor(System.Windows.Forms.Screen.FromPoint(pt).Bounds);
+                int w = Math.Max(64, image.PixelWidth);
+                int h = Math.Max(64, image.PixelHeight);
                 int maxW = (int)Math.Round(480 * scale);
                 int maxH = (int)Math.Round(360 * scale);
                 if (w > maxW || h > maxH)
@@ -139,7 +149,8 @@ internal sealed class DropGalleryWindow : Window
             }
             pinImageAt(image, region);
             notify("已贴到桌面");
-            RetractAndClose();
+            if (screenPointPx is null) RetractAndClose();
+            else if (Application.Current.Windows.OfType<PinWindow>().Any(pin => pin.IsActive)) Activate();
         };
         canvas.OnEdit = image =>
         {
@@ -197,22 +208,37 @@ internal sealed class DropGalleryWindow : Window
 
         PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == Key.Escape)
+            if (e.Key == Key.Escape || e.SystemKey == Key.Escape)
             {
                 e.Handled = true;
+                if (!canvas.CancelImageDrag()) RetractAndClose();
+            }
+        };
+        // An OLE target can take focus during a drag. Do not reactivate over it.
+        // In that case the next outside click will not raise Deactivated again.
+        var outsideClick = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(40) };
+        outsideClick.Tick += (_, _) =>
+        {
+            if (canvas.IsDraggingPin || canvas.IsDraggingHandle || contextMenuOpen || confirmingDelete) return;
+            if (((GetAsyncKeyState(1) | GetAsyncKeyState(2)) & 0x8000) != 0 && !canvas.InsideGallery(Desktop.Cursor))
+            {
+                outsideClick.Stop();
                 RetractAndClose();
             }
         };
+        Activated += (_, _) => outsideClick.Stop();
         Deactivated += (_, _) =>
         {
-            if (!contextMenuOpen && !canvas.IsDraggingPin && !canvas.IsDraggingHandle)
+            if (canvas.IsDraggingPin) outsideClick.Start();
+            else if (!contextMenuOpen && !confirmingDelete && !canvas.IsDraggingHandle)
                 RetractAndClose();
         };
         history.Changed += OnHistoryChanged;
         Closed += (_, _) =>
         {
+            outsideClick.Stop();
             history.Changed -= OnHistoryChanged;
-            canvas.StopLoop();
+            canvas.Stop();
         };
         SourceInitialized += (_, _) =>
         {
@@ -221,6 +247,8 @@ internal sealed class DropGalleryWindow : Window
             canvas.Expand();
         };
     }
+
+    [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int key);
 
     public bool IsRetracting => canvas.IsRetracting;
 
@@ -260,7 +288,7 @@ internal sealed class DropGalleryWindow : Window
 
 internal sealed class DropGalleryCanvas : FrameworkElement
 {
-    private enum ActionKind { TogglePin, Copy, Pin, Edit, Ocr }
+    private enum ActionKind { Copy, Pin, Edit, Ocr, Delete }
     private sealed record ActionHit(ActionKind Kind, ClipboardEntry Entry, Rect Rect);
     private sealed record SlotGeometry(
         int Index,
@@ -302,6 +330,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     private ActionKind? hoveredAction;
     private int? hoveredNailSlotIndex;
     private bool hoveredHandle;
+    private bool hoveredToolbar;
+    private double toolbarOpacity;
     private bool hoveredStylePill;
     private bool hoveredCountPill;
     private bool hoveredEdgePill;
@@ -311,6 +341,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
     private readonly List<SlotGeometry> slots = [];
     private Rect handleRect;
+    private Rect toolbarHoverRect;
     private Rect stylePillRect;
     private Rect countPillRect;
     private Rect edgePillRect;
@@ -323,6 +354,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     private int handleDragStartItems;
 
     private ClipboardEntry? dragEntry;
+    private Guid? pressedDeleteId;
+    private bool justDeleted;
     private Point dragStartPoint;
     private Point dragCurrentPoint;
     private bool isDraggingPin;
@@ -334,6 +367,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     public Action? OnDraggedCopy;
     public Action<BitmapSource>? OnAddToDropZone;
     public Action<ClipboardEntry>? OnToggleEntryPin;
+    public Func<bool>? ConfirmDeletePinned;
     public Action? OnClearUnpinned;
     public Action<BitmapSource, System.Drawing.Point?>? OnPin;
     public Action<BitmapSource>? OnEdit;
@@ -351,6 +385,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     public bool IsRetracting => isRetracting;
     public bool IsDraggingPin => isDraggingPin;
     public bool IsDraggingHandle => isDraggingHandle;
+    private bool ShowToolbar => !isRetracting && (hoveredHandle || hoveredToolbar || isHandlePressed || confirmClearUnpinned);
 
     public DropGalleryCanvas(ClipboardHistory history, string style, string edge, int maxItems, bool isDark)
     {
@@ -364,14 +399,16 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         entries = history.RecentImages().ToList();
         clearConfirmTimer.Tick += (_, _) =>
         {
-            clearConfirmTimer.Stop();
-            confirmClearUnpinned = false;
+            ResetClearConfirm();
+            EnsureLoop();
             InvalidateVisual();
         };
     }
 
     public void RefreshEntries()
     {
+        if (pressedDeleteId != null) ReleaseMouseCapture();
+        slots.Clear();
         entries = history.RecentImages().ToList();
         int maxOffset = Math.Max(0, entries.Count - visibleCapacity);
         scrollOffset = Math.Min(scrollOffset, maxOffset);
@@ -427,9 +464,14 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         EnsureLoop();
     }
 
-    public void StopLoop()
+    public void Stop()
     {
         ResetClearConfirm();
+        StopLoop();
+    }
+
+    private void StopLoop()
+    {
         if (!loopRunning) return;
         CompositionTarget.Rendering -= OnRendering;
         loopRunning = false;
@@ -516,6 +558,10 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             else hoverProgress[i] = goal;
         }
 
+        double targetOpacity = ShowToolbar ? 1 : 0;
+        toolbarOpacity += Math.Clamp(targetOpacity - toolbarOpacity, -dt * 7, dt * 7);
+        if (toolbarOpacity != targetOpacity) active = true;
+
         InvalidateVisual();
         if (!active && !isDraggingPin)
             StopLoop();
@@ -534,7 +580,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             {
                 double step = Math.Max(46.0, lastCardSpacing * 0.72);
                 int delta = (int)Math.Round(dyDip / step);
-                int candidate = DropGalleryCatalog.ResolveMaxItems(handleDragStartItems + delta);
+                int candidate = Math.Clamp(handleDragStartItems + delta, 3, 12);
                 if (candidate != maxItems)
                 {
                     maxItems = candidate;
@@ -550,6 +596,8 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             return;
         }
         var p = e.GetPosition(this);
+        if (pressedDeleteId != null && (p - dragStartPoint).Length > SystemParameters.MinimumHorizontalDragDistance)
+            ReleaseMouseCapture();
         if (dragEntry != null && e.LeftButton == MouseButtonState.Pressed)
         {
             dragCurrentPoint = p;
@@ -558,23 +606,21 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             double dist = Math.Sqrt(dx * dx + dy * dy);
             if (dist > 14)
             {
-                // 按住 Alt 拖出走原贴图模式；普通拖出走系统级拖动复制（微信/浏览器/资源管理器均可接收），未接收时智能回退为贴图。
-                if (Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
+                // Once Alt starts a pin drag, releasing the key must not start a file transfer.
+                if (isDraggingPin || Keyboard.Modifiers.HasFlag(ModifierKeys.Alt))
                 {
-                    if (dist > 22)
-                    {
-                        isDraggingPin = true;
-                        InvalidateVisual();
-                    }
+                    isDraggingPin = true;
+                    InvalidateVisual();
                     return;
                 }
 
                 var entry = dragEntry;
                 dragEntry = null;
-                isDraggingPin = false;
+                isDraggingPin = true;
                 if (IsMouseCaptured) ReleaseMouseCapture();
                 InvalidateVisual();
-                BeginNativeImageDrag(entry);
+                try { BeginNativeImageDrag(entry); }
+                finally { isDraggingPin = false; InvalidateVisual(); }
             }
             return;
         }
@@ -589,11 +635,13 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         hoveredAction = null;
         hoveredNailSlotIndex = null;
         hoveredHandle = false;
+        hoveredToolbar = false;
         hoveredStylePill = false;
         hoveredCountPill = false;
         hoveredEdgePill = false;
         hoveredClearPill = false;
         hoveredEmptyButton = false;
+        ToolTip = null;
         EnsureLoop();
         InvalidateVisual();
     }
@@ -604,6 +652,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         ActionKind? prevAction = hoveredAction;
         int? prevNail = hoveredNailSlotIndex;
         bool prevHandle = hoveredHandle;
+        bool prevToolbar = hoveredToolbar;
         bool prevStyle = hoveredStylePill;
         bool prevCount = hoveredCountPill;
         bool prevEdge = hoveredEdgePill;
@@ -614,6 +663,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         hoveredAction = null;
         hoveredNailSlotIndex = null;
         hoveredHandle = handleRect.Contains(p);
+        hoveredToolbar = toolbarHoverRect.Contains(p);
         hoveredStylePill = stylePillRect.Contains(p);
         hoveredCountPill = countPillRect.Contains(p);
         hoveredEdgePill = edgePillRect.Contains(p);
@@ -624,14 +674,14 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         {
             var expanded = slot.CardRect;
             expanded.Inflate(18, 8);
-            if (expanded.Contains(p) || slot.NailRect.Contains(p))
+            if (expanded.Contains(p) || slot.ActionHits.Any(hit => hit.Rect.Contains(p)))
             {
                 hoveredSlotIndex = slot.Index;
                 if (slot.NailRect.Contains(p))
                 {
                     hoveredNailSlotIndex = slot.Index;
                 }
-                else
+                else if (hoverProgress[slot.Index] >= 0.8 && dropProgress >= 0.99 && !isRetracting)
                 {
                     foreach (var hit in slot.ActionHits)
                     {
@@ -657,20 +707,39 @@ internal sealed class DropGalleryCanvas : FrameworkElement
                 cardWobbleVels[newly] += (newly % 2 == 0 ? 3.2 : -3.2);
             EnsureLoop();
         }
+        if (prevHandle != hoveredHandle || prevToolbar != hoveredToolbar) EnsureLoop();
         if (prevSlot != hoveredSlotIndex || prevAction != hoveredAction || prevNail != hoveredNailSlotIndex
-            || prevHandle != hoveredHandle || prevStyle != hoveredStylePill || prevCount != hoveredCountPill
+            || prevHandle != hoveredHandle || prevToolbar != hoveredToolbar || prevStyle != hoveredStylePill || prevCount != hoveredCountPill
             || prevEdge != hoveredEdgePill || prevClear != hoveredClearPill || prevEmpty != hoveredEmptyButton)
+        {
+            ToolTip = hoveredStylePill ? (confirmClearUnpinned ? "取消" : $"切换样式 · 当前为{style}")
+                : hoveredCountPill ? "切换展示张数，也可以上下拖动绳结"
+                : hoveredEdgePill ? (edge == "right" ? "移到屏幕左侧" : "移到屏幕右侧")
+                : hoveredClearPill ? "清空未钉住的图片，保留已钉住的图片"
+                : hoveredHandle ? "上下拖动调整张数，单击收起"
+                : hoveredAction == ActionKind.Delete ? "从画廊和剪贴板历史中删除这张图片"
+                : hoveredSlotIndex != null && hoveredAction == null && hoveredNailSlotIndex == null
+                    ? "拖到桌面贴图，拖到应用投放。按住 Alt 拖动可直接贴图" : null;
             InvalidateVisual();
+        }
     }
 
     protected override void OnMouseLeftButtonDown(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonDown(e);
+        if (isRetracting || (justDeleted && e.ClickCount > 1)) return;
+        justDeleted = false;
         var p = e.GetPosition(this);
         UpdateHover(p);
 
         if (stylePillRect.Contains(p))
         {
+            if (confirmClearUnpinned)
+            {
+                ResetClearConfirm();
+                InvalidateVisual();
+                return;
+            }
             int idx = Array.IndexOf(DropGalleryCatalog.Styles, style);
             string next = DropGalleryCatalog.Styles[(idx + 1 + DropGalleryCatalog.Styles.Length) % DropGalleryCatalog.Styles.Length];
             OnSelectStyle?.Invoke(next);
@@ -695,6 +764,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         }
         if (clearPillRect.Contains(p) && entries.Count > 0)
         {
+            if (e.ClickCount > 1) return;
             if (confirmClearUnpinned)
             {
                 ResetClearConfirm();
@@ -735,7 +805,13 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             {
                 if (hit.Rect.Contains(p))
                 {
-                    PerformAction(hit.Kind, hit.Entry);
+                    if (hoveredSlotIndex != slot.Index || hoveredAction != hit.Kind) return;
+                    if (hit.Kind != ActionKind.Delete) PerformAction(hit.Kind, hit.Entry);
+                    else if (e.ClickCount == 1 && CaptureMouse())
+                    {
+                        pressedDeleteId = hit.Entry.Id;
+                        dragStartPoint = p;
+                    }
                     return;
                 }
             }
@@ -756,9 +832,40 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         }
     }
 
+    internal bool CancelImageDrag()
+    {
+        if (dragEntry == null) return isDraggingPin;
+        dragEntry = null;
+        isDraggingPin = false;
+        if (IsMouseCaptured) ReleaseMouseCapture();
+        InvalidateVisual();
+        return true;
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        pressedDeleteId = null;
+        if (isHandlePressed)
+        {
+            isHandlePressed = isDraggingHandle = false;
+            UpdateHover(e.GetPosition(this));
+            EnsureLoop();
+        }
+        if (dragEntry != null) CancelImageDrag();
+    }
+
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
+        if (pressedDeleteId is { } id)
+        {
+            UpdateHover(e.GetPosition(this));
+            ReleaseMouseCapture();
+            if (hoveredAction == ActionKind.Delete && slots.Any(s => s.Index == hoveredSlotIndex && s.Entry.Id == id))
+                DeleteImage(id);
+            return;
+        }
         if (isHandlePressed)
         {
             bool dragged = isDraggingHandle;
@@ -767,29 +874,65 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             if (IsMouseCaptured) ReleaseMouseCapture();
             InvalidateVisual();
             if (dragged)
+            {
                 OnCommitMaxItems?.Invoke(maxItems);
+                UpdateHover(e.GetPosition(this));
+                EnsureLoop();
+            }
             else
                 OnRetractRequest?.Invoke();
             return;
         }
         if (dragEntry == null) return;
         var entry = dragEntry;
-        bool wasDrag = isDraggingPin;
+        var cursor = Desktop.Cursor;
         dragEntry = null;
-        isDraggingPin = false;
         if (IsMouseCaptured) ReleaseMouseCapture();
-        InvalidateVisual();
-
-        if (wasDrag)
+        try
         {
-            try
-            {
-                var image = history.Image(entry);
-                OnPin?.Invoke(image, Desktop.Cursor);
-            }
-            catch (IOException) { }
+            if (isDraggingPin && !InsideGallery(cursor)) OnPin?.Invoke(history.Image(entry), cursor);
+        }
+        catch (IOException) { }
+        finally { isDraggingPin = false; InvalidateVisual(); }
+    }
+
+    internal bool InsideGallery(DrawingPoint cursor)
+    {
+        if (IsRetracting || !IsVisible) return true;
+        var local = PointFromScreen(new Point(cursor.X, cursor.Y));
+        return local.X >= 0 && local.X < ActualWidth && local.Y >= 0 && local.Y <= toolbarHoverRect.Bottom;
+    }
+
+    internal static (DragAction Action, bool PinIfRejected) DropDecision(
+        bool cancelled, bool insideGallery, bool alt, bool desktop) =>
+        cancelled || insideGallery ? (DragAction.Cancel, false) :
+        (alt || desktop ? DragAction.Cancel : DragAction.Drop, true);
+
+    internal static bool IsDesktopRoot(string name) => name is "Progman" or "WorkerW";
+
+    private static bool IsDesktopBackground(DrawingPoint cursor)
+    {
+        var root = GetAncestor(WindowFromPoint(cursor), 2); // GA_ROOT, not an Explorer folder's child list
+        var name = new StringBuilder(64);
+        if (root == IntPtr.Zero || GetClassName(root, name, name.Capacity) == 0 || !IsDesktopRoot(name.ToString()))
+            return false;
+        // Desktop shortcuts and folders share the desktop's list HWND.
+        try
+        {
+            var item = AutomationElement.FromPoint(new Point(cursor.X, cursor.Y));
+            var type = item?.Current.ControlType;
+            return type == null || type == ControlType.Pane || type == ControlType.List || type == ControlType.Window;
+        }
+        catch (Exception error) when (error is ElementNotAvailableException or InvalidOperationException or ExternalException)
+        {
+            return true;
         }
     }
+
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(DrawingPoint point);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr handle, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetClassName(IntPtr handle, StringBuilder name, int length);
 
     private void BeginNativeImageDrag(ClipboardEntry entry)
     {
@@ -798,40 +941,50 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             var image = history.Image(entry);
             string tempDir = Path.Combine(Path.GetTempPath(), "TapSnap-DragExports");
             Directory.CreateDirectory(tempDir);
-            string fileName = $"TapSnap_{entry.Date:yyyyMMdd_HHmmss}_{entry.Id.ToString("N")[..6]}.png";
+            string fileName = $"TapSnap_{entry.Date:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}.png";
             string tempPath = Path.Combine(tempDir, fileName);
-            Images.Save(image, tempPath);
+            history.ExportDragImage(entry, tempPath);
 
             var data = new DataObject();
             var dropList = new StringCollection { tempPath };
             data.SetFileDropList(dropList);
             data.SetData(DataFormats.Bitmap, image);
 
-            var effect = DragDrop.DoDragDrop(this, data, DragDropEffects.Copy);
-            if (effect != DragDropEffects.None)
+            // Cancel before Explorer's Drop can materialize a file on the desktop.
+            // Only an actual release outside the gallery allows fallback pinning.
+            DrawingPoint? releasedAt = null;
+            bool nativeDrop = false;
+            void BeforeDrop(object sender, QueryContinueDragEventArgs e)
             {
-                OnDraggedCopy?.Invoke();
-            }
-            else
-            {
+                if (!e.EscapePressed && e.KeyStates.HasFlag(DragDropKeyStates.LeftMouseButton)) return;
                 var cursor = Desktop.Cursor;
-                var owner = Window.GetWindow(this);
-                bool insideSelf = false;
-                if (owner != null)
-                {
-                    double scale = Math.Max(1.0, Desktop.ScaleForMonitor(Desktop.CursorMonitor));
-                    var rect = new DrawingRect(
-                        (int)Math.Round(owner.Left * scale),
-                        (int)Math.Round(owner.Top * scale),
-                        (int)Math.Round(owner.ActualWidth * scale),
-                        (int)Math.Round(owner.ActualHeight * scale));
-                    insideSelf = rect.Contains(cursor);
-                }
-                if (!insideSelf)
-                {
-                    OnPin?.Invoke(image, cursor);
-                }
+                bool cancelled = e.EscapePressed ||
+                    (e.KeyStates & (DragDropKeyStates.RightMouseButton | DragDropKeyStates.MiddleMouseButton)) != 0;
+                bool inside = InsideGallery(cursor);
+                bool alt = e.KeyStates.HasFlag(DragDropKeyStates.AltKey);
+                var decision = DropDecision(cancelled, inside, alt, !cancelled && !inside && !alt && IsDesktopBackground(cursor));
+                releasedAt = decision.PinIfRejected ? cursor : null;
+                nativeDrop = decision.Action == DragAction.Drop;
+                e.Action = decision.Action;
+                e.Handled = true;
             }
+            QueryContinueDrag += BeforeDrop;
+            DragDropEffects effect;
+            try { effect = DragDrop.DoDragDrop(this, data, DragDropEffects.Copy); }
+            finally
+            {
+                QueryContinueDrag -= BeforeDrop;
+                // Some targets open the file after returning from Drop.
+                _ = System.Threading.Tasks.Task.Delay(TimeSpan.FromSeconds(20)).ContinueWith(_ =>
+                {
+                    try { File.Delete(tempPath); }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                });
+            }
+            if (releasedAt is not { } pt) return;
+            if (nativeDrop && effect != DragDropEffects.None) OnDraggedCopy?.Invoke();
+            else OnPin?.Invoke(image, pt);
         }
         catch (IOException) { }
         catch (ExternalException) { }
@@ -864,6 +1017,9 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             var pinItem = new MenuItem { Header = targetEntry.Pinned ? "取消钉住此图" : "钉住此图（清空时保留）" };
             pinItem.Click += (_, _) => OnToggleEntryPin?.Invoke(targetEntry);
             menu.Items.Add(pinItem);
+            var deleteItem = new MenuItem { Header = "删除这张图片" };
+            deleteItem.Click += (_, _) => DeleteImage(targetEntry.Id);
+            menu.Items.Add(deleteItem);
             menu.Items.Add(new Separator());
         }
 
@@ -899,7 +1055,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
         if (entries.Count > 0)
         {
-            var clearItem = new MenuItem { Header = "清空其他（保留已钉住）" };
+            var clearItem = new MenuItem { Header = "清空所有未钉住的图片" };
             clearItem.Click += (_, _) => { ResetClearConfirm(); OnClearUnpinned?.Invoke(); };
             menu.Items.Add(clearItem);
         }
@@ -920,9 +1076,20 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         menu.IsOpen = true;
     }
 
+    internal void DeleteImage(Guid id)
+    {
+        var entry = history.Entries.FirstOrDefault(e => e.Id == id && e.ImagePath != null);
+        if (entry == null || (entry.Pinned && ConfirmDeletePinned?.Invoke() != true)) return;
+        ResetClearConfirm();
+        justDeleted = true;
+        hoveredSlotIndex = hoveredNailSlotIndex = null;
+        hoveredAction = null;
+        Array.Clear(hoverProgress);
+        history.Remove(id);
+    }
+
     private void PerformAction(ActionKind kind, ClipboardEntry entry)
     {
-        if (kind == ActionKind.TogglePin) { OnToggleEntryPin?.Invoke(entry); return; }
         if (kind == ActionKind.Copy) { OnCopy?.Invoke(entry); return; }
         BitmapSource image;
         try { image = history.Image(entry); }
@@ -943,7 +1110,10 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         if (dropProgress <= 0.005 || ActualWidth <= 0 || ActualHeight <= 0) return;
 
         double dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
-        visibleCapacity = DropGalleryCatalog.ResolveMaxItems(maxItems);
+        // 高度不足时滚动查看剩余图片，末张卡片不能盖住绳结和工具栏。
+        int fitting = Math.Max(1, (int)((ActualHeight - 28 - 18 - 90) / 54));
+        visibleCapacity = Math.Min(maxItems, fitting);
+        scrollOffset = Math.Min(scrollOffset, Math.Max(0, entries.Count - visibleCapacity));
 
         var visibleSlice = entries.Skip(scrollOffset).Take(visibleCapacity).ToList();
         int count = isDraggingHandle ? Math.Max(visibleCapacity, visibleSlice.Count) : Math.Max(1, visibleSlice.Count);
@@ -1015,7 +1185,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
                 double cardW = baseCardW * scale;
                 double cardH = baseCardH * scale;
                 var cardRect = new Rect(centerX - cardW / 2, cardY - cardH / 2, cardW, cardH);
-                var nailRect = new Rect(cardRect.Right - 24, cardRect.Top + 2, 22, 22);
+                var nailRect = new Rect(cardRect.Right - 24, cardRect.Top + 2, 22, Math.Min(22, cardH - 27));
 
                 var actionHits = hover > 0.25 ? ComputeActionHits(entry, cardRect, ActualWidth) : [];
                 var geom = new SlotGeometry(idx, entry, cardRect, nailRect, new Point(centerX, cardY), rotation, scale, actionHits);
@@ -1025,7 +1195,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             }
         }
 
-        // 4. 底部尾扣 / 绳结 & 控制胶囊
+        // 4. 底部尾扣 / 绳结与画廊工具栏
         DrawBottomHandleAndControls(dc, cx, currentLength, dpi);
 
         // 5. 拖出贴图预览
@@ -1180,8 +1350,11 @@ internal sealed class DropGalleryCanvas : FrameworkElement
     {
         BitmapSource thumb;
         try { thumb = history.Thumbnail(geom.Entry, 280); }
-        catch (IOException) { return; }
-        catch (NotSupportedException) { return; }
+        catch (Exception error) when (error is IOException or NotSupportedException)
+        {
+            geom.ActionHits.Clear();
+            return;
+        }
 
         dc.PushOpacity(alpha);
         dc.PushTransform(new TranslateTransform(geom.Center.X, geom.Center.Y));
@@ -1340,7 +1513,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
     private static List<ActionHit> ComputeActionHits(ClipboardEntry entry, Rect cardRect, double canvasWidth)
     {
-        var kinds = new[] { ActionKind.TogglePin, ActionKind.Copy, ActionKind.Pin, ActionKind.Edit, ActionKind.Ocr };
+        var kinds = new[] { ActionKind.Copy, ActionKind.Pin, ActionKind.Edit, ActionKind.Ocr, ActionKind.Delete };
         const double itemW = 31;
         const double gap = 3;
         double totalW = kinds.Length * itemW + (kinds.Length - 1) * gap;
@@ -1373,24 +1546,24 @@ internal sealed class DropGalleryCanvas : FrameworkElement
         foreach (var hit in geom.ActionHits)
         {
             bool hot = hoveredSlotIndex == geom.Index && hoveredAction == hit.Kind;
-            bool pinnedBtn = hit.Kind == ActionKind.TogglePin && hit.Entry.Pinned;
-            if (hot || pinnedBtn)
+            bool delete = hit.Kind == ActionKind.Delete;
+            if (hot)
             {
-                Brush fill = hit.Kind == ActionKind.TogglePin
-                    ? new SolidColorBrush(Color.FromArgb((byte)(hot ? 245 : 200), 245, 158, 11))
+                Brush fill = delete
+                    ? new SolidColorBrush(Color.FromRgb(196, 47, 57))
                     : new SolidColorBrush(Color.FromArgb(225, 107, 128, 255));
                 dc.DrawRoundedRectangle(fill, null, hit.Rect, 6, 6);
             }
 
             string title = hit.Kind switch
             {
-                ActionKind.TogglePin => hit.Entry.Pinned ? "已钉" : "钉住",
                 ActionKind.Copy => "复制",
                 ActionKind.Pin => "贴图",
                 ActionKind.Edit => "编辑",
-                _ => "取字"
+                ActionKind.Ocr => "取字",
+                _ => "删除"
             };
-            var ft = MakeText(title, sansTypeface, 10.2, Brushes.White, dpi);
+            var ft = MakeText(title, sansTypeface, 10.2, delete && !hot ? new SolidColorBrush(Color.FromRgb(255, 157, 153)) : Brushes.White, dpi);
             dc.DrawText(ft, new Point(hit.Rect.X + (hit.Rect.Width - ft.Width) / 2, hit.Rect.Y + (hit.Rect.Height - ft.Height) / 2));
         }
         dc.Pop();
@@ -1398,7 +1571,7 @@ internal sealed class DropGalleryCanvas : FrameworkElement
 
     private void DrawEmptyCard(DrawingContext dc, double cx, double currentLength, double dpi)
     {
-        double y = Math.Min(currentLength - 68, 86);
+        double y = Math.Min(currentLength - 122, 36);
         if (y <= 20) return;
         var rect = new Rect(cx - 78, y, 156, 106);
         dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(84, 0, 0, 0)), null, new Rect(rect.X + 2, rect.Y + 4, rect.Width, rect.Height), 11, 11);
@@ -1478,83 +1651,87 @@ internal sealed class DropGalleryCanvas : FrameworkElement
             }
         }
 
-        if (isDraggingHandle)
+        stylePillRect = countPillRect = edgePillRect = clearPillRect = Rect.Empty;
+        double width = isDraggingHandle ? 126 : 176;
+        var tray = new Rect(cx - width / 2, Math.Min(ActualHeight - 54, bottomY + 33), width, 44);
+        // Fully transparent pixels in a layered window pass mouse events through to the desktop.
+        double top = Math.Min(handleRect.Bottom, tray.Top);
+        toolbarHoverRect = new Rect(tray.X, top, width, tray.Bottom - top);
+        var hitSurface = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0));
+        dc.DrawRectangle(hitSurface, null, handleRect);
+        dc.DrawRectangle(hitSurface, null, toolbarHoverRect);
+        if (toolbarOpacity <= 0) return;
+        dc.PushOpacity(toolbarOpacity);
+        var ink = new SolidColorBrush(isDark ? Color.FromRgb(240, 242, 246) : Color.FromRgb(45, 49, 58));
+        var accent = new SolidColorBrush(isDark ? Color.FromRgb(184, 199, 255) : Color.FromRgb(61, 84, 199));
+        var danger = new SolidColorBrush(isDark ? Color.FromRgb(255, 157, 153) : Color.FromRgb(187, 39, 47));
+        dc.DrawRoundedRectangle(new SolidColorBrush(Color.FromArgb(38, 0, 0, 0)), null,
+            new Rect(tray.X - 1, tray.Y + 2, width + 2, 46), 16, 16);
+        dc.DrawRoundedRectangle(new SolidColorBrush(isDark ? Color.FromArgb(248, 34, 36, 42) : Color.FromArgb(248, 253, 253, 255)),
+            new Pen(new SolidColorBrush(isDark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(35, 0, 0, 0)), 1), tray, 15, 15);
+
+        Rect Button(double x, double w, bool hot, Brush? tint = null)
         {
-            var badgeFt = MakeText($"↕ 最多展示 {maxItems} 张", sansTypeface, 10.5, Brushes.White, dpi);
-            double bw = badgeFt.Width + 18;
-            double bx = Math.Clamp(cx - bw / 2, 8, Math.Max(8, ActualWidth - bw - 8));
-            double by = Math.Min(ActualHeight - 28, bottomY + 30);
-            DrawMiniPill(dc, new Rect(bx, by, bw, 22), badgeFt, hot: true, danger: false);
-            stylePillRect = Rect.Empty;
-            countPillRect = Rect.Empty;
-            edgePillRect = Rect.Empty;
-            clearPillRect = Rect.Empty;
-            return;
+            var rect = new Rect(tray.X + x, tray.Y + 6, w, 32);
+            if (hot || tint != null)
+            {
+                dc.PushOpacity(hot ? 0.17 : 0.10);
+                dc.DrawRoundedRectangle(tint ?? ink, null, rect, 9, 9);
+                dc.Pop();
+            }
+            return rect;
+        }
+        void Label(string text, Rect rect, Brush color)
+        {
+            var ft = MakeText(text, sansTypeface, 12, color, dpi);
+            dc.DrawText(ft, new Point(rect.X + (rect.Width - ft.Width) / 2, rect.Y + (rect.Height - ft.Height) / 2));
+        }
+        void Icon(Geometry geometry, Rect rect, Brush color)
+        {
+            dc.PushTransform(new TranslateTransform(rect.X + rect.Width / 2 - 10, rect.Y + 6));
+            var pen = new Pen(color, 1.6) { StartLineCap = PenLineCap.Round, EndLineCap = PenLineCap.Round, LineJoin = PenLineJoin.Round };
+            dc.DrawGeometry(null, pen, geometry);
+            dc.Pop();
         }
 
-        double ctrlAlpha = Math.Clamp((dropProgress - 0.5) * 2.0, 0, 1);
-        if (ctrlAlpha > 0.02)
+        if (isDraggingHandle)
         {
-            dc.PushOpacity(ctrlAlpha);
-            double y1 = Math.Min(ActualHeight - 54, bottomY + 29);
-            double y2 = Math.Min(ActualHeight - 28, y1 + 26);
-
-            var styleFt = MakeText(style, sansTypeface, 10, Brushes.White, dpi);
-            var countFt = MakeText($"↕ {maxItems}张", sansTypeface, 10, Brushes.White, dpi);
-            double sw = styleFt.Width + 16;
-            double cw = countFt.Width + 14;
-            double row1W = sw + cw + 6;
-            double row1X = Math.Clamp(cx - row1W / 2, 8, Math.Max(8, ActualWidth - row1W - 8));
-
-            stylePillRect = new Rect(row1X, y1, sw, 22);
-            countPillRect = new Rect(row1X + sw + 6, y1, cw, 22);
-
-            DrawMiniPill(dc, stylePillRect, styleFt, hoveredStylePill, danger: false);
-            DrawMiniPill(dc, countPillRect, countFt, hoveredCountPill, danger: false);
-
-            var edgeFt = MakeText(edge == "right" ? "⇄ 左侧" : "⇄ 右侧", sansTypeface, 10, Brushes.White, dpi);
-            double ew = edgeFt.Width + 14;
-
-            if (entries.Count > 0)
-            {
-                var clearFt = MakeText(confirmClearUnpinned ? "确认清空?" : "清空其他", sansTypeface, 10, Brushes.White, dpi);
-                double clw = clearFt.Width + 14;
-                double row2W = ew + clw + 6;
-                double row2X = Math.Clamp(cx - row2W / 2, 8, Math.Max(8, ActualWidth - row2W - 8));
-                edgePillRect = new Rect(row2X, y2, ew, 22);
-                clearPillRect = new Rect(row2X + ew + 6, y2, clw, 22);
-                DrawMiniPill(dc, edgePillRect, edgeFt, hoveredEdgePill, danger: false);
-                DrawMiniPill(dc, clearPillRect, clearFt, hoveredClearPill, danger: confirmClearUnpinned);
-            }
-            else
-            {
-                double row2X = Math.Clamp(cx - ew / 2, 8, Math.Max(8, ActualWidth - ew - 8));
-                edgePillRect = new Rect(row2X, y2, ew, 22);
-                clearPillRect = Rect.Empty;
-                DrawMiniPill(dc, edgePillRect, edgeFt, hoveredEdgePill, danger: false);
-            }
-            dc.Pop();
+            Label($"最多展示 {maxItems} 张", tray, accent);
+        }
+        else if (confirmClearUnpinned)
+        {
+            stylePillRect = Button(6, 48, hoveredStylePill);
+            clearPillRect = Button(58, 112, hoveredClearPill, danger);
+            Label("取消", stylePillRect, ink);
+            Label("清空未钉住的图片", clearPillRect, danger);
         }
         else
         {
-            stylePillRect = Rect.Empty;
-            countPillRect = Rect.Empty;
-            edgePillRect = Rect.Empty;
-            clearPillRect = Rect.Empty;
+            stylePillRect = Button(6, 34, hoveredStylePill);
+            countPillRect = Button(42, 52, hoveredCountPill, accent);
+            edgePillRect = Button(96, 34, hoveredEdgePill);
+            Icon(PaletteIcon, stylePillRect, ink);
+            Label($"{maxItems} 张", countPillRect, accent);
+            Icon(edge == "right" ? LeftEdgeIcon : RightEdgeIcon, edgePillRect, ink);
+            dc.PushOpacity(0.16);
+            dc.DrawRectangle(ink, null, new Rect(tray.X + 133, tray.Y + 13, 1, 18));
+            dc.Pop();
+            var clear = Button(136, 34, hoveredClearPill, hoveredClearPill ? danger : null);
+            if (entries.Count > 0) clearPillRect = clear;
+            dc.PushOpacity(entries.Count > 0 ? 1 : 0.28);
+            Icon(TrashIcon, clear, hoveredClearPill ? danger : ink);
+            dc.Pop();
         }
+        dc.Pop();
+        if (toolbarOpacity < 1 || !ShowToolbar || dropProgress < 0.99)
+            stylePillRect = countPillRect = edgePillRect = clearPillRect = Rect.Empty;
     }
 
-    private static void DrawMiniPill(DrawingContext dc, Rect rect, FormattedText text, bool hot, bool danger = false)
-    {
-        Brush bg = danger
-            ? new SolidColorBrush(Color.FromArgb(240, 220, 38, 38))
-            : new SolidColorBrush(hot ? Color.FromArgb(228, 56, 60, 72) : Color.FromArgb(214, 24, 26, 32));
-        Brush border = danger
-            ? new SolidColorBrush(Color.FromArgb(165, 255, 140, 140))
-            : new SolidColorBrush(Color.FromArgb((byte)(hot ? 96 : 44), 255, 255, 255));
-        dc.DrawRoundedRectangle(bg, new Pen(border, 0.8), rect, 11, 11);
-        dc.DrawText(text, new Point(rect.X + (rect.Width - text.Width) / 2, rect.Y + (rect.Height - text.Height) / 2));
-    }
+    private static readonly Geometry PaletteIcon = Geometry.Parse(
+        "M10,2 A8,8 0 0 0 10,18 C14,18 10,13 14,13 H16 C20,13 18,2 10,2 Z M6,10 h0.5 M8,6.5 h0.5 M12.5,6.5 h0.5 M15,10 h0.5");
+    private static readonly Geometry LeftEdgeIcon = Geometry.Parse("M3,3 V17 M17,10 H7 M12,5 L7,10 L12,15");
+    private static readonly Geometry RightEdgeIcon = Geometry.Parse("M17,3 V17 M3,10 H13 M8,5 L13,10 L8,15");
+    private static readonly Geometry TrashIcon = Geometry.Parse("M3,5 H17 M7,5 V3 H13 V5 M5,5 L6,17 H14 L15,5 M8.5,8 V14 M11.5,8 V14");
 
     private static void DrawDragGhost(DrawingContext dc, BitmapSource image, Point point)
     {

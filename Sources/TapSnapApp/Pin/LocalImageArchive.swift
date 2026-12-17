@@ -22,6 +22,10 @@ final class LocalImageArchive<Manifest: Codable> {
         return try? ImageCodec.decode(data)
     }
 
+    func copyImage(_ id: UUID, to destination: URL) throws {
+        try FileManager.default.copyItem(at: imageURL(id), to: destination)
+    }
+
     func save(_ manifest: Manifest, images: [UUID: CGImage]) {
         lock.lock()
         pending = (manifest, images)

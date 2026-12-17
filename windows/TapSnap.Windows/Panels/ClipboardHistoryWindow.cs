@@ -71,6 +71,9 @@ internal sealed class ClipboardHistory : IDisposable
 
     public BitmapSource Image(ClipboardEntry entry) => Images.Read(Path.Combine(folder, entry.ImagePath!));
 
+    public void ExportDragImage(ClipboardEntry entry, string destination) =>
+        File.Copy(Path.Combine(folder, entry.ImagePath!), destination);
+
     public BitmapSource Thumbnail(ClipboardEntry entry, int decodeWidth = 220)
     {
         if (thumbnailCache.TryGetValue(entry.Id, out var cached)) return cached;

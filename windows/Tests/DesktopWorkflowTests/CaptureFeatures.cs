@@ -25,6 +25,7 @@ internal static partial class Program
                 CheckScrollStitcherDisambiguation();
                 CheckBottomMarginCrop();
                 CheckDetachedCropReleasesSource();
+                CheckGalleryDrop();
                 await CheckInPlaceEditor();
                 await CheckPinActions();
                 if (!FindMonitorSeam(640, 320).IsEmpty)
@@ -41,6 +42,40 @@ internal static partial class Program
             }
         };
         return app.Run();
+    }
+
+    private static void CheckGalleryDrop()
+    {
+        Require(DropGalleryCanvas.IsDesktopRoot("Progman") && DropGalleryCanvas.IsDesktopRoot("WorkerW") &&
+                !DropGalleryCanvas.IsDesktopRoot("CabinetWClass") && !DropGalleryCanvas.IsDesktopRoot("SHELLDLL_DefView"),
+                "Explorer folders must not be treated as the desktop.");
+        var pin = (DragAction.Cancel, true);
+        Require(DropGalleryCanvas.DropDecision(false, false, false, true) == pin &&
+                DropGalleryCanvas.DropDecision(false, false, true, false) == pin,
+                "Desktop and Alt must cancel the OLE file drop before pinning.");
+        Require(DropGalleryCanvas.DropDecision(false, false, false, false) == (DragAction.Drop, true),
+                "Applications must get the first chance to receive the drag before pin fallback.");
+        Require(DropGalleryCanvas.DropDecision(true, false, false, true) == (DragAction.Cancel, false) &&
+                DropGalleryCanvas.DropDecision(false, true, true, false) == (DragAction.Cancel, false),
+                "Escape and returning to the gallery must not create a file or pin.");
+        using var history = new ClipboardHistory();
+        var pins = new List<DrawingRect?>();
+        var gallery = new DropGalleryWindow(history, new Settings(), _ => { }, (_, region) => pins.Add(region),
+            _ => { }, () => { }, () => { }, _ => { });
+        try
+        {
+            var canvas = (DropGalleryCanvas)gallery.Content;
+            var image = BitmapSource.Create(80, 80, 96, 96, PixelFormats.Bgra32, null, new byte[80 * 80 * 4], 320);
+            canvas.OnDraggedCopy!();
+            Require(!gallery.IsRetracting && pins.Count == 0, "An accepted transfer must keep the gallery open without pinning.");
+            var point = Desktop.Cursor;
+            canvas.OnPin!(image, point);
+            canvas.OnPin!(image, point);
+            Require(!gallery.IsRetracting && pins.Count == 2 && pins.All(frame => frame?.Contains(point) == true),
+                "Consecutive drag pins should stay near the drop point and leave the gallery open.");
+        }
+        finally { gallery.Close(); }
+        Console.WriteLine("PASS gallery desktop, application, Alt and cancelled drops.");
     }
 
     private static async Task CheckInPlaceEditor()

@@ -85,10 +85,54 @@ internal static partial class Program
         Require(history.Entries.Any(e => e.Id == textEntry.Id && e.Pinned), "Clear(keepPinned: true) must keep pinned entries.");
         history.TogglePin(textEntry.Id);
 
+        async Task<Guid> AddGalleryImage()
+        {
+            var before = history.Entries.Select(e => e.Id).ToHashSet();
+            Images.Copy(BitmapSource.Create(24, 24, 96, 96, PixelFormats.Bgra32, null, new byte[24 * 24 * 4], 96));
+            await Until(() => history.Entries.Any(e => e.ImagePath != null && !before.Contains(e.Id)), "gallery image");
+            return history.Entries.Single(e => e.ImagePath != null && !before.Contains(e.Id)).Id;
+        }
+        var first = await AddGalleryImage();
+        var second = await AddGalleryImage();
+        var cursor = Desktop.Cursor;
+        var screen = Desktop.CursorMonitor;
+        SetCursorPos(screen.Left + screen.Width / 2, screen.Top + screen.Height / 2);
         shortcuts["gallery"].Action();
         var gallery = Application.Current.Windows.OfType<DropGalleryWindow>().Single();
-        gallery.UpdateLayout();
-        gallery.Close();
+        try
+        {
+            var canvas = (DropGalleryCanvas)gallery.Content;
+            Rect Bounds(string name) => (Rect)typeof(DropGalleryCanvas).GetField(name, Private)!.GetValue(canvas)!;
+            await Until(() => Bounds("handleRect").Width > 0 && !(bool)typeof(DropGalleryCanvas).GetField("loopRunning", Private)!.GetValue(canvas)!, "gallery settling");
+            Require(Bounds("stylePillRect").IsEmpty, "Hidden gallery toolbar must not accept clicks.");
+            var tray = Bounds("toolbarHoverRect");
+            var center = canvas.PointToScreen(new Point(tray.Left + 20, tray.Bottom - 20));
+            var below = canvas.PointToScreen(new Point(tray.Left + 20, tray.Bottom + 5));
+            Require(canvas.InsideGallery(new System.Drawing.Point((int)center.X, (int)center.Y)) &&
+                !canvas.InsideGallery(new System.Drawing.Point((int)below.X, (int)below.Y)),
+                "An unused part of the window below the toolbar must allow pinning.");
+            SetCursorPos((int)center.X, (int)center.Y);
+            await Until(() => !Bounds("stylePillRect").IsEmpty, "hovering the transparent toolbar area");
+            SetCursorPos(screen.Left + screen.Width / 2, screen.Top + screen.Height / 2);
+            await Until(() => Bounds("stylePillRect").IsEmpty, "leaving the toolbar");
+
+            int confirmations = 0;
+            canvas.ConfirmDeletePinned = () => ++confirmations == 2;
+            history.TogglePin(first);
+            canvas.DeleteImage(first);
+            Require(confirmations == 1 && history.Entries.Any(e => e.Id == first && e.Pinned), "A cancelled pinned delete must preserve the image.");
+            canvas.DeleteImage(second);
+            Require(confirmations == 1 && !history.Entries.Any(e => e.Id == second) && history.Entries.Any(e => e.Id == first),
+                "A single delete must only remove the requested unpinned image.");
+            canvas.DeleteImage(first);
+            Require(confirmations == 2 && !history.Entries.Any(e => e.Id == first) && history.Entries.Any(e => e.Id == textEntry.Id) &&
+                !gallery.IsRetracting, "Confirmed deletion must keep the gallery open and preserve unrelated history.");
+        }
+        finally
+        {
+            gallery.Close();
+            SetCursorPos(cursor.X, cursor.Y);
+        }
         Console.WriteLine("PASS one-click history segments, pinning, clear-protection, and side drop gallery lifecycle.");
     }
 
