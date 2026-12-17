@@ -9,7 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Publish this version from main after both builds pass (e.g. v0.2.8). Leave blank for CI."
+        description: "Publish this version from main after both builds pass (e.g. v0.2.8)."
+        type: string
+        required: false
+        default: ''
+      package_tag:
+        description: "Build installers from main without publishing (e.g. v0.3.7). Leave both fields blank for CI."
         type: string
         required: false
         default: ''
@@ -18,8 +23,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
-  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.release_tag }}
+  group: ${{ github.workflow }}-${{ inputs.package_tag && format('package/{0}', inputs.package_tag) || inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && !inputs.release_tag && !inputs.package_tag }}
 
 jobs:
   version:
@@ -40,6 +45,7 @@ jobs:
         id: version
         env:
           REQUESTED_TAG: ${{ inputs.release_tag }}
+          PACKAGE_TAG: ${{ inputs.package_tag }}
         shell: bash
         run: |
           set -euo pipefail
@@ -50,6 +56,13 @@ jobs:
           is_release=false
           dev_preview=false
           release_tag=""
+          if [[ -n "$PACKAGE_TAG" ]]; then
+            if [[ -n "$REQUESTED_TAG" ]]; then
+              echo "::error::Set only one of package_tag and release_tag."
+              exit 1
+            fi
+            REQUESTED_TAG="$PACKAGE_TAG"
+          fi
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && -n "$REQUESTED_TAG" ]]; then
             if [[ "$GITHUB_REF" != refs/heads/main ]]; then
               echo "::error::Dispatch a release from the main branch."
@@ -180,7 +193,7 @@ jobs:
           codesign --verify --deep --strict "$payload"
           cmp "$payload/Contents/MacOS/TapSnap" dist/TapSnap.app/Contents/MacOS/TapSnap
       - name: Generate the signed Sparkle update feed
-        if: needs.version.outputs.publish_appcast == 'true'
+        if: needs.version.outputs.publish_appcast == 'true' && !inputs.package_tag
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.version.outputs.release_tag }}
@@ -423,7 +436,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    if: needs.version.outputs.is_release == 'true'
+    if: needs.version.outputs.is_release == 'true' && !inputs.package_tag
     needs: [version, macos, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
