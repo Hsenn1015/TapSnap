@@ -23,59 +23,67 @@ internal sealed class TableGrid(int[] rows, int[] columns)
     {
         if (width <= 32 || height <= 32 || gray.Length != (long)width * height)
             return null;
-        int[] histogram = new int[256];
-        foreach (byte value in gray) histogram[value]++;
-        int threshold = Otsu(histogram, gray.Length);
-        bool inverted = histogram.Take(threshold + 1).Sum() > gray.Length / 2;
-        int[] rows = Lines(gray, width, height, threshold, inverted, horizontal: true);
-        int[] columns = Lines(gray, width, height, threshold, inverted, horizontal: false);
-        return rows.Length >= 2 && columns.Length >= 2 ? new TableGrid(rows, columns) : null;
+        var horizontal = Lines(gray, height, width, width, 1);
+        if (horizontal.Count < 2) return null;
+        var vertical = Lines(gray, width, height, 1, width);
+        if (vertical.Count < 2) return null;
+
+        // Only keep mutually supported rules from one grid. Unframed internal dividers
+        // must not turn the middle of a table into a smaller, apparently complete grid.
+        horizontal.RemoveAll(h => vertical.Count(h.Crosses) < 2);
+        vertical.RemoveAll(v => horizontal.Count(v.Crosses) < 2);
+        if (horizontal.Count < 2 || vertical.Count < 2 ||
+            !Framed(horizontal, vertical) || !Framed(vertical, horizontal) ||
+            horizontal.Sum(h => (long)vertical.Count(h.Crosses)) * 4 < 3L * horizontal.Count * vertical.Count)
+            return null;
+        return new TableGrid(horizontal.Select(h => h.Position).ToArray(), vertical.Select(v => v.Position).ToArray());
     }
 
-    private static int[] Lines(ReadOnlySpan<byte> pixels, int width, int height, int threshold, bool inverted,
-        bool horizontal)
+    private static bool Framed(List<Stroke> rules, List<Stroke> edges) =>
+        rules.Any(rule => Math.Abs(rule.Start - edges[0].Position) <= MaxStroke) &&
+        rules.Any(rule => Math.Abs(rule.End - edges[^1].Position) <= MaxStroke);
+
+    private const int MaxStroke = 10;
+    private readonly record struct Stroke(int Position, int Start, int End)
     {
-        int outer = horizontal ? height : width;
-        int inner = horizontal ? width : height;
-        int minRun = (int)(inner * .4);
-        var lines = new List<int>();
-        for (int position = 0; position < outer; position++)
+        private bool Covers(int value) => Start - MaxStroke <= value && value <= End + MaxStroke;
+        internal bool Crosses(Stroke other) => Covers(other.Position) && other.Covers(Position);
+    }
+
+    private static List<Stroke> Lines(ReadOnlySpan<byte> pixels, int count, int length, int across, int along)
+    {
+        int required = Math.Min((int)(length * .4), 72);
+        int radius = Math.Min(MaxStroke, count / 8);
+        var lines = new List<Stroke>();
+        for (int pos = 0; pos < count; pos++)
         {
-            if (lines.Count > 0 && position - lines[^1] <= 3) continue;
-            int run = 0;
-            for (int step = 0; step < inner; step++)
+            // Compare both sides of the leading edge. At the crop edge sample twice inward.
+            int here = pos * across;
+            int before = (pos == 0 ? radius : pos - 1) * across;
+            int after = pos == 0 ? radius + 1 : pos + radius;
+            after = (after < count ? after : pos - radius - 1) * across;
+            int start = 0, end = -radius - 2, votes = 0;
+            var best = new Stroke(pos, 0, -1);
+            for (int i = 0; i < length; i++)
             {
-                int index = horizontal ? position * width + step : step * width + position;
-                bool ink = inverted ? pixels[index] > threshold : pixels[index] <= threshold;
-                run = ink ? run + 1 : 0;
-                if (run >= minRun)
-                {
-                    lines.Add(position);
-                    break;
-                }
+                int offset = i * along;
+                int value = pixels[here + offset];
+                int a = value - pixels[before + offset];
+                if (Math.Abs(a) < 8) continue;
+                int b = value - pixels[after + offset];
+                if (a < 0 ? b > -8 : b < 8) continue;
+                // Intersections leave short gaps. Require consistent contrast along the rule.
+                if (i - end > radius + 1) { start = i; votes = 0; }
+                end = i;
+                votes += Math.Sign(a);
+                int span = end - start + 1;
+                if (span >= required && span > best.End - best.Start + 1 && Math.Abs(votes) * 3 >= span * 2)
+                    best = new Stroke(pos, start, end);
             }
+            if (best.End < 0) continue;
+            lines.Add(best);
+            pos += 3;
         }
-        return lines.ToArray();
-    }
-
-    private static int Otsu(IReadOnlyList<int> histogram, int count)
-    {
-        double sum = 0;
-        for (int gray = 0; gray < histogram.Count; gray++) sum += (double)gray * histogram[gray];
-        double backgroundSum = 0;
-        int backgroundCount = 0, threshold = 128;
-        double best = -1;
-        for (int gray = 0; gray < histogram.Count; gray++)
-        {
-            backgroundCount += histogram[gray];
-            if (backgroundCount == 0) continue;
-            int foregroundCount = count - backgroundCount;
-            if (foregroundCount == 0) break;
-            backgroundSum += (double)gray * histogram[gray];
-            double delta = backgroundSum / backgroundCount - (sum - backgroundSum) / foregroundCount;
-            double variance = (double)backgroundCount * foregroundCount * delta * delta;
-            if (variance > best) { best = variance; threshold = gray; }
-        }
-        return threshold;
+        return lines;
     }
 }

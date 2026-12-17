@@ -34,6 +34,7 @@ internal sealed class OcrTextDocument
 
     private OcrTextDocument(RecognizedLine[][] rows)
     {
+        PhysicalRows = rows;
         OriginalLines = rows.SelectMany(row => row).ToArray();
         LineRows = OriginalLines.Select(line => new OcrReviewRow([line], line.Text)).ToArray();
         var formatted = IsLabelList(OriginalLines) ? LineRows : FieldOrCodeRows(rows);
@@ -41,6 +42,7 @@ internal sealed class OcrTextDocument
         Paragraphs = formatted ?? Read(rows).Select(lines => new OcrReviewRow(lines)).ToArray();
     }
 
+    internal RecognizedLine[][] PhysicalRows { get; }
     public RecognizedLine[] OriginalLines { get; }
     public OcrReviewRow[] LineRows { get; }
     public OcrReviewRow[] Paragraphs { get; }

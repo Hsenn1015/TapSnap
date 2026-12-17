@@ -96,6 +96,88 @@ var literal = OcrTextDocument.From([OcrLine("| 名称 | 值 |", 10, 10, 130),
 Require(OcrMarkdown.Source(literal, () => throw new InvalidOperationException()) ==
     "| 名称 | 值 |\n| --- | --- |\n| A | B |", "截图已有 Markdown 表格时保留原语法");
 
+var splitCells = OcrTextDocument.From([
+    new RecognizedLine("商品名称  单价", new RectangleF(8, 40, 140, 16), [
+        new("商品", new RectangleF(8, 40, 32, 16)), new("名称", new RectangleF(40, 40, 32, 16)),
+        new("单", new RectangleF(116, 40, 16, 16)), new("价", new RectangleF(132, 40, 16, 16))]),
+    new RecognizedLine("A  B|C", new RectangleF(8, 72, 70, 16), [
+        new("A", new RectangleF(8, 72, 8, 16)), new("B|C", new RectangleF(35, 72, 24, 16))]),
+    new RecognizedLine("12.50", new RectangleF(120, 72, 40, 16), [
+        new("12", new RectangleF(120, 72, 16, 16)), new("50", new RectangleF(144, 72, 16, 16))])
+]);
+var splitTable = OcrTable.Read(ruledGrid, splitCells.OriginalLines);
+Require(splitTable.Cells[1][0] == "A  B|C" && OcrMarkdown.Source(splitCells, () => splitTable) ==
+    "| 商品名称 | 单价 |\n| --- | --- |\n| A  B\\|C | 12.50 |", "Markdown 按网格拆分跨列文字，保留同格原有中文、空格、竖线和小数点");
+var refund = new RecognizedLine("退款  -12.50", new RectangleF(8, 72, 158, 16), [
+    new("退款", new RectangleF(8, 72, 32, 16)), new("12", new RectangleF(120, 72, 16, 16)),
+    new("50", new RectangleF(144, 72, 16, 16))]);
+Require(OcrTable.Read(ruledGrid, [refund]).Cells[1].SequenceEqual(new[] { "退款", "-12.50" }) &&
+    OcrTable.Read(ruledGrid, [refund with { Text = "退款  -12.49" }]).HasPartialLine,
+    "跨列分割保留没有独立词框的负号，词框与原文不一致时不强制转换表格");
+
+var borderless = OcrTextDocument.From([
+    OcrLine("项目进度", 25, 15, 90),
+    OcrLine("项目", 25, 52, 38), OcrLine("状态", 205, 52, 38), OcrLine("备注", 400, 52, 38),
+    OcrLine("可用", 400, 81, 38), OcrLine("TapSnap", 25, 81, 64),
+    OcrLine("录屏", 26, 109, 38), OcrLine("完成", 204, 110, 38), OcrLine("已验证", 401, 109, 50),
+    OcrLine("截图", 25, 138, 38), OcrLine("处理中", 206, 138, 50),
+    OcrLine("以上为示例。", 25, 178, 100)
+]);
+Require(OcrMarkdown.Source(borderless) == "项目进度\n\n| 项目 | 状态 | 备注 |\n| --- | --- | --- |\n" +
+    "| TapSnap |  | 可用 |\n| 录屏 | 完成 | 已验证 |\n| 截图 | 处理中 |  |\n\n以上为示例。",
+    "Markdown 无框表按列对齐，空格不挤占后列且保留上下文");
+
+var totals = new[] {
+    OcrLine("Month", 30, 20, 47), OcrLine("Total", 290, 20, 40),
+    OcrLine("February", 30, 48, 65), OcrLine("12,000", 280, 48, 50),
+    OcrLine("March", 30, 76, 50), OcrLine("458", 304, 76, 26)
+};
+var totalsMarkdown = "| Month | Total |\n| --- | --- |\n| February | 12,000 |\n| March | 458 |";
+Require(OcrMarkdown.Source(OcrTextDocument.From(totals)) == totalsMarkdown, "Markdown 无框表恢复右对齐的数值列");
+var withGap = OcrTextDocument.From([.. totals, OcrLine("April", 30, 104, 40),
+    OcrLine("May", 30, 132, 35), OcrLine("17", 314, 132, 16)]);
+Require(OcrMarkdown.Source(withGap) == totalsMarkdown + "\n| April |  |\n| May | 17 |",
+    "Markdown 两列表中途缺少金额时保留该行和后续行");
+var twoTables = OcrTextDocument.From([.. totals, OcrLine("下一组", 30, 104, 60),
+    .. totals.Select(cell => OcrLine(cell.Text, (int)cell.Bounds.X, (int)cell.Bounds.Y + 112, (int)cell.Bounds.Width))]);
+Require(OcrMarkdown.Source(twoTables) == totalsMarkdown + "\n\n下一组\n\n" + totalsMarkdown,
+    "Markdown 分别输出两张表和中间说明");
+
+var sparse = OcrTextDocument.From([
+    OcrLine("项目", 20, 20, 32), OcrLine("日均", 160, 20, 32), OcrLine("总量", 300, 20, 32),
+    OcrLine("出库", 20, 50, 32), OcrLine("123", 300, 50, 30),
+    OcrLine("入库", 20, 80, 32), OcrLine("45", 300, 80, 20),
+    OcrLine("退回", 20, 110, 32), OcrLine("3", 292, 110, 8)
+]);
+Require(OcrMarkdown.Source(sparse).EndsWith("| 出库 |  | 123 |\n| 入库 |  | 45 |\n| 退回 |  | 3 |"),
+    "Markdown 保留整列空值，靠近相邻列边缘的单字数字不左移");
+var missingRule = new TableGrid([10, 39, 97], [0, 160, 350]);
+Require(OcrMarkdown.Source(OcrTextDocument.From(totals), () => OcrTable.Read(missingRule, totals)) == totalsMarkdown,
+    "Markdown 水平线缺失时不把对齐的两行金额拼进同一行");
+var cashbook = OcrTextDocument.From([
+    OcrLine("交易", 20, 20, 32), OcrLine("收入", 160, 20, 32), OcrLine("支出", 300, 20, 32),
+    OcrLine("收款", 20, 50, 32), OcrLine("16240.00", 200, 50, 80),
+    OcrLine("采购", 20, 80, 32), OcrLine("315.20", 360, 80, 60),
+    OcrLine("退款", 20, 110, 32), OcrLine("45.90", 230, 110, 50)
+]);
+Require(OcrMarkdown.Source(cashbook).EndsWith("| 收款 | 16240.00 |  |\n| 采购 |  | 315.20 |\n| 退款 | 45.90 |  |"),
+    "Markdown 左对齐表头与右对齐金额混排，收入支出交替留空");
+var missingColumn = new TableGrid([10, 40, 70, 100, 130], [0, 130, 450]);
+Require(OcrMarkdown.Source(cashbook, () => OcrTable.Read(missingColumn, cashbook.OriginalLines)) == OcrMarkdown.Source(cashbook),
+    "Markdown 竖线缺失时按照文字位置保留收入和支出两列");
+
+var pairs = OcrTextDocument.From([
+    OcrLine("姓名", 30, 20, 35), OcrLine("李明", 250, 20, 35),
+    OcrLine("部门", 30, 48, 35), OcrLine("研发组", 250, 48, 51),
+    OcrLine("办公地", 30, 76, 51), OcrLine("三号楼", 250, 76, 51)]);
+var disconnected = OcrTextDocument.From(new[] { 20, 46, 135 }.SelectMany(y => new[] {
+    OcrLine("项目", 25, y, 38), OcrLine("状态", 205, y, 38), OcrLine("备注", 400, y, 38) }).ToArray());
+var metricCards = OcrTextDocument.From(new[] { 20, 200, 380 }.SelectMany(x => new[] {
+    OcrLine("本月访问", x, 20, 64), OcrLine("3,200", x, 50, 90, 30), OcrLine("环比增长 10%", x, 88, 90) }).ToArray());
+var fenced = OcrTextDocument.From([OcrLine("~~~", 10, 0, 24), .. totals, OcrLine("~~~", 10, 104, 24)]);
+Require(new[] { pairs, columns, disconnected, codeCopy, metricCards, fenced }.All(doc => !OcrMarkdown.Source(doc).Contains("| ---")),
+    "Markdown 不把键值对、双栏段落、间隔过大的行、统计卡片或代码误排成表格");
+
 var settings = new RecognitionSettings();
 var positioned = PrivacyRules.Match([Line("邮箱: demo@example.com")], settings).Single();
 Require(positioned.Bounds == new RectangleF(52, 10, 128, 16) && positioned.ApplyAutomatically, "只定位邮箱值的原图坐标");
@@ -212,6 +294,15 @@ Require(new[] { TableGrid.Detect(GridPixels(255, 0), 120, 90), TableGrid.Detect(
         grid.Row(45) == 1 && grid.Row(84) == -1) &&
     TableGrid.Detect(GridPixels(255, 255), 120, 90) is null,
     "表格识别按网格定位深浅两种主题的单元格，拒绝没有线框的图片");
+var faintGrid = GridPixels(245, 234);
+var thick = GridPixels(255, 0);
+var solid = GridPixels(255, 255);
+for (int y = 15; y < 25; y++) Array.Fill(faintGrid, (byte)0, y * 120 + 20, 8);
+for (int y = 15; y < 75; y++) Array.Fill(solid, (byte)0, y * 120 + 20, 80);
+foreach (int y in new[] { 5, 45, 84 })
+    for (int i = 1; i < 5; i++) Array.Fill(thick, (byte)0, (y + i) * 120 + 8, 105);
+Require(new[] { faintGrid, thick }.All(pixels => TableGrid.Detect(pixels, 120, 90) is { RowCount: 2, ColumnCount: 2 }) &&
+    TableGrid.Detect(solid, 120, 90) is null, "深色文字不遮蔽浅灰网格，粗线不重复计行，纯色块不产生网格");
 
 Require(TranslationCatalog.DetectLanguageCode("你好世界") == "zh-Hans" &&
     TranslationCatalog.DetectLanguageCode("Hello world") == "en" &&
