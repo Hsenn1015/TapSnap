@@ -9,12 +9,10 @@ import TapSnapSystem
 import TapSnapTheme
 import UniformTypeIdentifiers
 
-/// TapSnap Drop Zone 临时暂存空间面板控制器。
+/// TapSnap Drop Zone 临时暂存空间面板控制器（Dropover 悬浮舱）。
 ///
-/// 支持两种形态与对应的专属出场动效：
-/// - 贴边暂存架（Edge Shelf）：动效 1「液态磁吸滑出」
-/// - Dropover 悬浮舱（Floating Pod）：动效 2「灵动岛水滴膨胀」+ 扇形卡片叠放 / 展开查看
-/// 同时提供屏幕边缘 `NSDraggingDestination` 感应条，拖文件靠近屏幕边缘自动滑出，无需额外权限。
+/// 采用「灵动岛水滴膨胀」出场动效，支持自由拖动并持久记忆上次停放位置、扇形卡片叠放 / 展开查看、
+/// 以及屏幕边缘 `NSDraggingDestination` 感应条（拖文件靠近边缘自动呼出，无需额外权限）。
 final class DropZonePanel: NSObject, NSWindowDelegate {
     /// 外圈阴影留白（大于 SwiftUI shadow radius + offset 与弹簧过冲，避免阴影被窗口边界硬切出灰黑矩形边）。
     static let shadowPadding: CGFloat = 32
@@ -91,16 +89,19 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
             return
         }
 
-        let mode = config.settings.clipboard.dropZoneMode
         let edge = config.settings.clipboard.dropZoneEdge
         let currentTheme = theme()
-        viewModel.mode = mode
         viewModel.edge = edge
         viewModel.isPodExpanded = false
         viewModel.previewItem = nil
 
-        let size = Self.preferredSize(for: mode)
-        let frame = Self.targetFrame(size: size, mode: mode, edge: edge, atCursorIfFloating: atCursorIfFloating)
+        let size = Self.preferredSize()
+        let frame = Self.targetFrame(
+            size: size,
+            edge: edge,
+            savedPodOrigin: savedPodOrigin(),
+            atCursorIfFloating: atCursorIfFloating
+        )
 
         let host = DropZoneHostPanel(
             contentRect: frame,
@@ -116,7 +117,7 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         host.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         host.hidesOnDeactivate = false
         host.isReleasedWhenClosed = false
-        host.isMovable = mode == .floatingPod
+        host.isMovable = true
         // 禁用系统背景拖窗，改为由 DropZoneWindowDragSurface 显式驱动，避免与卡片素材拖出互相抢占或无响应。
         host.isMovableByWindowBackground = false
         host.appearance = NSAppearance(named: currentTheme.isDark ? .darkAqua : .aqua)
@@ -145,9 +146,6 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
             store: store,
             model: viewModel,
             theme: currentTheme,
-            onSwitchMode: { [weak self] nextMode in
-                self?.config.update { $0.clipboard.dropZoneMode = nextMode }
-            },
             onCollapse: { [weak self] in
                 self?.closeAnimated()
             },
@@ -173,6 +171,9 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
             },
             onDragCompleted: { [weak self] count in
                 self?.notify("已拖出 \(count) 项素材")
+            },
+            onPodMoved: { [weak self] windowOrigin in
+                self?.savePodOrigin(fromWindowOrigin: windowOrigin)
             }
         )
 
@@ -190,7 +191,7 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
 
         host.orderFrontRegardless()
         host.makeKey()
-        playEntranceAnimation(on: container, mode: mode, edge: edge)
+        playEntranceAnimation(on: container)
         installKeyMonitor(for: host)
     }
 
@@ -199,8 +200,6 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         isAnimatingOut = true
         removeKeyMonitor()
 
-        let mode = viewModel.mode
-        let edge = viewModel.edge
         if let layer = panel.contentView?.layer {
             let duration: CFTimeInterval = 0.20
             CATransaction.begin()
@@ -214,26 +213,14 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
             fade.fillMode = .forwards
             fade.isRemovedOnCompletion = false
 
-            if mode == .edgeShelf {
-                let offsetX: CGFloat = edge == .right ? 64 : -64
-                let slide = CABasicAnimation(keyPath: "transform.translation.x")
-                slide.fromValue = 0
-                slide.toValue = offsetX
-                slide.duration = duration
-                slide.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                slide.fillMode = .forwards
-                slide.isRemovedOnCompletion = false
-                layer.add(slide, forKey: "dz.exit.slide")
-            } else {
-                let shrink = CABasicAnimation(keyPath: "transform.scale")
-                shrink.fromValue = 1.0
-                shrink.toValue = 0.55
-                shrink.duration = duration
-                shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
-                shrink.fillMode = .forwards
-                shrink.isRemovedOnCompletion = false
-                layer.add(shrink, forKey: "dz.exit.scale")
-            }
+            let shrink = CABasicAnimation(keyPath: "transform.scale")
+            shrink.fromValue = 1.0
+            shrink.toValue = 0.55
+            shrink.duration = duration
+            shrink.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            shrink.fillMode = .forwards
+            shrink.isRemovedOnCompletion = false
+            layer.add(shrink, forKey: "dz.exit.scale")
             layer.add(fade, forKey: "dz.exit.fade")
             CATransaction.commit()
         } else {
@@ -248,72 +235,39 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         show()
     }
 
-    // MARK: - 出场动效（方案 1：液态磁吸滑出 / 方案 2：灵动岛水滴膨胀）
+    // MARK: - 出场动效（灵动岛水滴膨胀）
 
-    private func playEntranceAnimation(on view: NSView, mode: DropZoneMode, edge: DropGalleryEdge) {
+    private func playEntranceAnimation(on view: NSView) {
         view.wantsLayer = true
         guard let layer = view.layer else { return }
         layer.removeAllAnimations()
         let bounds = view.bounds
 
-        // 锚点对齐：侧边架沿边缘牵引，悬浮舱从中心膨胀
-        if mode == .edgeShelf {
-            layer.anchorPoint = CGPoint(x: edge == .right ? 1.0 : 0.0, y: 0.5)
-            layer.position = CGPoint(x: edge == .right ? bounds.maxX : bounds.minX, y: bounds.midY)
+        layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        layer.position = CGPoint(x: bounds.midX, y: bounds.midY)
 
-            let offsetX: CGFloat = edge == .right ? 84 : -84
-            let slide = CASpringAnimation(keyPath: "transform.translation.x")
-            slide.fromValue = offsetX
-            slide.toValue = 0
-            slide.mass = 1.0
-            slide.stiffness = 260
-            slide.damping = 21
-            slide.initialVelocity = 2.0
-            slide.duration = slide.settlingDuration
+        let bloom = CASpringAnimation(keyPath: "transform.scale")
+        bloom.fromValue = 0.40
+        bloom.toValue = 1.0
+        bloom.mass = 1.0
+        bloom.stiffness = 240
+        bloom.damping = 18
+        bloom.initialVelocity = 3.0
+        bloom.duration = bloom.settlingDuration
 
-            let stretchX = CASpringAnimation(keyPath: "transform.scale.x")
-            stretchX.fromValue = 0.80
-            stretchX.toValue = 1.0
-            stretchX.mass = 1.0
-            stretchX.stiffness = 250
-            stretchX.damping = 20
-            stretchX.duration = stretchX.settlingDuration
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.16
 
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.0
-            fade.toValue = 1.0
-            fade.duration = 0.18
-
-            layer.add(slide, forKey: "dz.enter.glide")
-            layer.add(stretchX, forKey: "dz.enter.stretch")
-            layer.add(fade, forKey: "dz.enter.fade")
-        } else {
-            layer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
-            layer.position = CGPoint(x: bounds.midX, y: bounds.midY)
-
-            let bloom = CASpringAnimation(keyPath: "transform.scale")
-            bloom.fromValue = 0.40
-            bloom.toValue = 1.0
-            bloom.mass = 1.0
-            bloom.stiffness = 240
-            bloom.damping = 18
-            bloom.initialVelocity = 3.0
-            bloom.duration = bloom.settlingDuration
-
-            let fade = CABasicAnimation(keyPath: "opacity")
-            fade.fromValue = 0.0
-            fade.toValue = 1.0
-            fade.duration = 0.16
-
-            layer.add(bloom, forKey: "dz.enter.bloom")
-            layer.add(fade, forKey: "dz.enter.fade")
-        }
+        layer.add(bloom, forKey: "dz.enter.bloom")
+        layer.add(fade, forKey: "dz.enter.fade")
 
         // 表面轻掠光（严格裁切在圆角卡片内部，不溢出到透明阴影留白区）
         let cardRect = bounds.insetBy(dx: Self.shadowPadding, dy: Self.shadowPadding)
         let sheenClip = CALayer()
         sheenClip.frame = cardRect
-        sheenClip.cornerRadius = mode == .floatingPod ? 24 : 20
+        sheenClip.cornerRadius = 24
         sheenClip.cornerCurve = .continuous
         sheenClip.masksToBounds = true
 
@@ -378,20 +332,14 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
 
     private func syncPanelModeAndPosition() {
         guard let panel, !isAnimatingOut else { return }
-        let nextMode = config.settings.clipboard.dropZoneMode
         let nextEdge = config.settings.clipboard.dropZoneEdge
-        let changed = viewModel.mode != nextMode || viewModel.edge != nextEdge
-        viewModel.mode = nextMode
+        guard viewModel.edge != nextEdge else { return }
         viewModel.edge = nextEdge
-        guard changed else { return }
-        viewModel.isPodExpanded = false
-        panel.isMovable = nextMode == .floatingPod
-        panel.isMovableByWindowBackground = false
-        let size = Self.preferredSize(for: nextMode)
-        let frame = Self.targetFrame(size: size, mode: nextMode, edge: nextEdge, atCursorIfFloating: false)
-        panel.setFrame(frame, display: true, animate: false)
-        if let view = panel.contentView {
-            playEntranceAnimation(on: view, mode: nextMode, edge: nextEdge)
+        // 若用户尚未手动拖动过悬浮舱，切换感应条边缘时同步更新默认位置
+        if savedPodOrigin() == nil {
+            let size = Self.preferredSize()
+            let frame = Self.targetFrame(size: size, edge: nextEdge, savedPodOrigin: nil, atCursorIfFloating: false)
+            panel.setFrame(frame, display: true, animate: false)
         }
     }
 
@@ -424,26 +372,74 @@ final class DropZonePanel: NSObject, NSWindowDelegate {
         }
     }
 
-    private static func preferredSize(for mode: DropZoneMode) -> CGSize {
+    private static func preferredSize() -> CGSize {
         let pad = shadowPadding * 2
-        switch mode {
-        case .edgeShelf:
-            return CGSize(width: 272 + pad, height: 452 + pad)
-        case .floatingPod:
-            return CGSize(width: 278 + pad, height: 380 + pad)
+        return CGSize(width: 278 + pad, height: 380 + pad)
+    }
+
+    private func savedPodOrigin() -> CGPoint? {
+        guard let x = config.settings.clipboard.dropZonePodX,
+              let y = config.settings.clipboard.dropZonePodY,
+              x.isFinite, y.isFinite
+        else { return nil }
+        return CGPoint(x: x, y: y)
+    }
+
+    private func savePodOrigin(fromWindowOrigin origin: CGPoint) {
+        let visibleX = (origin.x + Self.shadowPadding).rounded()
+        let visibleY = (origin.y + Self.shadowPadding).rounded()
+        guard config.settings.clipboard.dropZonePodX != visibleX
+            || config.settings.clipboard.dropZonePodY != visibleY
+        else { return }
+        config.update {
+            $0.clipboard.dropZonePodX = visibleX
+            $0.clipboard.dropZonePodY = visibleY
         }
     }
 
-    private static func targetFrame(size: CGSize, mode: DropZoneMode, edge: DropGalleryEdge, atCursorIfFloating: Bool) -> CGRect {
+    /// 将记忆的可见卡片坐标安全夹紧在屏幕可见区内（拔掉外接显示器后自动回到当前屏幕内）。
+    static func clampedSavedPodFrame(savedVisibleOrigin: CGPoint, windowSize: CGSize, visibleFrame: CGRect) -> CGRect {
+        let cardWidth = max(1, windowSize.width - shadowPadding * 2)
+        let cardHeight = max(1, windowSize.height - shadowPadding * 2)
+        let margin: CGFloat = 8
+        let minX = visibleFrame.minX + margin
+        let maxX = max(minX, visibleFrame.maxX - margin - cardWidth)
+        let minY = visibleFrame.minY + margin
+        let maxY = max(minY, visibleFrame.maxY - margin - cardHeight)
+        let clampedX = min(max(minX, savedVisibleOrigin.x), maxX)
+        let clampedY = min(max(minY, savedVisibleOrigin.y), maxY)
+        return CGRect(
+            origin: CGPoint(x: clampedX - shadowPadding, y: clampedY - shadowPadding),
+            size: windowSize
+        )
+    }
+
+    private static func targetFrame(
+        size: CGSize,
+        edge: DropGalleryEdge,
+        savedPodOrigin: CGPoint? = nil,
+        atCursorIfFloating: Bool
+    ) -> CGRect {
         let mouse = NSEvent.mouseLocation
+        if !atCursorIfFloating, let saved = savedPodOrigin {
+            let cardCenter = CGPoint(
+                x: saved.x + (size.width - shadowPadding * 2) / 2,
+                y: saved.y + (size.height - shadowPadding * 2) / 2
+            )
+            let screen = NSScreen.screens.first { $0.frame.contains(cardCenter) }
+                ?? NSScreen.screens.first { $0.frame.contains(mouse) }
+                ?? NSScreen.main
+            let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
+            return clampedSavedPodFrame(savedVisibleOrigin: saved, windowSize: size, visibleFrame: visible)
+        }
         let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
         let visible = screen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1440, height: 900)
-        if mode == .floatingPod && atCursorIfFloating {
+        if atCursorIfFloating {
             let x = max(visible.minX + 16 - shadowPadding, min(mouse.x - size.width / 2, visible.maxX - size.width - 16 + shadowPadding))
             let y = max(visible.minY + 16 - shadowPadding, min(mouse.y - size.height / 2, visible.maxY - size.height - 16 + shadowPadding))
             return CGRect(origin: CGPoint(x: x, y: y), size: size)
         }
-        let visibleMargin: CGFloat = mode == .edgeShelf ? 10 : 28
+        let visibleMargin: CGFloat = 28
         let x: CGFloat = edge == .right
             ? (visible.maxX - size.width - visibleMargin + shadowPadding)
             : (visible.minX + visibleMargin - shadowPadding)
@@ -635,7 +631,6 @@ private final class DropZoneDropContainerView: NSView {
 // MARK: - SwiftUI 视图模型与界面
 
 private final class DropZoneViewModel: ObservableObject {
-    @Published var mode: DropZoneMode = .edgeShelf
     @Published var edge: DropGalleryEdge = .right
     @Published var isPodExpanded = false
     @Published var isDropHovering = false
@@ -646,7 +641,6 @@ private struct DropZoneRootView: View {
     @ObservedObject var store: DropZoneStore
     @ObservedObject var model: DropZoneViewModel
     let theme: Theme
-    let onSwitchMode: (DropZoneMode) -> Void
     let onCollapse: () -> Void
     let onStitch: () -> Void
     let onZip: () -> Void
@@ -654,13 +648,14 @@ private struct DropZoneRootView: View {
     let onClear: () -> Void
     let onPinImage: (CGImage, CGPoint) -> Void
     let onDragCompleted: (Int) -> Void
+    let onPodMoved: (CGPoint) -> Void
 
     private var accentColor: Color {
         theme.isDark ? Color(red: 0.35, green: 0.60, blue: 1.0) : Color(red: 0.0, green: 0.44, blue: 0.89)
     }
 
     var body: some View {
-        let cornerRadius: CGFloat = model.mode == .floatingPod ? 24 : 20
+        let cornerRadius: CGFloat = 24
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         ZStack {
             VStack(spacing: 0) {
@@ -669,7 +664,7 @@ private struct DropZoneRootView: View {
 
                 if store.items.isEmpty {
                     emptyDropBody
-                } else if model.mode == .floatingPod && !model.isPodExpanded {
+                } else if !model.isPodExpanded {
                     podStackBody
                 } else {
                     itemListBody
@@ -684,9 +679,7 @@ private struct DropZoneRootView: View {
                 ZStack {
                     DropZoneVisualEffectBackground(isDark: theme.isDark, cornerRadius: cornerRadius)
                     theme.token(.popover).opacity(theme.isDark ? 0.56 : 0.68)
-                    if model.mode == .floatingPod {
-                        DropZoneWindowDragSurface()
-                    }
+                    DropZoneWindowDragSurface(onMoved: onPodMoved)
                 }
             )
             .clipShape(shape)
@@ -708,7 +701,7 @@ private struct DropZoneRootView: View {
 
     private var headerBar: some View {
         HStack(spacing: 6) {
-            Text(model.mode == .floatingPod ? "Dropover 悬浮舱" : "Drop Zone 暂存架")
+            Text("Dropover 悬浮舱")
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
@@ -722,7 +715,7 @@ private struct DropZoneRootView: View {
 
             Spacer(minLength: 4)
 
-            if model.mode == .floatingPod && !store.items.isEmpty {
+            if !store.items.isEmpty {
                 Button {
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
                         model.isPodExpanded.toggle()
@@ -737,33 +730,19 @@ private struct DropZoneRootView: View {
                 .help(model.isPodExpanded ? "收起为扇形叠放" : "展开查看逐项列表")
             }
 
-            Button {
-                let next: DropZoneMode = model.mode == .edgeShelf ? .floatingPod : .edgeShelf
-                onSwitchMode(next)
-            } label: {
-                Image(systemName: model.mode == .edgeShelf ? "rectangle.center.inset.filled" : "sidebar.right")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .frame(width: 24, height: 24)
-                    .background(theme.token(.secondary), in: .circle)
-            }
-            .buttonStyle(.plain)
-            .help(model.mode == .edgeShelf ? "切换为 Dropover 悬浮舱" : "切换为贴边暂存架")
-
             Button(action: onCollapse) {
-                Image(systemName: model.edge == .right ? "chevron.right" : "chevron.left")
-                    .font(.system(size: 11.5, weight: .semibold))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
                     .frame(width: 24, height: 24)
                     .background(theme.token(.secondary), in: .circle)
             }
             .buttonStyle(.plain)
-            .help("贴边收起 (Esc)")
+            .help("收起悬浮舱 (Esc)")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 11)
         .background {
-            if model.mode == .floatingPod {
-                DropZoneWindowDragSurface()
-            }
+            DropZoneWindowDragSurface(onMoved: onPodMoved)
         }
     }
 
@@ -858,23 +837,21 @@ private struct DropZoneRootView: View {
     private var itemListBody: some View {
         ScrollView {
             LazyVStack(spacing: 8) {
-                if model.mode == .floatingPod {
-                    HStack {
-                        Text("点击预览 · 按住单项可直接拖出")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(theme.token(.mutedForeground))
-                        Spacer()
-                        Button("收起叠放") {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                model.isPodExpanded = false
-                            }
+                HStack {
+                    Text("点击预览 · 按住单项可直接拖出")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.token(.mutedForeground))
+                    Spacer()
+                    Button("收起叠放") {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            model.isPodExpanded = false
                         }
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(accentColor)
-                        .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 2)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(accentColor)
+                    .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 2)
 
                 ForEach(store.items) { item in
                     DropZoneItemRow(
@@ -951,7 +928,7 @@ private struct DropZoneRootView: View {
     private func quickLookOverlay(for item: DropZoneStore.Item) -> some View {
         ZStack {
             Color.black.opacity(0.35)
-                .clipShape(RoundedRectangle(cornerRadius: model.mode == .floatingPod ? 24 : 20, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                 .padding(DropZonePanel.shadowPadding)
                 .onTapGesture { model.previewItem = nil }
 
@@ -1188,13 +1165,20 @@ private final class DragSourceOverlayView: NSView, NSDraggingSource {
 /// AppKit 直接驱动的悬浮舱拖窗背景面：
 /// 在 `.nonactivatingPanel` 无边框浮窗上首次按下即可 1:1 丝滑拖动，且不与上层按钮或卡片拖出冲突。
 private struct DropZoneWindowDragSurface: NSViewRepresentable {
+    let onMoved: (CGPoint) -> Void
+
     func makeNSView(context: Context) -> DragMoveView {
-        DragMoveView()
+        let view = DragMoveView()
+        view.onMoved = onMoved
+        return view
     }
 
-    func updateNSView(_ nsView: DragMoveView, context: Context) {}
+    func updateNSView(_ nsView: DragMoveView, context: Context) {
+        nsView.onMoved = onMoved
+    }
 
     final class DragMoveView: NSView {
+        var onMoved: ((CGPoint) -> Void)?
         private var isDraggingWindow = false
         private var didMove = false
         private var dragStartMouse: CGPoint = .zero
@@ -1228,6 +1212,9 @@ private struct DropZoneWindowDragSurface: NSViewRepresentable {
             isDraggingWindow = false
             if didMove {
                 NSCursor.arrow.set()
+                if let origin = window?.frame.origin {
+                    onMoved?(origin)
+                }
             }
             didMove = false
         }

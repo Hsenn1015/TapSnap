@@ -25,14 +25,11 @@ internal static class DropZoneCatalog
 
     public static readonly string[] ModeLabels = ["贴边暂存架", "Dropover 悬浮舱"];
 
-    public static string ResolveMode(string? raw) =>
-        string.Equals(raw, ModeFloatingPod, StringComparison.OrdinalIgnoreCase) ? ModeFloatingPod : ModeEdgeShelf;
+    public static string ResolveMode(string? raw) => ModeFloatingPod;
 
-    public static string ModeToDisplay(string? raw) =>
-        ResolveMode(raw) == ModeFloatingPod ? "Dropover 悬浮舱" : "贴边暂存架";
+    public static string ModeToDisplay(string? raw) => "Dropover 悬浮舱";
 
-    public static string DisplayToMode(string? label) =>
-        label == "Dropover 悬浮舱" ? ModeFloatingPod : ModeEdgeShelf;
+    public static string DisplayToMode(string? label) => ModeFloatingPod;
 }
 
 internal sealed record DropZoneItem(
@@ -493,7 +490,7 @@ internal sealed class DropZoneEdgeSensorWindow : Window
     }
 }
 
-/// TapSnap Drop Zone 临时暂存空间窗口（贴边暂存架液态磁吸滑出 + Dropover 悬浮舱水滴膨胀与扇形展开）。
+/// TapSnap Drop Zone 临时暂存空间窗口（Dropover 悬浮舱：水滴膨胀动效、扇形叠放/列表展开与位置记忆）。
 internal sealed class DropZoneWindow : Window
 {
     private readonly DropZoneStore store;
@@ -507,7 +504,6 @@ internal sealed class DropZoneWindow : Window
     private readonly TextBlock titleText = new() { FontSize = 13, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock countText = new() { FontSize = 11, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
     private readonly Button expandPodBtn;
-    private readonly Button modeBtn;
     private readonly Grid bodyHost = new();
     private readonly Border footerBar;
     private readonly TextBlock dragAllLabel = new() { FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Brushes.White };
@@ -546,15 +542,12 @@ internal sealed class DropZoneWindow : Window
         // 顶部栏
         var header = new DockPanel { LastChildFill = true, Margin = new Thickness(14, 11, 12, 10) };
 
-        var closeBtn = CircleIconButton("›", "贴边收起 (Esc)", CloseAnimated);
-        modeBtn = CircleIconButton("◫", "切换形态（贴边暂存架 / Dropover 悬浮舱）", ToggleMode);
+        var closeBtn = CircleIconButton("×", "收起悬浮舱 (Esc)", CloseAnimated);
         expandPodBtn = CircleIconButton("≡", "展开 / 收起叠放列表", () => { podExpanded = !podExpanded; RebuildBody(); });
 
         DockPanel.SetDock(closeBtn, Dock.Right);
-        DockPanel.SetDock(modeBtn, Dock.Right);
         DockPanel.SetDock(expandPodBtn, Dock.Right);
         header.Children.Add(closeBtn);
-        header.Children.Add(modeBtn);
         header.Children.Add(expandPodBtn);
 
         var titleGroup = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -570,8 +563,11 @@ internal sealed class DropZoneWindow : Window
         });
         titleGroup.MouseLeftButtonDown += (_, e) =>
         {
-            if (e.ChangedButton == MouseButton.Left && DropZoneCatalog.ResolveMode(settings.DropZoneMode) == DropZoneCatalog.ModeFloatingPod)
+            if (e.ChangedButton == MouseButton.Left)
+            {
                 DragMove();
+                SaveFloatingPodPosition();
+            }
         };
         header.Children.Add(titleGroup);
 
@@ -688,67 +684,59 @@ internal sealed class DropZoneWindow : Window
 
     private void OnStoreChanged() => Dispatcher.BeginInvoke(RebuildBody);
 
-    private void ToggleMode()
+    private void SaveFloatingPodPosition()
     {
-        string next = DropZoneCatalog.ResolveMode(settings.DropZoneMode) == DropZoneCatalog.ModeEdgeShelf
-            ? DropZoneCatalog.ModeFloatingPod
-            : DropZoneCatalog.ModeEdgeShelf;
-        settings.DropZoneMode = next;
+        if (!Desktop.TryWindowBounds(this, out var bounds)) return;
+        if (settings.DropZonePodX == bounds.X && settings.DropZonePodY == bounds.Y) return;
+        settings.DropZonePodX = bounds.X;
+        settings.DropZonePodY = bounds.Y;
         settings.Save();
-        podExpanded = false;
-        ApplyModeLayout();
-        RebuildBody();
-        PlayEntranceAnimation();
     }
 
     private void ApplyModeLayout()
     {
-        bool isPod = DropZoneCatalog.ResolveMode(settings.DropZoneMode) == DropZoneCatalog.ModeFloatingPod;
-        Width = isPod ? 298 : 308;
-        Height = isPod ? 416 : 488;
-        shell.CornerRadius = new CornerRadius(isPod ? 24 : 20);
-        titleText.Text = isPod ? "Dropover 悬浮舱" : "Drop Zone 暂存架";
+        Width = 298;
+        Height = 416;
+        shell.CornerRadius = new CornerRadius(24);
+        titleText.Text = "Dropover 悬浮舱";
+
+        if (settings.DropZonePodX != int.MinValue && settings.DropZonePodY != int.MinValue)
+        {
+            var probe = new System.Drawing.Point(settings.DropZonePodX + 120, settings.DropZonePodY + 160);
+            var savedArea = System.Windows.Forms.Screen.FromPoint(probe).WorkingArea;
+            double savedScale = Math.Max(1.0, Desktop.ScaleForMonitor(savedArea));
+            int swPx = (int)Math.Round(Width * savedScale);
+            int shPx = (int)Math.Round(Height * savedScale);
+            int clampedX = Math.Clamp(settings.DropZonePodX, savedArea.Left, Math.Max(savedArea.Left, savedArea.Right - swPx));
+            int clampedY = Math.Clamp(settings.DropZonePodY, savedArea.Top, Math.Max(savedArea.Top, savedArea.Bottom - shPx));
+            Desktop.Place(this, new DrawingRect(clampedX, clampedY, swPx, shPx));
+            return;
+        }
 
         string edge = DropGalleryCatalog.ResolveEdge(settings.DropZoneEdge);
         var area = System.Windows.Forms.Screen.FromPoint(Desktop.Cursor).WorkingArea;
         double scale = Math.Max(1.0, Desktop.ScaleForMonitor(area));
         int wPx = (int)Math.Round(Width * scale);
         int hPx = (int)Math.Round(Height * scale);
-        int margin = (int)Math.Round((isPod ? 26 : 8) * scale);
+        int margin = (int)Math.Round(26 * scale);
         int x = edge == "right" ? area.Right - wPx - margin : area.Left + margin;
         int y = area.Top + (area.Height - hPx) / 2;
         Desktop.Place(this, new DrawingRect(x, y, wPx, hPx));
     }
 
-    /// 方案 1（贴边暂存架：液态磁吸滑出）与 方案 2（Dropover 悬浮舱：灵动岛水滴膨胀）。
+    /// 灵动岛水滴膨胀出场动效。
     private void PlayEntranceAnimation()
     {
-        bool isPod = DropZoneCatalog.ResolveMode(settings.DropZoneMode) == DropZoneCatalog.ModeFloatingPod;
-        string edge = DropGalleryCatalog.ResolveEdge(settings.DropZoneEdge);
-
         var fade = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(180));
         shell.BeginAnimation(OpacityProperty, fade);
 
-        if (isPod)
-        {
-            var scaleTf = new ScaleTransform(0.42, 0.42);
-            shell.RenderTransformOrigin = new Point(0.5, 0.5);
-            shell.RenderTransform = scaleTf;
-            var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 };
-            var anim = new DoubleAnimation(0.42, 1.0, TimeSpan.FromMilliseconds(400)) { EasingFunction = ease };
-            scaleTf.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
-            scaleTf.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
-        }
-        else
-        {
-            double startX = edge == "right" ? 76 : -76;
-            var translate = new TranslateTransform(startX, 0);
-            shell.RenderTransformOrigin = new Point(edge == "right" ? 1 : 0, 0.5);
-            shell.RenderTransform = translate;
-            var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.22 };
-            var anim = new DoubleAnimation(startX, 0, TimeSpan.FromMilliseconds(360)) { EasingFunction = ease };
-            translate.BeginAnimation(TranslateTransform.XProperty, anim);
-        }
+        var scaleTf = new ScaleTransform(0.42, 0.42);
+        shell.RenderTransformOrigin = new Point(0.5, 0.5);
+        shell.RenderTransform = scaleTf;
+        var ease = new BackEase { EasingMode = EasingMode.EaseOut, Amplitude = 0.28 };
+        var anim = new DoubleAnimation(0.42, 1.0, TimeSpan.FromMilliseconds(400)) { EasingFunction = ease };
+        scaleTf.BeginAnimation(ScaleTransform.ScaleXProperty, anim);
+        scaleTf.BeginAnimation(ScaleTransform.ScaleYProperty, anim);
     }
 
     private void CloseAnimated()
@@ -762,12 +750,11 @@ internal sealed class DropZoneWindow : Window
     {
         bodyHost.Children.Clear();
         int count = store.Items.Count;
-        bool isPod = DropZoneCatalog.ResolveMode(settings.DropZoneMode) == DropZoneCatalog.ModeFloatingPod;
 
         countText.Text = count.ToString();
         dragAllLabel.Text = $"整叠拖出 ({count}) ↗";
         footerBar.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        expandPodBtn.Visibility = (isPod && count > 0) ? Visibility.Visible : Visibility.Collapsed;
+        expandPodBtn.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
 
         if (count == 0)
         {
@@ -795,7 +782,7 @@ internal sealed class DropZoneWindow : Window
             return;
         }
 
-        if (isPod && !podExpanded)
+        if (!podExpanded)
         {
             var stackWrap = new StackPanel { VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
             var fan = new Grid { Width = 160, Height = 112, Cursor = Cursors.Hand };
@@ -847,7 +834,6 @@ internal sealed class DropZoneWindow : Window
         }
 
         var rows = new StackPanel { Margin = new Thickness(10, 8, 10, 8) };
-        if (isPod)
         {
             var topRow = new DockPanel { Margin = new Thickness(2, 0, 2, 6) };
             var foldBtn = new Button

@@ -945,6 +945,9 @@ public struct Settings: Codable, Hashable, Sendable {
         private var dropZoneModeRaw: String?
         private var dropZoneEdgeRaw: String?
         private var dropZoneAutoEdgeRevealRaw: Bool?
+        /// Dropover 悬浮舱上次拖动停放的可见卡片左下角坐标（AppKit 屏幕坐标，nil 表示使用默认贴边位）。
+        public var dropZonePodX: Double?
+        public var dropZonePodY: Double?
 
         /// 剪贴板历史最大保留条数（20 ~ 1000 条，默认 50 条）。
         public var maxItems: Int {
@@ -974,10 +977,10 @@ public struct Settings: Codable, Hashable, Sendable {
             }
         }
 
-        /// Drop Zone 暂存空间形态（贴边暂存架 / Dropover 悬浮舱）。
+        /// Drop Zone 暂存空间形态（已统一为可自由拖动的 Dropover 悬浮舱；保留字段以兼容旧配置）。
         public var dropZoneMode: DropZoneMode {
-            get { dropZoneModeRaw.flatMap(DropZoneMode.init(rawValue:)) ?? .edgeShelf }
-            set { dropZoneModeRaw = newValue == .edgeShelf ? nil : newValue.rawValue }
+            get { .floatingPod }
+            set { dropZoneModeRaw = newValue.rawValue }
         }
 
         /// Drop Zone 贴边停靠侧（默认屏幕右侧）。
@@ -1003,6 +1006,8 @@ public struct Settings: Codable, Hashable, Sendable {
             case dropZoneModeRaw = "dropZoneMode"
             case dropZoneEdgeRaw = "dropZoneEdge"
             case dropZoneAutoEdgeRevealRaw = "dropZoneAutoEdgeReveal"
+            case dropZonePodX
+            case dropZonePodY
         }
 
         public init(from decoder: Decoder) throws {
@@ -1016,6 +1021,8 @@ public struct Settings: Codable, Hashable, Sendable {
             dropZoneModeRaw = try values.decodeIfPresent(String.self, forKey: .dropZoneModeRaw)
             dropZoneEdgeRaw = try values.decodeIfPresent(String.self, forKey: .dropZoneEdgeRaw)
             dropZoneAutoEdgeRevealRaw = try values.decodeIfPresent(Bool.self, forKey: .dropZoneAutoEdgeRevealRaw)
+            dropZonePodX = try values.decodeIfPresent(Double.self, forKey: .dropZonePodX)
+            dropZonePodY = try values.decodeIfPresent(Double.self, forKey: .dropZonePodY)
         }
     }
 

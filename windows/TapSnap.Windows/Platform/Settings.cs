@@ -126,9 +126,11 @@ internal sealed class Settings
     public string GalleryStyle { get; set; } = "扭绞天然麻绳";
     public string GalleryEdge { get; set; } = "right";
     public int GalleryMaxItems { get; set; } = 6;
-    public string DropZoneMode { get; set; } = "edgeShelf";
+    public string DropZoneMode { get; set; } = "floatingPod";
     public string DropZoneEdge { get; set; } = "right";
     public bool DropZoneAutoEdgeReveal { get; set; } = true;
+    public int DropZonePodX { get; set; } = int.MinValue;
+    public int DropZonePodY { get; set; } = int.MinValue;
     public Dictionary<string, SavedToolStyle>? ToolStyles { get; set; }
 
     public static Dictionary<string, Hotkey> Defaults() => new()

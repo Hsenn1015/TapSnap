@@ -1478,30 +1478,14 @@ internal sealed class TapSnapHost : IDisposable
         SettingsLayout.Row(historyGroup, "最大记录条数", historyCountBox);
 
         var dropZoneGroup = SettingsLayout.Group(general, "Drop Zone 暂存空间");
-        settings.DropZoneMode = DropZoneCatalog.ResolveMode(settings.DropZoneMode);
         settings.DropZoneEdge = DropGalleryCatalog.ResolveEdge(settings.DropZoneEdge);
-        var dzModeBox = new ComboBox
-        {
-            ItemsSource = DropZoneCatalog.ModeLabels,
-            SelectedItem = DropZoneCatalog.ModeToDisplay(settings.DropZoneMode),
-            Width = 152
-        };
-        AutomationProperties.SetName(dzModeBox, "Drop Zone 默认形态");
-        dzModeBox.SelectionChanged += (_, _) =>
-        {
-            if (dzModeBox.SelectedItem is not string chosen) return;
-            settings.DropZoneMode = DropZoneCatalog.DisplayToMode(chosen);
-            settings.Save();
-            dropZoneWindow?.SyncPreferences();
-        };
-        SettingsLayout.Row(dropZoneGroup, "默认形态", dzModeBox);
         var dzEdgeBox = new ComboBox
         {
             ItemsSource = DropGalleryCatalog.Edges,
             SelectedItem = DropGalleryCatalog.EdgeToDisplay(settings.DropZoneEdge),
             Width = 152
         };
-        AutomationProperties.SetName(dzEdgeBox, "Drop Zone 停靠边缘");
+        AutomationProperties.SetName(dzEdgeBox, "边缘唤醒感应条位置");
         dzEdgeBox.SelectionChanged += (_, _) =>
         {
             if (dzEdgeBox.SelectedItem is not string chosen) return;
@@ -1510,12 +1494,12 @@ internal sealed class TapSnapHost : IDisposable
             dropZoneWindow?.SyncPreferences();
             SyncDropZoneEdgeSensor();
         };
-        SettingsLayout.Row(dropZoneGroup, "停靠边缘", dzEdgeBox);
-        Option(dropZoneGroup, "拖近边缘自动滑出", settings.DropZoneAutoEdgeReveal, v =>
+        SettingsLayout.Row(dropZoneGroup, "边缘唤醒感应条位置", dzEdgeBox);
+        Option(dropZoneGroup, "拖近边缘自动唤出", settings.DropZoneAutoEdgeReveal, v =>
         {
             settings.DropZoneAutoEdgeReveal = v;
             SyncDropZoneEdgeSensor();
-        }, "从资源管理器或浏览器拖文件靠近屏幕边缘时自动展开暂存空间");
+        }, "从资源管理器或浏览器拖文件靠近屏幕边缘时自动展开悬浮舱");
         SettingsLayout.Row(dropZoneGroup, "即时体验", RecordingWindow.Button("呼出暂存空间", ToggleDropZone));
 
         var galleryGroup = SettingsLayout.Group(general, "侧边垂落画廊");

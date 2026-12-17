@@ -477,22 +477,8 @@ private struct GeneralSettings: View {
             }
 
             SnapSettingGroup("Drop Zone 暂存空间", theme: theme) {
-                SnapSettingRow("默认形态", subtitle: "贴边暂存架使用液态磁吸滑出，悬浮舱使用灵动岛水滴膨胀", theme: theme) {
-                    Picker("默认形态", selection: Binding(
-                        get: { config.settings.clipboard.dropZoneMode },
-                        set: { value in config.update { $0.clipboard.dropZoneMode = value } }
-                    )) {
-                        ForEach(DropZoneMode.allCases, id: \.self) { mode in
-                            Text(mode.displayName).tag(mode)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 210)
-                }
-                SnapRowDivider(theme: theme)
-                SnapSettingRow("停靠边缘", theme: theme) {
-                    Picker("停靠边缘", selection: Binding(
+                SnapSettingRow("边缘唤醒感应条位置", subtitle: "悬浮舱可自由拖动并记住上次位置", theme: theme) {
+                    Picker("边缘唤醒感应条位置", selection: Binding(
                         get: { config.settings.clipboard.dropZoneEdge },
                         set: { value in config.update { $0.clipboard.dropZoneEdge = value } }
                     )) {
@@ -505,7 +491,7 @@ private struct GeneralSettings: View {
                     .frame(width: 156)
                 }
                 SnapRowDivider(theme: theme)
-                SnapSettingRow("拖近边缘自动滑出", subtitle: "从访达或浏览器拖文件靠近屏幕边缘时自动展开暂存空间", theme: theme) {
+                SnapSettingRow("拖近边缘自动唤出", subtitle: "从访达或浏览器拖文件靠近屏幕边缘时自动展开悬浮舱", theme: theme) {
                     SnapToggle(isOn: Binding(
                         get: { config.settings.clipboard.dropZoneAutoEdgeReveal },
                         set: { value in config.update { $0.clipboard.dropZoneAutoEdgeReveal = value } }

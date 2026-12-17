@@ -40,9 +40,24 @@ final class DropZoneAndPinEnhancementTests: XCTestCase {
         settings.clipboard.dropZoneMode = .floatingPod
         settings.clipboard.dropZoneEdge = .left
         settings.clipboard.dropZoneAutoEdgeReveal = false
+        settings.clipboard.dropZonePodX = 420
+        settings.clipboard.dropZonePodY = 310
 
         let encoded = try JSONEncoder().encode(settings)
         let decoded = try JSONDecoder().decode(Settings.self, from: encoded)
+        XCTAssertEqual(decoded.clipboard.dropZonePodX, 420)
+        XCTAssertEqual(decoded.clipboard.dropZonePodY, 310)
+
+        let pad = DropZonePanel.shadowPadding
+        let windowSize = CGSize(width: 278 + pad * 2, height: 380 + pad * 2)
+        let visible = CGRect(x: 0, y: 40, width: 1440, height: 830)
+        let restored = DropZonePanel.clampedSavedPodFrame(savedVisibleOrigin: CGPoint(x: 420, y: 310), windowSize: windowSize, visibleFrame: visible)
+        XCTAssertEqual(restored.minX + pad, 420, accuracy: 0.5)
+        XCTAssertEqual(restored.minY + pad, 310, accuracy: 0.5)
+
+        let clamped = DropZonePanel.clampedSavedPodFrame(savedVisibleOrigin: CGPoint(x: 5000, y: -200), windowSize: windowSize, visibleFrame: visible)
+        XCTAssertLessThanOrEqual(clamped.maxX - pad, visible.maxX - 8 + 0.5)
+        XCTAssertGreaterThanOrEqual(clamped.minY + pad, visible.minY + 8 - 0.5)
         XCTAssertEqual(decoded.clipboard.maxItems, 200)
         XCTAssertEqual(decoded.clipboard.dropZoneMode, .floatingPod)
         XCTAssertEqual(decoded.clipboard.dropZoneEdge, .left)
