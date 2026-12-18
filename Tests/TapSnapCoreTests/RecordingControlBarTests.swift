@@ -37,6 +37,40 @@ final class RecordingControlBarTests: XCTestCase {
     }
 
     @MainActor
+    func testRecordingBarHidesWithoutBlockingClicksAndReturnsOnHoverOrPause() {
+        _ = NSApplication.shared
+        let model = RecordControlBarModel()
+        let panel = RecordController.makeControlBar(for: display, displayFrame: display, visibleFrame: visible,
+                                                    model: model, theme: .light)
+        let original = panel.frame
+        let near = CGPoint(x: original.midX, y: original.midY)
+        let away = CGPoint(x: original.midX, y: original.maxY + 150)
+        func check(_ elapsed: TimeInterval, at pointer: CGPoint, dragging: Bool = false, hidden: Bool,
+                   line: UInt = #line) {
+            model.elapsed = elapsed
+            model.updateVisibility(pointer: pointer, mouseDown: dragging)
+            XCTAssertEqual(panel.ignoresMouseEvents, hidden, line: line)
+            XCTAssertEqual(panel.alphaValue, hidden ? 0 : 1, line: line)
+            XCTAssertEqual(panel.frame, original, line: line)
+        }
+        model.isBusy = false
+        check(0, at: away, hidden: false)
+        check(1.6, at: away, hidden: true)
+        check(2, at: near, dragging: true, hidden: true)
+        check(2.4, at: near, dragging: true, hidden: true)
+        check(3, at: near, hidden: true)
+        check(3.3, at: near, hidden: false)
+        check(3.6, at: away, hidden: false)
+        check(5, at: away, hidden: true)
+        model.isPaused = true
+        check(5, at: away, hidden: false)
+        model.isPaused = false
+        check(7, at: away, hidden: true)
+        model.isBusy = true
+        check(7, at: away, hidden: false)
+    }
+
+    @MainActor
     func testNativeControlBarRemainsCenteredAsRecordingStateChanges() async throws {
         _ = NSApplication.shared
         guard let screen = NSScreen.screens.first else { throw XCTSkip("录屏控制条需要 macOS WindowServer") }

@@ -16,5 +16,6 @@
     <Compile Include="../../TapSnap.Windows/Platform/Settings.cs" Link="Settings.cs" />
     <Compile Include="../../TapSnap.Windows/Platform/UpdateMetadata.cs" Link="UpdateMetadata.cs" />
     <Compile Include="../../TapSnap.Windows/Recording/RecordingStudioModel.cs" Link="RecordingStudioModel.cs" />
+    <Compile Include="../../TapSnap.Windows/Recording/RecordingControlVisibility.cs" Link="RecordingControlVisibility.cs" />
   </ItemGroup>
 </Project>

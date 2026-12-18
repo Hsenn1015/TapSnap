@@ -384,6 +384,50 @@ final class EditorDockLayoutTests: XCTestCase {
         XCTAssertFalse(controller.isSpacePressed)
     }
 
+    func testDraggingToolbarGripMovesOnlyTheBarAndKeepsItReachable() throws {
+        _ = NSApplication.shared
+        let visible = try XCTUnwrap(NSScreen.main?.visibleFrame)
+        let frame = CGRect(x: floor(visible.midX - 160), y: floor(visible.midY - 100), width: 320, height: 200)
+        let bitmap = try XCTUnwrap(CGContext(data: nil, width: 640, height: 400, bitsPerComponent: 8,
+            bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let config = ConfigStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        let controller = EditController(environment: AppEnvironment(config: config), image: try XCTUnwrap(bitmap.makeImage()),
+            scale: 2, style: EditItemStyle(), inPlace: true)
+        let (canvas, bar) = controller.makeInPlaceWindows(canvasFrame: frame, visibleFrame: visible)
+        defer { controller.close() }
+        let host = try XCTUnwrap(bar.contentView)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        let initial = bar.frame
+        let pad = EditController.floatingToolbarShadowPadding
+        let point = CGPoint(x: pad + 11, y: initial.height / 2)
+        let grip = try XCTUnwrap(host.hitTest(point))
+        let revision = controller.revision
+        func mouse(_ type: NSEvent.EventType, _ location: CGPoint) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                windowNumber: bar.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1))
+        }
+        grip.mouseDown(with: try mouse(.leftMouseDown, point))
+        grip.mouseDragged(with: try mouse(.leftMouseDragged, CGPoint(x: point.x, y: point.y + 90)))
+        grip.mouseUp(with: try mouse(.leftMouseUp, point))
+        let moved = initial.offsetBy(dx: 0, dy: 90)
+        XCTAssertEqual(bar.frame, moved)
+        XCTAssertEqual(canvas.frame, frame)
+        XCTAssertEqual(controller.revision, revision)
+        XCTAssertFalse(controller.canUndo)
+        controller.perform(.rectangle)
+        controller.repositionFloatingToolbar(contentSize: CGSize(width: 380, height: 88))
+        XCTAssertEqual(bar.frame.origin, moved.origin)
+
+        grip.mouseDown(with: try mouse(.leftMouseDown, point))
+        grip.mouseDragged(with: try mouse(.leftMouseDragged, CGPoint(x: -10000, y: 10000)))
+        grip.mouseUp(with: try mouse(.leftMouseUp, point))
+        XCTAssertTrue(visible.contains(bar.frame.insetBy(dx: pad, dy: pad)))
+        XCTAssertEqual(canvas.frame, frame)
+        XCTAssertEqual(controller.selectedTool, .rectangle)
+    }
+
     func testInPlaceDragMovesCanvasAndToolbarWithoutChangingTheDocument() throws {
         _ = NSApplication.shared
         let visible = try XCTUnwrap(NSScreen.main?.visibleFrame)

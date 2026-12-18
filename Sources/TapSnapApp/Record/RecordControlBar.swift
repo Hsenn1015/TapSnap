@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import TapSnapIcons
 import TapSnapTheme
@@ -5,6 +6,7 @@ import TapSnapUI
 import SwiftUI
 
 /// 录制控制条的状态。
+@MainActor
 final class RecordControlBarModel: ObservableObject {
     @Published var isPaused = false
     @Published var elapsed: TimeInterval = 0
@@ -18,11 +20,18 @@ final class RecordControlBarModel: ObservableObject {
     var onCancel: (() -> Void)?
 
     private var timer: Timer?
+    weak var panel: NSPanel?
+    private var lastInteraction: TimeInterval = 0
+    private var hoverBegan: TimeInterval?
+    private var restingPointer: CGPoint?
 
     func startTimer(elapsed: @escaping @MainActor () -> TimeInterval) {
         stopTimer()
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.elapsed = elapsed() }
+            MainActor.assumeIsolated {
+                self?.elapsed = elapsed()
+                self?.updateVisibility(pointer: NSEvent.mouseLocation, mouseDown: NSEvent.pressedMouseButtons != 0)
+            }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -31,6 +40,33 @@ final class RecordControlBarModel: ObservableObject {
     func stopTimer() {
         timer?.invalidate()
         timer = nil
+        showControls()
+    }
+
+    func showControls() {
+        lastInteraction = elapsed
+        hoverBegan = nil
+        restingPointer = NSEvent.mouseLocation
+        panel?.alphaValue = 1
+        panel?.ignoresMouseEvents = false
+    }
+
+    func updateVisibility(pointer: CGPoint, mouseDown: Bool) {
+        guard let panel else { return }
+        // 点击开始或继续后，停在原处的指针不应让控制条一直显示。
+        if pointer != restingPointer { restingPointer = nil }
+        let near = restingPointer == nil && panel.frame.insetBy(dx: -8, dy: -8).contains(pointer)
+        if !near || mouseDown { hoverBegan = nil }
+        else if hoverBegan == nil { hoverBegan = elapsed }
+        // 短暂经过和拖动穿过隐藏的控制条时，让鼠标继续操作下方应用。
+        let hovering = hoverBegan.map { elapsed - $0 >= 0.2 } ?? false
+        if isPaused || isBusy || (near && (!panel.ignoresMouseEvents || hovering)) {
+            lastInteraction = elapsed
+        }
+        let hidden = elapsed - lastInteraction >= 1.5
+        guard panel.ignoresMouseEvents != hidden else { return }
+        panel.ignoresMouseEvents = hidden
+        panel.alphaValue = hidden ? 0 : 1
     }
 
     var elapsedText: String {

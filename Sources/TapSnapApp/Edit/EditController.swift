@@ -70,6 +70,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     @Published private var inPlaceVisibleFrame: CGRect = .zero
     var inPlaceToolbarWidth: CGFloat { max(280, inPlaceVisibleFrame.width - 20) }
     private var toolbarContentSize: CGSize = .zero
+    private var toolbarOffset: CGSize?
     private(set) var isSpacePressed = false {
         didSet {
             if oldValue != isSpacePressed, let canvas = window?.firstResponder as? EditItemLayerView {
@@ -272,6 +273,7 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
 
     func makeInPlaceWindows(canvasFrame: CGRect, visibleFrame: CGRect) -> (canvas: NSWindow, toolbar: NSPanel) {
         inPlaceVisibleFrame = visibleFrame
+        toolbarOffset = nil
         let canvas = InPlaceEditorWindow(
             contentRect: canvasFrame,
             styleMask: [.borderless],
@@ -349,12 +351,24 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
         repositionFloatingToolbar(contentSize: toolbarContentSize)
     }
 
+    func moveFloatingToolbar(to origin: CGPoint) {
+        toolbarOffset = CGSize(width: origin.x - inPlaceCanvasFrame.minX, height: origin.y - inPlaceCanvasFrame.minY)
+        repositionFloatingToolbar(contentSize: toolbarContentSize)
+    }
+
     func repositionFloatingToolbar(contentSize: CGSize) {
         guard isPresentingInPlace, let toolbar = floatingToolbarWindow,
               contentSize.width > 10, contentSize.height > 10
         else { return }
         toolbarContentSize = contentSize
-        let target = Self.inPlaceToolbarFrame(for: inPlaceCanvasFrame, contentSize: contentSize, visible: inPlaceVisibleFrame)
+        var target = Self.inPlaceToolbarFrame(for: inPlaceCanvasFrame, contentSize: contentSize, visible: inPlaceVisibleFrame)
+        if let offset = toolbarOffset {
+            // 锚定工具栏左下角，裁剪和隐私面板在上方展开时不移动手柄。
+            let inset = 10 - Self.floatingToolbarShadowPadding
+            let area = inPlaceVisibleFrame.insetBy(dx: inset, dy: inset)
+            target.origin.x = max(area.minX, min(inPlaceCanvasFrame.minX + offset.width, area.maxX - target.width))
+            target.origin.y = max(area.minY, min(inPlaceCanvasFrame.minY + offset.height, area.maxY - target.height))
+        }
         guard abs(toolbar.frame.minX - target.minX) > 0.5
             || abs(toolbar.frame.minY - target.minY) > 0.5
             || abs(toolbar.frame.width - target.width) > 0.5

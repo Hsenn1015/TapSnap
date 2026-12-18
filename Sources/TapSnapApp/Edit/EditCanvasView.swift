@@ -170,6 +170,7 @@ struct EditInPlaceCanvasView: View {
 /// 原位直编的独立悬浮工具条：紧贴选区下方（空间不足自动翻到上方），沿用选区栏同款浮岛风格。
 struct EditInPlaceToolbarView: View {
     private static let toolbarModel = ActionsBarModel(overflow: [.exportImage, .combineImages] + ActionsBarModel.defaultOverflow)
+    private static let gripWidth: CGFloat = 26
 
     @ObservedObject var controller: EditController
     @ObservedObject private var config: ConfigStore
@@ -187,7 +188,7 @@ struct EditInPlaceToolbarView: View {
 
     static func initialContentSize(for controller: EditController, maxWidth: CGFloat) -> CGSize {
         let style = controller.environment.config.settings.capture.selectionToolbarStyle
-        let layout = Self.toolbarModel.layout(availableWidth: maxWidth, style: style)
+        let layout = Self.toolbarModel.layout(availableWidth: maxWidth - gripWidth, style: style)
         var height = layout.height
         if controller.privacy.phase != .idle {
             height += PrivacyStatusView.height + 6
@@ -195,7 +196,7 @@ struct EditInPlaceToolbarView: View {
         if controller.isCropping {
             height += 32 + 6
         }
-        return CGSize(width: max(layout.width, controller.privacy.phase == .idle ? 0 : 320), height: height)
+        return CGSize(width: max(layout.width + gripWidth, controller.privacy.phase == .idle ? 0 : 320), height: height)
     }
 
     var body: some View {
@@ -203,7 +204,7 @@ struct EditInPlaceToolbarView: View {
         let style = config.settings.capture.selectionToolbarStyle
         let availableWidth = controller.inPlaceToolbarWidth
         let layout = Self.toolbarModel.layout(
-            availableWidth: availableWidth,
+            availableWidth: availableWidth - Self.gripWidth,
             style: style,
             isExpanded: isMinimalExpanded
         )
@@ -235,7 +236,7 @@ struct EditInPlaceToolbarView: View {
                 PrivacyStatusView(controller: controller, privacy: privacy, theme: theme, locate: { rect in
                     controller.canvasViewport?.canvas.scrollToFinding(rect)
                 })
-                .frame(minWidth: min(availableWidth, max(320, layout.width)))
+                .frame(minWidth: min(availableWidth, max(320, layout.width + Self.gripWidth)))
                 .background(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .fill(theme.token(.popover).opacity(0.94))
@@ -273,6 +274,15 @@ struct EditInPlaceToolbarView: View {
             .accessibilityElement(children: .contain)
             .accessibilityLabel("标注工具栏")
             .accessibilityIdentifier("editor-toolbar")
+            .padding(.leading, Self.gripWidth)
+            .overlay(alignment: .leading) {
+                EditorToolbarGrip(controller: controller)
+                    .frame(width: Self.gripWidth - 4, height: min(36, layout.height))
+                    .background(theme.token(.popover), in: Capsule())
+                    .overlay { Capsule().strokeBorder(theme.token(.border), lineWidth: 1).allowsHitTesting(false) }
+                    .accessibilityLabel("移动标注工具栏")
+                    .help("拖动以移动标注工具栏")
+            }
         }
         .fixedSize()
         .background {
@@ -287,6 +297,49 @@ struct EditInPlaceToolbarView: View {
         .padding(EditController.floatingToolbarShadowPadding)
         .onChange(of: controller.selectedTool) { _, tool in
             if controller.openFloatingStyle != tool { controller.openFloatingStyle = nil }
+        }
+    }
+}
+
+private struct EditorToolbarGrip: NSViewRepresentable {
+    let controller: EditController
+
+    func makeNSView(context: Context) -> GripView { GripView() }
+    func updateNSView(_ view: GripView, context: Context) { view.controller = controller }
+
+    final class GripView: NSView {
+        weak var controller: EditController?
+        private var anchor: CGPoint?
+
+        override var mouseDownCanMoveWindow: Bool { false }
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.secondaryLabelColor.setFill()
+            for x in [-2.5, 2.5] {
+                for y in [-5.0, 0, 5] {
+                    NSBezierPath(ovalIn: CGRect(x: bounds.midX + x - 1.25, y: bounds.midY + y - 1.25,
+                                                width: 2.5, height: 2.5)).fill()
+                }
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            controller?.openFloatingStyle = nil
+            anchor = event.locationInWindow
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let anchor, let window else { return }
+            let pointer = window.convertPoint(toScreen: event.locationInWindow)
+            NSCursor.closedHand.set()
+            controller?.moveFloatingToolbar(to: CGPoint(x: pointer.x - anchor.x, y: pointer.y - anchor.y))
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            anchor = nil
+            NSCursor.openHand.set()
         }
     }
 }

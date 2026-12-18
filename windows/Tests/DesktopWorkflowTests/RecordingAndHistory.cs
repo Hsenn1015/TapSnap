@@ -300,6 +300,7 @@ internal static partial class Program
     {
         Window? marker = null;
         RecordingWindow? recorder = null;
+        var cursor = Desktop.Cursor;
         try
         {
             int w = fixture.PixelWidth, h = fixture.PixelHeight;
@@ -324,14 +325,27 @@ internal static partial class Program
             var result = new TaskCompletionSource<RecordingPreview>();
             recorder = new RecordingWindow(seam, new Settings { RecordCursor = false, RecordFrameRate = 60 },
                 preview => result.TrySetResult(preview));
+            Require(SetCursorPos(seam.Left, seam.Top), "Cannot position cursor away from recording controls.");
             recorder.Show();
-            await Task.Delay(600);
+            await Until(() => !recorder.IsVisible, "idle recording controls hide");
+            Require(Desktop.TryWindowBounds(recorder, out var controls), "Cannot locate hidden controls.");
+            Require(SetCursorPos(controls.Left + controls.Width / 2, controls.Top + controls.Height / 2),
+                "Cannot hover over recording controls.");
+            await Until(() => recorder.IsVisible, "hover restores recording controls");
+            var pause = ButtonNamed(recorder, "暂停录制");
+            Invoke(pause);
+            Require(SetCursorPos(seam.Left, seam.Top), "Cannot leave recording controls.");
+            await Task.Delay(1700);
+            Require(recorder.IsVisible && Equals(pause.ToolTip, "继续录制"), "Pause must keep the controls visible.");
+            Invoke(pause);
+            await Until(() => !recorder.IsVisible, "recording controls hide again after resume");
             recorder.Finish();
             return await result.Task.WaitAsync(TimeSpan.FromSeconds(10));
         }
         finally
         {
-            if (recorder?.IsVisible == true) recorder.Close();
+            if (recorder?.IsLoaded == true) recorder.Close();
+            if (recorder != null) SetCursorPos(cursor.X, cursor.Y);
             marker?.Close();
         }
     }

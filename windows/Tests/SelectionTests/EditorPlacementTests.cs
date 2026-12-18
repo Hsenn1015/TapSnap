@@ -32,6 +32,27 @@ internal static class EditorPlacementTests
 
         var single = new EditorPlacement(new Rectangle(-500, 20, 500, 400), monitors, leftWork);
         Check(single.Available == leftWork, "Touching an adjacent edge is still a single-screen selection.");
+        foreach (double dpi in new[] { 1, 1.25, 1.5, 1.75, 2 })
+        {
+            foreach (var size in new[] { new Size(413, 97), new Size(1920, 1080), new Size(73, 12) })
+            {
+                var dips = EditorPlacement.InPlaceSize(size, dpi);
+                Check(Math.Round(dips.Width * dpi) == size.Width && Math.Round(dips.Height * dpi) == size.Height,
+                    $"The native canvas must still cover {size} pixels at {dpi:P0}.");
+            }
+        }
+        var shot = new Rectangle(-1600, 180, 720, 300);
+        var bar = new Size(890, 64);
+        var manual = new Point(60, -40);
+        var dragged = EditorPlacement.ToolbarOrigin(shot, leftWork, bar, 1.5, manual);
+        var expanded = EditorPlacement.ToolbarOrigin(shot, leftWork, new Size(940, 120), 1.5, manual);
+        Check(dragged == new Point(-1540, 76) && expanded == new Point(-1540, 20),
+            "A dragged toolbar keeps its bottom-left grip anchored as status rows expand.");
+        foreach (var corner in new[] { new Point(-5000, 5000), new Point(5000, -5000) })
+            Check(leftWork.Contains(new Rectangle(EditorPlacement.ToolbarOrigin(shot, leftWork, bar, 1.5, corner), bar)),
+                "The grip and finish button stay reachable at both corners of a secondary display.");
+        Check(EditorPlacement.ToolbarOrigin(shot, leftWork, bar, 1.5, null) == new Point(-1685, 495),
+            "Until the first drag the toolbar follows the capture.");
         var edge = single.Align(new Rectangle(-2900, -300, 800, 400), 15, 376);
         Check(edge.Location == leftWork.Location, "Single-monitor capture still respects its taskbar.");
 

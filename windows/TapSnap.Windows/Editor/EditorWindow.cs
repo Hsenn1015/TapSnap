@@ -31,8 +31,11 @@ public sealed partial class EditorWindow : Window
     private readonly Border toolbarDock;
     private readonly Grid body = new();
     private bool inPlaceMode;
+    private const double ToolbarGripWidth = 22;
+    private const double ToolbarShadowPadding = 16;
     private double inPlaceToolbarMaxWidth = 680;
     private Window? inPlaceToolbarWindow;
+    private System.Drawing.Point? toolbarOffset;
     private ScreenRect inPlaceAnchor;
     private (System.Drawing.Point Cursor, ScreenRect Bounds)? inPlaceDrag;
     private readonly ScrollViewer canvasViewport;
@@ -337,26 +340,27 @@ public sealed partial class EditorWindow : Window
         ResizeMode = ResizeMode.NoResize;
         Topmost = true;
         ShowInTaskbar = false;
-        MinWidth = 24;
-        MinHeight = 24;
+        MinWidth = MinHeight = 0;
         WindowStartupLocation = WindowStartupLocation.Manual;
-        Width = Math.Max(24, captured.Width / dpi);
-        Height = Math.Max(24, captured.Height / dpi);
+        (Width, Height) = EditorPlacement.InPlaceSize(captured.Size, dpi);
 
-        canvas.CanvasPadding = 0;
+        canvas.InPlace = true;
         canvasViewport.Background = Brushes.Transparent;
         zoomControls.Visibility = Visibility.Collapsed;
 
-        // 将画布包一层 1.5px 极细强调描边，无标题栏无灰底留白
+        // 描边叠在画布上，不能占用选区像素，否则细长截图会被等比缩小。
         root.Children.Remove(status);
         root.Children.Remove(toolbarDock);
         root.Children.Remove(canvasViewport);
-        Content = new Border
+        var stage = new Grid();
+        stage.Children.Add(canvasViewport);
+        stage.Children.Add(new Border
         {
             BorderBrush = SnapTheme.Brush(0x0a84ffu, 224),
             BorderThickness = new Thickness(1.5),
-            Child = canvasViewport
-        };
+            IsHitTestVisible = false
+        });
+        Content = stage;
 
         // 独立无边框悬浮工具栏窗口
         status.CornerRadius = new CornerRadius(10);
@@ -382,7 +386,7 @@ public sealed partial class EditorWindow : Window
         var stack = new StackPanel
         {
             Orientation = Orientation.Vertical,
-            Margin = new Thickness(16),
+            Margin = new Thickness(ToolbarShadowPadding),
             HorizontalAlignment = HorizontalAlignment.Center
         };
         stack.Children.Add(status);
@@ -401,10 +405,11 @@ public sealed partial class EditorWindow : Window
             WindowStartupLocation = WindowStartupLocation.Manual,
             Content = stack
         };
+        ((DockPanel)toolbarDock.Child).Children.Insert(0, CreateToolbarGrip(barWindow));
         barWindow.PreviewKeyDown += HandleKey;
         barWindow.SourceInitialized += (_, _) => Desktop.DisableTransitions(barWindow);
         barWindow.SizeChanged += (_, _) => PositionInPlaceToolbar();
-        barWindow.DpiChanged += (_, _) => PositionInPlaceToolbar();
+        barWindow.DpiChanged += (_, _) => Dispatcher.InvokeAsync(PositionInPlaceToolbar, DispatcherPriority.Loaded);
         inPlaceToolbarWindow = barWindow;
 
         LocationChanged += (_, _) => PositionInPlaceToolbar();
@@ -414,11 +419,20 @@ public sealed partial class EditorWindow : Window
             Desktop.DisableTransitions(this);
             Desktop.Place(this, captured);
         };
+        // WPF may apply a suggested, rescaled HWND rectangle when crossing a DPI boundary.
+        // Keep the selection in desktop pixels and only convert to DIPs for the current HWND.
+        void AlignCanvas()
+        {
+            if (!IsVisible) return;
+            (Width, Height) = EditorPlacement.InPlaceSize(inPlaceAnchor.Size, VisualTreeHelper.GetDpi(this).DpiScaleX);
+            if (!Desktop.TryWindowBounds(this, out var frame) || frame != inPlaceAnchor) Desktop.Place(this, inPlaceAnchor);
+        }
+        DpiChanged += (_, _) => Dispatcher.InvokeAsync(AlignCanvas, DispatcherPriority.Loaded);
         RoutedEventHandler? onLoaded = null;
         onLoaded = (_, _) =>
         {
             Loaded -= onLoaded;
-            if (!Desktop.TryWindowBounds(this, out var frame) || frame != captured) Desktop.Place(this, captured);
+            AlignCanvas();
             LayoutToolbar(force: true);
             if (inPlaceToolbarWindow is { } bar)
             {
@@ -433,12 +447,48 @@ public sealed partial class EditorWindow : Window
         RefreshSurface();
     }
 
-    private static double ToolbarWidthFor(ScreenRect work, double dpi) => Math.Clamp(work.Width / dpi - 32, 360, 820);
+    private static double ToolbarWidthFor(ScreenRect work, double dpi) =>
+        Math.Clamp(work.Width / dpi - 38 - ToolbarGripWidth, 240, 820);
+
+    private Border CreateToolbarGrip(Window bar)
+    {
+        var grip = new Border
+        {
+            Width = ToolbarGripWidth, Background = Brushes.Transparent, Cursor = Cursors.SizeAll,
+            Child = ToolbarGlyph.Make("grip", 17, palette.Muted), ToolTip = "拖动以移动标注工具栏"
+        };
+        AutomationProperties.SetName(grip, "移动标注工具栏");
+        System.Drawing.Point anchor = default;
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            if (!Desktop.TryWindowBounds(bar, out var frame) || !grip.CaptureMouse()) return;
+            CloseStylePopup();
+            int pad = (int)Math.Round(ToolbarShadowPadding * VisualTreeHelper.GetDpi(bar).DpiScaleX);
+            var cursor = Desktop.Cursor;
+            anchor = new(cursor.X - frame.Left - pad, cursor.Y - frame.Bottom + pad);
+            e.Handled = true;
+        };
+        grip.MouseMove += (_, e) =>
+        {
+            if (!grip.IsMouseCaptured) return;
+            var cursor = Desktop.Cursor;
+            var offset = new System.Drawing.Point(cursor.X - anchor.X - inPlaceAnchor.Left, cursor.Y - anchor.Y - inPlaceAnchor.Top);
+            if (toolbarOffset == offset) return;
+            toolbarOffset = offset;
+            PositionInPlaceToolbar();
+            e.Handled = true;
+        };
+        grip.MouseLeftButtonUp += (_, e) =>
+        {
+            grip.ReleaseMouseCapture();
+            e.Handled = true;
+        };
+        return grip;
+    }
 
     private void PositionInPlaceToolbar()
     {
         if (!inPlaceMode || inPlaceToolbarWindow is not { IsVisible: true } bar) return;
-        if (Desktop.TryWindowBounds(this, out var frame)) inPlaceAnchor = frame;
         var screen = System.Windows.Forms.Screen.FromRectangle(inPlaceAnchor);
         var work = screen.WorkingArea;
         double dpi = VisualTreeHelper.GetDpi(bar).DpiScaleX;
@@ -451,27 +501,11 @@ public sealed partial class EditorWindow : Window
             LayoutToolbar();
         }
 
-        double padDip = 16;
-        double contentW = Math.Max(120, bar.ActualWidth - padDip * 2);
-        double contentH = Math.Max(40, bar.ActualHeight - padDip * 2);
-        int wPx = (int)Math.Ceiling(contentW * dpi);
-        int hPx = (int)Math.Ceiling(contentH * dpi);
-        int padPx = (int)Math.Round(padDip * dpi);
-        int gapPx = (int)Math.Round(10 * dpi);
-        int marginPx = (int)Math.Round(10 * dpi);
-
-        int minX = work.Left + marginPx;
-        int maxX = Math.Max(minX, work.Right - marginPx - wPx);
-        int x = Math.Clamp(inPlaceAnchor.Left + (inPlaceAnchor.Width - wPx) / 2, minX, maxX);
-
-        int belowY = inPlaceAnchor.Bottom + gapPx;
-        int aboveY = inPlaceAnchor.Top - gapPx - hPx;
-        int y;
-        if (belowY + hPx <= work.Bottom - marginPx) y = belowY;
-        else if (aboveY >= work.Top + marginPx) y = aboveY;
-        else y = Math.Clamp(inPlaceAnchor.Bottom - hPx - (int)Math.Round(14 * dpi), work.Top + marginPx, Math.Max(work.Top + marginPx, work.Bottom - hPx - marginPx));
-
-        Desktop.Place(bar, new ScreenRect(x - padPx, y - padPx, wPx + padPx * 2, hPx + padPx * 2), keepSize: true, raiseTopmost: true);
+        int pad = (int)Math.Round(ToolbarShadowPadding * dpi);
+        var size = new System.Drawing.Size((int)Math.Ceiling(bar.ActualWidth * dpi) - 2 * pad,
+                                           (int)Math.Ceiling(bar.ActualHeight * dpi) - 2 * pad);
+        var origin = EditorPlacement.ToolbarOrigin(inPlaceAnchor, work, size, dpi, toolbarOffset);
+        Desktop.Place(bar, ScreenRect.Inflate(new ScreenRect(origin, size), pad, pad), keepSize: true, raiseTopmost: true);
     }
 
     public void AnchorToCapture(ScreenRect captured, bool opensWithPrivacyScan)
@@ -1152,10 +1186,10 @@ public sealed partial class EditorWindow : Window
         bool spaceHeld = Keyboard.IsKeyDown(Key.Space) && Keyboard.Modifiers == ModifierKeys.None;
         if ((spaceHeld || args.ClickCount < 2) &&
             EditorPlacement.AllowsInPlaceMove(inPlaceMode, tool, spaceHeld, hit >= 0 || selectedGrip.HasValue, wasEditingText) &&
-            Desktop.TryWindowBounds(this, out var frame) && canvas.CaptureMouse())
+            canvas.CaptureMouse())
         {
             if (!spaceHeld && selected >= 0) { Select(-1); RefreshSurface(); }
-            inPlaceDrag = (Desktop.Cursor, frame);
+            inPlaceDrag = (Desktop.Cursor, inPlaceAnchor);
             canvas.Cursor = Cursors.SizeAll;
             args.Handled = true;
             return;
@@ -1246,7 +1280,9 @@ public sealed partial class EditorWindow : Window
         }
         var target = drag.Bounds;
         target.Offset(dx, dy);
-        if (target.Location != inPlaceAnchor.Location) Desktop.Place(this, target, keepSize: true);
+        if (target.Location == inPlaceAnchor.Location) return;
+        inPlaceAnchor = target;
+        Desktop.Place(this, target);
     }
 
     private void CanvasMove(object sender, MouseEventArgs args)
@@ -1602,7 +1638,8 @@ public sealed partial class EditorWindow : Window
             if (inPlaceDrag is { } drag)
             {
                 EndDrag();
-                Desktop.Place(this, drag.Bounds);
+                inPlaceAnchor = drag.Bounds;
+                Desktop.Place(this, inPlaceAnchor);
             }
             else if (start is not null) CancelDrag();
             else if (polygon.Count > 0) { polygon.Clear(); draft = null; }

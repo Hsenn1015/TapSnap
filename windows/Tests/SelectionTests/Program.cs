@@ -55,6 +55,29 @@ var fullScreenControls = SelectionGeometry.PlaceRecordingControls(largeWorkArea,
 Check(fullScreenControls == new Rectangle(-2164, -2060, 488, 116),
     "录满显示器时，录屏按钮完整地留在录制显示器内");
 
+var controls = new RecordingControlVisibility();
+var overBar = new Point(fullScreenControls.Left + 30, fullScreenControls.Top + 20);
+var outsideBar = new Point(-1800, -1200);
+bool VisibleAt(double time, Point cursor, bool mouseDown = false) =>
+    controls.Update(time, fullScreenControls, cursor, mouseDown);
+controls.Reveal(0, overBar);
+Check(VisibleAt(0, overBar) && !VisibleAt(1.6, overBar) && !VisibleAt(2, overBar),
+    "鼠标留在开始按钮上，录屏控制条也会自动隐藏");
+Check(!VisibleAt(2.1, outsideBar) && !VisibleAt(2.2, overBar, true) && !VisibleAt(2.5, overBar, true) &&
+      !VisibleAt(3, overBar) && !VisibleAt(3.1, outsideBar),
+    "拖动和短暂划过不会唤出录屏控制条");
+Check(!VisibleAt(4, overBar) && VisibleAt(4.3, overBar) && VisibleAt(4.6, outsideBar) && !VisibleAt(6, outsideBar),
+    "悬停唤出，离开后再次隐藏录屏控制条");
+controls.Reveal(7, overBar);
+Check(VisibleAt(7, outsideBar) && !VisibleAt(9, outsideBar),
+    "继续录制后重新计算控制条的显示时间");
+Check(!RecordingControlVisibility.CanUseCachedFrame(false, fullScreenControls, largeWorkArea) &&
+      !RecordingControlVisibility.CanUseCachedFrame(false, Rectangle.Empty, largeWorkArea),
+    "窗口无法排除时，控制条刚隐藏或位置未知也不使用可能含有操作栏的旧帧");
+Check(RecordingControlVisibility.CanUseCachedFrame(true, fullScreenControls, largeWorkArea) &&
+      RecordingControlVisibility.CanUseCachedFrame(false, sideControls, fullHeightRecording),
+    "控制条已被系统排除或位于录制区外时可继续使用原生采集");
+
 foreach (bool copies in new[] { true, false })
 foreach (int width in new[] { 240, 396, 760, 1600 })
 {

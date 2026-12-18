@@ -22,6 +22,7 @@ internal sealed class RecordingWindow : Window
     private readonly int rate;
     private readonly DispatcherTimer timer;
     private readonly Stopwatch clock = new();
+    private readonly RecordingControlVisibility controls = new();
     private readonly RecordingFrames frames;
     private readonly ScreenRect captureRegion;
     private readonly ScreenRect monitor;
@@ -122,6 +123,7 @@ internal sealed class RecordingWindow : Window
         }, DispatcherPriority.Input);
         Loaded += async (_, _) =>
         {
+            if (started) return;
             try
             {
                 PlaceControls();
@@ -145,6 +147,7 @@ internal sealed class RecordingWindow : Window
                 status.Text = "00:00";
                 pause.IsEnabled = confirm.IsEnabled = true;
                 UpdateIndicator(true);
+                RevealControls();
                 CaptureFrame();
             }
             catch (Exception error)
@@ -190,11 +193,32 @@ internal sealed class RecordingWindow : Window
         Desktop.Place(this, bounds, keepSize: true, raiseTopmost: true);
     }
 
+    internal void RevealControls()
+    {
+        controls.Reveal(clock.Elapsed.TotalSeconds, Desktop.Cursor);
+        if (!IsVisible) Show();
+    }
+
+    private void UpdateControlVisibility(double elapsed, ScreenRect bounds)
+    {
+        int margin = (int)Math.Round(8 * VisualTreeHelper.GetDpi(this).DpiScaleX);
+        bool mouseDown = System.Windows.Forms.Control.MouseButtons != System.Windows.Forms.MouseButtons.None;
+        bool visible = controls.Update(elapsed, ScreenRect.Inflate(bounds, margin, margin), Desktop.Cursor, mouseDown);
+        if (visible == IsVisible) return;
+        if (visible) Show();
+        else
+        {
+            Hide();
+            if (!controlsExcluded) Desktop.Flush();
+        }
+    }
+
     private void TogglePause()
     {
         if (!started || finishing) return;
         if (clock.IsRunning) { clock.Stop(); timer.Stop(); audio?.SetPaused(true); }
         else { clock.Start(); timer.Start(); audio?.SetPaused(false); }
+        RevealControls();
         pause.Content = ToolbarGlyph.Make(clock.IsRunning ? "pause" : "play");
         pause.ToolTip = clock.IsRunning ? "暂停录制" : "继续录制";
         if (outline != null) outline.Opacity = clock.IsRunning ? 1 : 0.45;
@@ -282,20 +306,23 @@ internal sealed class RecordingWindow : Window
         try
         {
             var time = clock.Elapsed;
+            if (Desktop.TryWindowBounds(this, out var bounds)) UpdateControlVisibility(time.TotalSeconds, bounds);
+            bool allowCached = RecordingControlVisibility.CanUseCachedFrame(controlsExcluded, bounds, captureRegion);
+            if (!allowCached && nativeCapture != null)
+            {
+                nativeCapture.Dispose();
+                nativeCapture = null;
+            }
             BitmapSource source;
             var frame = nativeCapture?.LatestFrame;
             bool useNative = frame != null && frame.PixelWidth == monitor.Width && frame.PixelHeight == monitor.Height;
             if (useNative)
                 source = new CroppedBitmap(frame!, new Int32Rect(captureRegion.X - monitor.X, captureRegion.Y - monitor.Y,
                     captureRegion.Width, captureRegion.Height));
+            else if (!allowCached && IsVisible)
+                source = Desktop.CaptureWithoutWindow(captureRegion, this);
             else
-            {
-                bool overlaps = !controlsExcluded && Desktop.TryWindowBounds(this, out var bounds) && bounds.IntersectsWith(captureRegion);
-                double opacity = Opacity;
-                if (overlaps) { Opacity = 0; Desktop.Flush(); }
-                try { source = Desktop.Capture(captureRegion); }
-                finally { if (overlaps) Opacity = opacity; }
-            }
+                source = Desktop.Capture(captureRegion);
             var rendered = input.Render(source, captureRegion, time, camera?.Latest, cursorAlreadyCaptured: useNative);
             // The spool timestamps images on change. Preserve the first frame after an overlay disappears.
             var unmodified = useNative && ReferenceEquals(rendered, source) ? frame : null;
@@ -324,6 +351,7 @@ internal sealed class RecordingWindow : Window
         finishing = true;
         clock.Stop();
         timer.Stop();
+        RevealControls();
         audio?.SetPaused(true);
         frames.Stop();
         UpdateIndicator(false);

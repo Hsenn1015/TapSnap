@@ -16,6 +16,24 @@ internal sealed class EditorPlacement
         bool hitAnnotation, bool editingText) =>
         inPlace && !editingText && (spaceHeld || activeTool is null && !hitAnnotation);
 
+    internal static (double Width, double Height) InPlaceSize(Size pixels, double scale) =>
+        (pixels.Width / scale, pixels.Height / scale);
+
+    // Manual offsets anchor the bottom-left of the visible bar, below any status rows.
+    internal static Point ToolbarOrigin(Rectangle canvas, Rectangle work, Size bar, double scale, Point? offset)
+    {
+        int margin = (int)Math.Round(10 * scale);
+        int x = canvas.Left + (offset?.X ?? (canvas.Width - bar.Width) / 2);
+        int y;
+        if (offset is { } manual) y = canvas.Top + manual.Y - bar.Height;
+        else if (canvas.Bottom + margin + bar.Height <= work.Bottom - margin) y = canvas.Bottom + margin;
+        else if (canvas.Top - margin - bar.Height >= work.Top + margin) y = canvas.Top - margin - bar.Height;
+        else y = canvas.Bottom - bar.Height - (int)Math.Round(14 * scale);
+        int left = work.Left + margin, top = work.Top + margin;
+        return new Point(Math.Clamp(x, left, Math.Max(left, work.Right - margin - bar.Width)),
+                         Math.Clamp(y, top, Math.Max(top, work.Bottom - margin - bar.Height)));
+    }
+
     internal EditorPlacement(Rectangle capture, IEnumerable<(Rectangle Bounds, Rectangle Work)> monitors, Rectangle fallback)
     {
         workAreas = monitors.Where(m => m.Bounds.IntersectsWith(capture) && m.Work.Width > 0 && m.Work.Height > 0)

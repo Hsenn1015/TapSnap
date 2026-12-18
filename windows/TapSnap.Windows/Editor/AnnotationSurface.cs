@@ -22,7 +22,8 @@ internal sealed class AnnotationSurface : FrameworkElement
     private readonly Brush backdrop;
     private readonly List<PrivacyBadgeHit> activeBadges = new();
     internal const double Padding = 6;
-    internal double CanvasPadding { get; set; } = Padding;
+    internal bool InPlace { get; set; }
+    private double CanvasPadding => InPlace ? 0 : Padding;
     internal IReadOnlyList<Annotation> Items { get; set; } = Array.Empty<Annotation>();
     internal IReadOnlyList<PendingRedaction> Candidates { get; set; } = Array.Empty<PendingRedaction>();
     internal Annotation? Draft { get; set; }
@@ -243,9 +244,17 @@ internal sealed class AnnotationSurface : FrameworkElement
     {
         var width = image.PixelWidth;
         var height = image.PixelHeight;
+        double dpiX = InPlace && image.DpiX > 0 ? image.DpiX : 96;
+        double dpiY = InPlace && image.DpiY > 0 ? image.DpiY : 96;
         var visual = new DrawingVisual();
-        using (var context = visual.RenderOpen()) DrawDocument(context, preview: false);
-        var result = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        using (var context = visual.RenderOpen())
+        {
+            // 标注坐标以原图像素为单位。抵消渲染目标的 DPI 缩放，同时保留截图的显示尺寸。
+            context.PushTransform(new ScaleTransform(96 / dpiX, 96 / dpiY));
+            DrawDocument(context, preview: false);
+            context.Pop();
+        }
+        var result = new RenderTargetBitmap(width, height, dpiX, dpiY, PixelFormats.Pbgra32);
         result.Render(visual);
         result.Freeze();
         if (!crop || Crop is not Rect requested) return result;

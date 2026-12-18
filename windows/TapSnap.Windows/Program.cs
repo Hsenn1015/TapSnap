@@ -961,7 +961,7 @@ internal sealed class TapSnapHost : IDisposable
 
     private void StartRecording(DrawingRect region)
     {
-        if (recording != null) { recording.Activate(); return; }
+        if (recording != null) { recording.RevealControls(); recording.Activate(); return; }
         var panel = new RecordingWindow(region, settings, preview =>
         {
             recent?.Dispose();

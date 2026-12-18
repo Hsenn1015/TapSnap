@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -26,6 +27,7 @@ internal static partial class Program
                 CheckBottomMarginCrop();
                 CheckDetachedCropReleasesSource();
                 CheckGalleryDrop();
+                await CheckInPlacePixels();
                 await CheckInPlaceEditor();
                 await CheckPinActions();
                 if (!FindMonitorSeam(640, 320).IsEmpty)
@@ -78,6 +80,40 @@ internal static partial class Program
         Console.WriteLine("PASS gallery desktop, application, Alt and cancelled drops.");
     }
 
+    private static async Task CheckInPlacePixels()
+    {
+        foreach (var (_, screen) in Desktop.Monitors())
+        {
+            const int width = 413, height = 97;
+            var capture = new DrawingRect(screen.Left + (screen.Width - width) / 2,
+                screen.Top + (screen.Height - height) / 2, width, height);
+            double dpi = 96 * Desktop.ScaleForMonitor(screen);
+            var pixels = new byte[width * height * 4];
+            pixels[^4] = 255;
+            var bitmap = BitmapSource.Create(width, height, dpi, dpi, PixelFormats.Bgr32, null, pixels, width * 4);
+            var editor = new EditorWindow(bitmap, _ => { }, _ => { }, _ => { }, () => { }, () => { }, _ => { });
+            editor.AnchorInPlace(capture, false);
+            editor.Show();
+            try
+            {
+                await editor.Dispatcher.InvokeAsync(editor.UpdateLayout, DispatcherPriority.ApplicationIdle);
+                var canvas = Descendants<AnnotationSurface>(editor).Single();
+                var start = canvas.PointToScreen(canvas.ToWindow(new Point()));
+                var end = canvas.PointToScreen(canvas.ToWindow(new Point(width, height)));
+                Require(Desktop.TryWindowBounds(editor, out var actual) && actual == capture &&
+                    (start - new Point(capture.Left, capture.Top)).Length < 1 &&
+                    (end - new Point(capture.Right, capture.Bottom)).Length < 1,
+                    $"Editor at {dpi} DPI must cover {capture} pixel for pixel, got {actual}, image {start} to {end}.");
+                var rendered = canvas.Render(crop: true);
+                var corner = new byte[4];
+                rendered.CopyPixels(new Int32Rect(width - 1, height - 1, 1, 1), corner, 4, 0);
+                Require(rendered.PixelWidth == width && rendered.PixelHeight == height && corner[0] == 255 &&
+                    rendered.DpiX == dpi && rendered.DpiY == dpi, "Editor changed export pixels or display density.");
+            }
+            finally { editor.Close(); }
+        }
+    }
+
     private static async Task CheckInPlaceEditor()
     {
         static DrawingRect Frame(Window window) => Desktop.TryWindowBounds(window, out var frame)
@@ -124,6 +160,18 @@ internal static partial class Program
             Require(Frame(editor) == moved && canvas.Items.Count == 1 &&
                     (canvas.Items[0].Points[0] - new Point(90, 75)).Length < 3,
                     "Dragging an existing arrow should move the annotation alone.");
+
+            var grip = Descendants<Border>(toolbar).Single(b => AutomationProperties.GetName(b) == "移动标注工具栏");
+            var before = Frame(toolbar);
+            var arrowBefore = canvas.Items.Single();
+            await Drag(grip, new Point(10, 12), new Point(10, -48));
+            var after = Frame(toolbar);
+            Require(after.Top < before.Top - 40 && Frame(editor) == moved && !grip.IsMouseCaptured &&
+                    canvas.Items.Single() == arrowBefore && editor.PixelCrop == new Int32Rect(10, 15, 320, 165),
+                    "Moving the toolbar must leave the screenshot, crop and annotation alone.");
+            editor.PickTool(AnnotationTool.Rectangle);
+            await editor.Dispatcher.InvokeAsync(editor.UpdateLayout, DispatcherPriority.ApplicationIdle);
+            Require(Frame(toolbar) == after, "Changing tools must not reset a dragged toolbar.");
         }
         finally
         {

@@ -68,6 +68,7 @@ final class RecordController {
             defer { if startup?.id == requestID { startup = nil } }
             guard !Task.isCancelled else { return }
             guard session === previous else {
+                barModel?.showControls()
                 barWindow?.orderFrontRegardless()
                 environment.toast.info("已有录制任务，请先完成或取消当前录制")
                 return
@@ -181,6 +182,7 @@ final class RecordController {
         ScreenCaptureProtection.apply(to: window)
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.setFrame(frame, display: false)
+        model.panel = window
         return window
     }
 
@@ -235,6 +237,7 @@ final class RecordController {
                 model.isPaused = false
             default: break
             }
+            model.showControls()
         }
     }
 

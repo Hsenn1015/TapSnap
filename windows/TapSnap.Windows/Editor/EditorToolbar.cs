@@ -51,7 +51,7 @@ public sealed partial class EditorWindow
             return;
         }
         double availWidth = inPlaceMode
-            ? Math.Max(360, inPlaceToolbarMaxWidth)
+            ? inPlaceToolbarMaxWidth
             : Math.Max(180, toolbarDock.ActualWidth - zoomControls.Width - zoomControls.Margin.Left - 16);
         int widthKey = (int)Math.Round(availWidth) * 16 + (int)toolbarStyle * 2 + (minimalToolbarExpanded ? 1 : 0);
         if (!force && laidOutSlots == widthKey) return;

@@ -59,6 +59,21 @@ internal static class Desktop
         finally { bitmap.UnlockBits(data); }
     }
 
+    public static BitmapSource CaptureWithoutWindow(Rectangle region, Window window)
+    {
+        var handle = new WindowInteropHelper(window).Handle;
+        bool restore = ShowWindow(handle, 0);
+        try
+        {
+            Flush();
+            return Capture(region);
+        }
+        finally
+        {
+            if (restore) ShowWindow(handle, 4); // SW_SHOWNOACTIVATE
+        }
+    }
+
     public static BitmapSource CaptureDesktop(Rectangle region, bool hideDesktopIcons, bool includePins = false) =>
         CaptureDesktop([region], hideDesktopIcons, includePins)[0];
 
