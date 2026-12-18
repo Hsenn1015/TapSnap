@@ -36,6 +36,12 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
 
     var windowNumber: Int? { window?.windowNumber }
 
+    func captureOptions(hideDesktopIcons: Bool) -> ScreenCaptureService.Options {
+        let id = windowNumber.flatMap { $0 > 0 ? CGWindowID($0) : nil }
+        return .init(excludingCurrentApplication: true, excludedWindowIDs: id.map { [$0] } ?? [],
+                     hideDesktopIcons: hideDesktopIcons)
+    }
+
     /// 返回当前首尾裁切后的沿滚动方向的归一化保留区间（0...1），未裁切时为 `0...1`。
     var cropFraction: ClosedRange<CGFloat> {
         content?.preview.cropFraction ?? (0...1)
@@ -103,9 +109,12 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
                           symbol: active ? "pause.circle" : content.direction.scrollSymbol)
     }
 
-    func setFinishing() {
+    func setFinishing(avoiding selection: CGRect?) {
         content?.buttons.first(where: { $0.title == "完成" })?.isEnabled = false
         updateStatus("正在生成长图…")
+        if let window, let selection, window.frame.intersects(Self.appKitRect(selection)) {
+            window.orderOut(nil)
+        }
     }
 
     func lockScrollRegion() {
@@ -297,24 +306,28 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
         window.hidesOnDeactivate = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.isReleasedWhenClosed = false
-        ScreenCaptureProtection.apply(to: window)
+        if live { ScreenCaptureProtection.protect(window) }
+        else { ScreenCaptureProtection.apply(to: window) }
         return window
+    }
+
+    private static func appKitRect(_ rect: CGRect) -> CGRect {
+        let desktopTop = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
+        return CGRect(x: rect.minX, y: desktopTop - rect.maxY, width: rect.width, height: rect.height)
     }
 
     private func place(_ window: NSWindow, visible: CGRect, avoiding avoid: CGRect?, centered: Bool = false) {
         let available = visible.insetBy(dx: 12, dy: 12)
         let size = CGSize(width: min(window.frame.width, available.width),
                           height: min(window.frame.height, available.height))
-        let desktopTop = NSScreen.screens.first?.frame.maxY ?? visible.maxY
-        let avoided = avoid.map { CGRect(x: $0.minX, y: desktopTop - $0.maxY,
-                                         width: $0.width, height: $0.height) }
+        let avoided = avoid.map(Self.appKitRect)
         let candidates = [
             CGPoint(x: available.maxX - size.width, y: available.minY),
             CGPoint(x: available.minX, y: available.minY),
             CGPoint(x: available.maxX - size.width, y: available.maxY - size.height),
             CGPoint(x: available.minX, y: available.maxY - size.height),
         ]
-        let origin: CGPoint
+        var origin: CGPoint
         if centered {
             origin = CGPoint(x: available.midX - size.width / 2, y: available.midY - size.height / 2)
         } else {
@@ -326,6 +339,12 @@ final class LongShotPreviewPanel: NSObject, NSWindowDelegate {
                 }
                 return overlap(lhs) < overlap(rhs)
             } ?? candidates[0]
+            if let avoided, CGRect(origin: origin, size: size).intersects(avoided),
+               let other = NSScreen.screens.map({ $0.visibleFrame.insetBy(dx: 12, dy: 12) }).first(where: {
+                   !$0.intersects(avoided) && $0.width >= size.width && $0.height >= size.height
+               }) {
+                origin = CGPoint(x: other.maxX - size.width, y: other.minY)
+            }
         }
         window.setFrame(CGRect(origin: origin, size: size), display: false)
         content?.needsLayout = true
@@ -847,7 +866,6 @@ private final class LongShotMinimapView: NSView {
     var maskedPixels: [CGRect] = [] { didSet { if maskedPixels != oldValue { needsDisplay = true } } }
     var onJumpToFraction: ((CGFloat) -> Void)?
 
-    private let island: LiquidGlassIslandView
     private let isDark: Bool
     private var cachedThumbnail: CGImage?
     private let direction: LongShotDirection
@@ -857,10 +875,9 @@ private final class LongShotMinimapView: NSView {
     init(isDark: Bool, direction: LongShotDirection) {
         self.direction = direction
         self.isDark = isDark
-        self.island = LiquidGlassIslandView(isDark: isDark, cornerRadius: 12)
         super.init(frame: .zero)
         toolTip = "点击或拖动快速跳转到长图任意位置"
-        addSubview(island)
+        setAccessibilityLabel("长图导航")
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -881,9 +898,8 @@ private final class LongShotMinimapView: NSView {
         cachedThumbnail = ctx.makeImage() ?? image
     }
 
-    override func layout() {
-        super.layout()
-        island.frame = bounds
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -891,6 +907,10 @@ private final class LongShotMinimapView: NSView {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         let inner = bounds.insetBy(dx: 5, dy: 6)
         guard inner.width > 2, inner.height > 2 else { return }
+
+        // 背景和缩略图由同一视图绘制，避免子视图盖住导航内容、拦截拖动。
+        (isDark ? NSColor.black : NSColor.white).withAlphaComponent(0.65).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 12, yRadius: 12).fill()
 
         context.saveGState()
         NSBezierPath(roundedRect: inner, xRadius: 5, yRadius: 5).addClip()

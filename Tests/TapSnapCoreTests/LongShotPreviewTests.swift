@@ -3,6 +3,7 @@ import CoreGraphics
 import TapSnapConfig
 import TapSnapCore
 import TapSnapPrivacy
+import TapSnapSystem
 import XCTest
 @testable import TapSnapApp
 @testable import TapSnapScreen
@@ -415,6 +416,43 @@ final class LongShotPreviewTests: XCTestCase {
         }
     }
 
+    func testResultMinimapShowsPositionAndReceivesClicksOnBothAxes() throws {
+        try requireWindowServer()
+        let panel = LongShotPreviewPanel()
+        defer { panel.close() }
+        for direction in [LongShotDirection.down, .right] {
+            let horizontal = direction == .right
+            let page = horizontal ? image(width: 6000, height: 600) : image()
+            panel.showResult(page, direction: direction, actions: [], onClose: {})
+            let window = try previewWindow()
+            let content = try XCTUnwrap(window.contentView)
+            content.layoutSubtreeIfNeeded()
+            let views = descendants(content)
+            let map = try XCTUnwrap(views.first { $0.toolTip == "点击或拖动快速跳转到长图任意位置" })
+            let scroll = try XCTUnwrap(views.compactMap { $0 as? NSScrollView }.first)
+            XCTAssertFalse(map.isHidden)
+            let bitmap = try XCTUnwrap(map.bitmapImageRepForCachingDisplay(in: map.bounds))
+            map.cacheDisplay(in: map.bounds, to: bitmap)
+            let blue = (0..<bitmap.pixelsHigh).contains { y in
+                (0..<bitmap.pixelsWide).contains { x in
+                    guard let color = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB) else { return false }
+                    return color.blueComponent - color.redComponent > 0.35
+                }
+            }
+            XCTAssertTrue(blue, "缩略图的蓝色可视范围不能被背景盖住")
+            let point = CGPoint(x: map.bounds.width * (horizontal ? 0.8 : 0.5),
+                                y: map.bounds.height * (horizontal ? 0.5 : 0.8))
+            let hit = try XCTUnwrap(content.hitTest(map.convert(point, to: content.superview)))
+            XCTAssertTrue(hit === map, "不能让背景拦截缩略图上的点击")
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: map.convert(point, to: nil),
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            if hit === map { hit.mouseDown(with: event) }
+            let offset = scroll.documentVisibleRect.origin
+            XCTAssertGreaterThan(horizontal ? offset.x : offset.y, 100)
+        }
+    }
+
     func testResultHasScrollableReadableImageAndFixedActions() throws {
         try requireWindowServer()
         let panel = LongShotPreviewPanel()
@@ -506,6 +544,38 @@ final class LongShotPreviewTests: XCTestCase {
         window.performClose(nil)
         XCTAssertEqual(cancelled, 1)
         XCTAssertNil(panel.windowNumber)
+    }
+
+    func testLivePreviewStaysProtectedEvenInSelfCaptureMode() throws {
+        try requireWindowServer()
+        let original = ScreenCaptureProtection.allowsWindowCapture
+        defer { ScreenCaptureProtection.setAllowsWindowCapture(original) }
+        ScreenCaptureProtection.setAllowsWindowCapture(true)
+        let panel = LongShotPreviewPanel()
+        defer { panel.close() }
+        let descriptor = screen()
+        panel.showLive(on: descriptor, avoiding: descriptor.frame, onFinish: {}, onCancel: {})
+        let window = try previewWindow()
+        XCTAssertEqual(window.sharingType, .none)
+        ScreenCaptureProtection.setAllowsWindowCapture(false)
+        ScreenCaptureProtection.setAllowsWindowCapture(true)
+        XCTAssertEqual(window.sharingType, .none)
+        let options = panel.captureOptions(hideDesktopIcons: true)
+        let id = CGWindowID(window.windowNumber)
+        XCTAssertTrue(options.excludingCurrentApplication)
+        XCTAssertTrue(options.hideDesktopIcons)
+        XCTAssertEqual(options.excludedWindowIDs, [id])
+        XCTAssertTrue(ScreenCaptureService.shouldExcludeWindow(id: id, processID: nil, layer: 0, options: options,
+                                                              currentProcessID: ProcessInfo.processInfo.processIdentifier))
+        if NSScreen.screens.contains(where: {
+            !$0.visibleFrame.intersects(descriptor.visibleFrame) && $0.visibleFrame.width >= window.frame.width + 24
+                && $0.visibleFrame.height >= window.frame.height + 24
+        }) {
+            XCTAssertFalse(window.frame.intersects(descriptor.visibleFrame), "整屏长截图时优先将预览放到空闲显示器")
+        }
+        window.setFrameOrigin(descriptor.visibleFrame.origin)
+        panel.setFinishing(avoiding: descriptor.frame)
+        XCTAssertFalse(window.isVisible, "预览被拖回选区后，收尾取帧前要先隐藏")
     }
 
     func testLiveAvoidanceConvertsSelectionFromDisplayCoordinates() throws {

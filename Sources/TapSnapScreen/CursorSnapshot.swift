@@ -111,19 +111,27 @@ public final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
                 throw CaptureError.noDisplays
             }
 
+            let currentPID = ProcessInfo.processInfo.processIdentifier
+            let options = ScreenCaptureService.Options(excludingCurrentApplication: excludingCurrentApplication,
+                                                       excludedWindowIDs: excludedWindowIDs, hideDesktopIcons: hideDesktopIcons)
+            let excludedApps = excludingCurrentApplication ? content.applications.filter { $0.processID == currentPID } : []
+            // 菜单栏应用或窗口归属信息可能暂时缺失，此时仍要按窗口编号排除长截图预览。
+            let hasOtherWindows = !excludedWindowIDs.isEmpty && content.windows.contains {
+                excludedWindowIDs.contains($0.windowID) && $0.owningApplication?.processID != currentPID
+            }
             let filter: SCContentFilter
-            if excludingCurrentApplication {
-                let excludedApps = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+            if ScreenCaptureService.usesApplicationExclusionFilter(options: options,
+                                                                   hasOwnApplication: !excludedApps.isEmpty,
+                                                                   hasOtherExcludedWindows: hasOtherWindows) {
                 let desktopIcons = hideDesktopIcons ? content.windows.filter { window in
                     window.windowLayer == Int(CGWindowLevelForKey(.desktopIconWindow)) &&
-                        !excludedApps.contains(where: { app in app.processID == window.owningApplication?.processID })
+                        window.owningApplication?.processID != currentPID
                 } : []
                 filter = SCContentFilter(display: display, excludingApplications: excludedApps, exceptingWindows: desktopIcons)
             } else {
-                let excludedIDSet = Set(excludedWindowIDs)
-                let desktopLayer = Int(CGWindowLevelForKey(.desktopIconWindow))
                 let excludedWindows = content.windows.filter { window in
-                    excludedIDSet.contains(window.windowID) || (hideDesktopIcons && window.windowLayer == desktopLayer)
+                    ScreenCaptureService.shouldExcludeWindow(id: window.windowID, processID: window.owningApplication?.processID,
+                                                             layer: window.windowLayer, options: options, currentProcessID: currentPID)
                 }
                 filter = SCContentFilter(display: display, excludingWindows: excludedWindows)
             }

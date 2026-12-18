@@ -308,6 +308,9 @@ internal static class Desktop
         OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) &&
         SetWindowDisplayAffinity(new WindowInteropHelper(window).EnsureHandle(), 0x11u);
 
+    public static bool IsExcludedFromCapture(IntPtr handle) =>
+        GetWindowDisplayAffinity(handle, out uint affinity) && affinity == 0x11u;
+
     public static void DisableTransitions(Window window)
     {
         IntPtr handle = new WindowInteropHelper(window).EnsureHandle();

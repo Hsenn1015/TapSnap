@@ -98,7 +98,6 @@ internal sealed class LongShotWindow : Window
     private DateTimeOffset lastManualScrollUtc;
     private bool pendingAutomaticFrame;
     private IntPtr hwnd;
-    private bool controlsExcluded;
 
     public LongShotWindow(PixelRect physicalRegion, Func<PixelRect, BitmapSource> capture, Action<BitmapSource> finish,
                           Settings? settings = null, BitmapSource? initialImage = null, bool horizontal = false)
@@ -278,7 +277,8 @@ internal sealed class LongShotWindow : Window
         SourceInitialized += (_, _) =>
         {
             hwnd = new WindowInteropHelper(this).Handle;
-            controlsExcluded = Desktop.ExcludeFromCapture(this);
+            Desktop.DisableTransitions(this);
+            Desktop.ExcludeFromCapture(this);
             PlaceWindow();
         };
         Loaded += (_, _) =>
@@ -391,7 +391,7 @@ internal sealed class LongShotWindow : Window
         {
             try
             {
-                if (autoActive || pickingViewport || MustHideForCapture())
+                if (autoActive || pickingViewport)
                 {
                     await Task.Delay(100, token);
                     continue;
@@ -404,8 +404,8 @@ internal sealed class LongShotWindow : Window
                     continue;
                 }
 
-                var frame = CaptureSelection();
-                EnqueueFrame(frame);
+                if (TryReadBackgroundFrame() is { } frame && !autoActive && !pickingViewport)
+                    EnqueueFrame(frame);
 
                 bool active = Environment.TickCount64 - Volatile.Read(ref lastScrollActivityTick) < 900;
                 await Task.Delay(active ? FastCaptureIntervalMs : IdleCaptureIntervalMs, token);
@@ -603,34 +603,21 @@ internal sealed class LongShotWindow : Window
                 return;
             }
 
-            bool hideControls = MustHideForCapture();
             (ScrollAppendStatus outcome, BitmapSource? preview) result;
             await stitchGate.WaitAsync();
             try
             {
                 if (finished || finalizing) return;
-                if (hideControls)
+                var captured = await Task.Run(TryReadBackgroundFrame);
+                if (finished) return;
+                var frame = captured ?? ReadFrameSync();
+                result = await Task.Run(() =>
                 {
-                    var frame = ReadFrameSync();
-                    result = await Task.Run(() =>
-                    {
-                        var outcome = activeStitcher.Append(frame);
-                        var preview = outcome == ScrollAppendStatus.Added
-                            ? ToBitmap(activeStitcher.Preview()) : null;
-                        return (outcome, preview);
-                    });
-                }
-                else
-                {
-                    result = await Task.Run(() =>
-                    {
-                        var frame = CaptureSelection();
-                        var outcome = activeStitcher.Append(frame);
-                        var preview = outcome == ScrollAppendStatus.Added
-                            ? ToBitmap(activeStitcher.Preview()) : null;
-                        return (outcome, preview);
-                    });
-                }
+                    var outcome = activeStitcher.Append(frame);
+                    var preview = outcome == ScrollAppendStatus.Added
+                        ? ToBitmap(activeStitcher.Preview()) : null;
+                    return (outcome, preview);
+                });
             }
             finally
             {
@@ -1166,8 +1153,17 @@ internal sealed class LongShotWindow : Window
         }
     }
 
+    private ScrollFrame? TryReadBackgroundFrame()
+    {
+        if (MustHideForCapture()) return null;
+        var frame = CaptureSelection();
+        // The preview may have moved into the selection while BitBlt was running.
+        return MustHideForCapture() ? null : frame;
+    }
+
     private bool MustHideForCapture() =>
-        !controlsExcluded && Native.IsWindowVisible(hwnd) && VisibleWindowBounds() is { } live && live.IntersectsWith(selection);
+        (VisibleWindowBounds() is not { } live || live.IsEmpty || live.IntersectsWith(selection))
+        && !Desktop.IsExcludedFromCapture(hwnd);
 
     private PixelRect? VisibleWindowBounds()
     {
@@ -1180,18 +1176,15 @@ internal sealed class LongShotWindow : Window
     private ScrollFrame ReadFrameSync()
     {
         bool hide = MustHideForCapture();
-        if (hide)
-        {
-            Native.ShowWindow(hwnd, 0);
-            Desktop.Flush();
-        }
+        bool restore = hide && Native.ShowWindow(hwnd, 0);
         try
         {
+            if (hide) Desktop.Flush();
             return CaptureSelection();
         }
         finally
         {
-            if (hide)
+            if (restore)
                 Native.ShowWindow(hwnd, 4);
         }
     }
@@ -1411,8 +1404,6 @@ internal sealed class LongShotWindow : Window
         public static extern int DwmGetWindowAttribute(IntPtr window, int attribute, out Rect result, int size);
         [DllImport("user32.dll")]
         public static extern bool ShowWindow(IntPtr window, int command);
-        [DllImport("user32.dll")]
-        public static extern bool IsWindowVisible(IntPtr window);
         [DllImport("user32.dll")]
         public static extern bool GetCursorPos(out Point point);
         [DllImport("user32.dll")]

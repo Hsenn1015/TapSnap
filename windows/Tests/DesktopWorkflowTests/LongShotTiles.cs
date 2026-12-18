@@ -78,6 +78,32 @@ internal static partial class Program
             }
             finally { if (window.IsVisible) window.Close(); }
         }
+
+        // Simulate a compositor that loses the panel's display affinity after initialization.
+        var monitor = Desktop.CursorMonitor;
+        var selection = new System.Drawing.Rectangle(monitor.Left + 80, monitor.Top + 100, width, height);
+        var completed = new TaskCompletionSource<BitmapSource>();
+        IntPtr handle = IntPtr.Zero;
+        var panel = new LongShotWindow(selection, _ => IsWindowVisible(handle) ? first : latest,
+            image => completed.TrySetResult(image), new Settings { LongShotAutoScroll = false }, first, horizontal: true);
+        panel.SourceInitialized += (_, _) =>
+        {
+            handle = new System.Windows.Interop.WindowInteropHelper(panel).Handle;
+            Desktop.RemoveFromCapture(panel);
+        };
+        panel.Loaded += (_, _) =>
+        {
+            Desktop.Place(panel, selection, keepSize: true);
+            Desktop.Flush();
+            ButtonNamed(panel, "完成").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        };
+        try
+        {
+            panel.Show();
+            var output = await completed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Require(output.PixelWidth == width + shift, "An overlapping preview must be hidden before the final capture.");
+        }
+        finally { if (panel.IsVisible) panel.Close(); }
     }
 
     internal static async Task CheckLongShotAcrossMonitorSeam()

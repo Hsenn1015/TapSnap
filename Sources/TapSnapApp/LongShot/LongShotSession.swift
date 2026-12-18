@@ -148,8 +148,9 @@ final class LongShotSession: NSObject {
             }
         }
         self.streamer = streamer
-        streamer.start(screen: screen, frameRate: 30, excludingCurrentApplication: true,
-                       hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons)
+        let options = preview.captureOptions(hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons)
+        streamer.start(screen: screen, frameRate: 30, excludingCurrentApplication: options.excludingCurrentApplication,
+                       excludedWindowIDs: options.excludedWindowIDs, hideDesktopIcons: options.hideDesktopIcons)
         interruptionMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self, self.sessionID == id, self.state == .capturing else { return }
@@ -604,10 +605,10 @@ final class LongShotSession: NSObject {
         return event
     }
 
+    @MainActor
     private func captureFrame(rect: CGRect, screen: ScreenDescriptor) async throws -> CGImage {
-        let frame = try await environment.capture.capture(screen: screen,
-            options: .init(excludingCurrentApplication: true,
-                hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons))
+        let options = preview.captureOptions(hideDesktopIcons: environment.config.settings.capture.hideDesktopIcons)
+        let frame = try await environment.capture.capture(screen: screen, options: options)
         guard let cropped = Self.cropFrame(frame.image, rect: rect, screen: screen) else {
             throw CaptureError.captureFailed(underlying: nil)
         }
@@ -641,7 +642,7 @@ final class LongShotSession: NSObject {
         state = .finishing
         stopRegionSelection()
         let id = sessionID
-        preview.setFinishing()
+        preview.setFinishing(avoiding: finalRect)
         streamer?.stop()
         streamer = nil
         Task { @MainActor in
