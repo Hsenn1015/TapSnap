@@ -95,6 +95,51 @@ final class SelectionFirstClickTests: XCTestCase {
         XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
     }
 
+    func testRemoteSessionDragOnNonactivatingMacOverlayWithoutHardwarePress() throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        var button = CaptureCoordinator.RemoteDragButton(includeHardware: false)
+        let start = CGPoint(x: 80, y: 90)
+        let end = CGPoint(x: 240, y: 190)
+        var finishes = 0
+        view.onSelectionChange = { _, _, dragging in if !dragging { finishes += 1 } }
+        XCTAssertNil(button.sample(hardware: false, session: false))
+        XCTAssertEqual(button.sample(hardware: false, session: true), .down)
+        view.sampleRemoteDrag(from: start, to: start, pressed: true)
+        XCTAssertEqual(button.sample(hardware: false, session: true), .dragged)
+        view.sampleRemoteDrag(from: start, to: end, pressed: true)
+        XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
+        XCTAssertEqual(button.sample(hardware: false, session: false), .up)
+        view.sampleRemoteDrag(from: start, to: end, pressed: false)
+        view.mouseUp(with: try mouse(.leftMouseUp, at: end, window: window))
+        XCTAssertEqual(finishes, 1)
+    }
+
+    func testRemoteSamplingIgnoresHeldButtonAndOrdinaryHardware() {
+        var button = CaptureCoordinator.RemoteDragButton(includeHardware: false)
+        XCTAssertNil(button.sample(hardware: false, session: true))
+        XCTAssertNil(button.sample(hardware: false, session: false))
+        XCTAssertNil(button.sample(hardware: true, session: true))
+        XCTAssertNil(button.sample(hardware: false, session: true))
+        XCTAssertNil(button.sample(hardware: false, session: false))
+        XCTAssertEqual(button.sample(hardware: false, session: true), .down)
+        XCTAssertEqual(button.sample(hardware: true, session: false), .up)
+        XCTAssertNil(button.sample(hardware: false, session: false))
+    }
+
+    func testRemoteWindowHardwareReleaseCannotBecomeSecondSessionPress() {
+        var button = CaptureCoordinator.RemoteDragButton(includeHardware: true)
+        XCTAssertNil(button.sample(hardware: false, session: false))
+        XCTAssertEqual(button.sample(hardware: true, session: true), .down)
+        XCTAssertEqual(button.sample(hardware: true, session: false), .dragged)
+        XCTAssertEqual(button.sample(hardware: false, session: true), .up)
+        XCTAssertNil(button.sample(hardware: false, session: true))
+        XCTAssertNil(button.sample(hardware: false, session: false))
+        XCTAssertEqual(button.sample(hardware: false, session: true), .down)
+        XCTAssertEqual(button.sample(hardware: false, session: false), .up)
+    }
+
     func testRemoteDragWithoutAppKitEventsUsesOriginalAnchorAndFinishesOnce() throws {
         let (window, view) = makeOverlay(activatesApp: true)
         defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }

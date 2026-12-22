@@ -298,7 +298,10 @@ final class CaptureCoordinator {
         }
 
         if activatesApp { NSApp.activate() }
-        if remoteSelection, session?.mode == .region { watchRemoteDrag() }
+        // 被控 Mac 的前台通常是正在截图的应用。会话鼠标输入不依赖 UU 窗口在前台。
+        if outcome.showsFrozenSelection, session?.mode == .region {
+            watchRemoteDrag(includeHardware: remoteSelection)
+        }
         if session?.mode != .window { detectSnapRegions() }
     }
 
@@ -307,27 +310,57 @@ final class CaptureCoordinator {
         views.first(where: \.isCreatingSelection) ?? views.first { $0.window?.windowNumber == windowNumber }
     }
 
-    private func watchRemoteDrag() {
-        // 只在远控框选期间读取本机左键状态。唤起截图前已按住的左键必须先松开。
-        var wasPressed = CGEventSource.buttonState(.hidSystemState, button: .left)
+    struct RemoteDragButton {
+        enum Phase { case down, dragged, up }
+        private let includeHardware: Bool
+        private var source: CGEventSourceStateID?
+        private var armed = false
+
+        init(includeHardware: Bool) {
+            self.includeHardware = includeHardware
+        }
+
+        // 同一次拖动只跟随最先按下的来源，另一侧的延迟松手不能开启第二次框选。
+        mutating func sample(hardware: Bool, session: Bool) -> Phase? {
+            if let source {
+                if source == .hidSystemState ? hardware : session { return .dragged }
+                self.source = nil
+                armed = !hardware && !session
+                return .up
+            }
+            guard hardware || session else { armed = true; return nil }
+            guard armed else { return nil }
+            armed = false
+            // 普通本地鼠标仍完全交给 AppKit，只有原来的远控窗口场景补偿硬件事件。
+            guard !hardware || includeHardware else { return nil }
+            source = hardware ? .hidSystemState : .combinedSessionState
+            return .down
+        }
+    }
+
+    private func watchRemoteDrag(includeHardware: Bool) {
+        var button = RemoteDragButton(includeHardware: includeHardware)
+        func sample() -> RemoteDragButton.Phase? {
+            button.sample(hardware: CGEventSource.buttonState(.hidSystemState, button: .left),
+                          session: CGEventSource.buttonState(.combinedSessionState, button: .left))
+        }
+        _ = sample() // 唤起截图前已按住的左键必须先松开。
         var target: SelectionOverlayView?
         var anchor: CGPoint?
         let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
             guard let self, self.session != nil, !self.isPreparingHandoff else { timer.invalidate(); return }
-            let pressed = CGEventSource.buttonState(.hidSystemState, button: .left)
-            guard pressed || wasPressed else { return }
+            guard let phase = sample() else { return }
             let point = NSEvent.mouseLocation
-            if !wasPressed {
+            if phase == .down {
                 // 只在按下时命中一次。跨屏拖动期间始终沿用起点所在的视图。
                 let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
                 target = Self.remoteDragTarget(in: self.overlayViews, windowNumber: number)
                 anchor = self.overlayViews.allSatisfy(\.canStartRemoteSelection) ? point : nil
             }
-            wasPressed = pressed
             guard let view = target, let window = view.window, window.isVisible else { return }
             func local(_ p: CGPoint) -> CGPoint { view.convert(window.convertPoint(fromScreen: p), from: nil) }
-            view.sampleRemoteDrag(from: anchor.map(local), to: local(point), pressed: pressed)
-            if !pressed { target = nil }
+            view.sampleRemoteDrag(from: anchor.map(local), to: local(point), pressed: phase != .up)
+            if phase == .up { target = nil }
         }
         remoteDragTimer = timer
         RunLoop.main.add(timer, forMode: .common)
