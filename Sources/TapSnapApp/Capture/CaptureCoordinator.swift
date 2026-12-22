@@ -49,6 +49,7 @@ final class CaptureCoordinator {
     private var overlayWindows: [SelectionOverlayWindow] = []
     private var overlayViews: [SelectionOverlayView] = []
     private var previousRemoteApp: NSRunningApplication?
+    private var remoteDragTimer: Timer?
     private var sessionWindows: [VisibleWindow] = []
     private var isPreparingHandoff = false
     private var shutterSound: NSSound?
@@ -75,6 +76,7 @@ final class CaptureCoordinator {
             .deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
         session = pendingSession
         let id = pendingSession.id
+        let initialFront = NSWorkspace.shared.frontmostApplication
 
         Task { @MainActor in
             do {
@@ -89,7 +91,7 @@ final class CaptureCoordinator {
                     capture.selectionRect = frame.screen.frame
                     complete(capture, outcome: outcome)
                 } else {
-                    presentOverlays()
+                    presentOverlays(initialFront: initialFront)
                 }
             } catch {
                 guard session?.id == id else { return }
@@ -143,7 +145,7 @@ final class CaptureCoordinator {
         }
     }
 
-    private func presentOverlays() {
+    private func presentOverlays(initialFront: NSRunningApplication?) {
         guard let id = session?.id else { return }
         let screens = session?.frames.map(\.screen) ?? []
         guard !screens.isEmpty else {
@@ -159,6 +161,13 @@ final class CaptureCoordinator {
         let front = NSWorkspace.shared.frontmostApplication
         let activatesApp = Self.shouldActivateOverlay(for: outcome, bundleID: front?.bundleIdentifier,
                                                     executableURL: front?.executableURL)
+        // 快捷键和截屏完成之间前台可能变化，指针也可能在另一屏的远控窗口上。
+        let pointer = CGEvent(source: nil)?.location
+        let pointedApp = pointer.flatMap { point in windows.first { $0.bounds.contains(point) }?.processID }
+            .flatMap { NSRunningApplication(processIdentifier: $0) }
+        let remoteSelection = activatesApp || [initialFront, pointedApp].contains { app in
+            Self.shouldActivateOverlay(for: outcome, bundleID: app?.bundleIdentifier, executableURL: app?.executableURL)
+        }
         previousRemoteApp = activatesApp ? front : nil
         let captureSettings = environment.config.settings.capture
         for screen in screens {
@@ -289,7 +298,39 @@ final class CaptureCoordinator {
         }
 
         if activatesApp { NSApp.activate() }
+        if remoteSelection, session?.mode == .region { watchRemoteDrag() }
         if session?.mode != .window { detectSnapRegions() }
+    }
+
+    static func remoteDragTarget(in views: [SelectionOverlayView], windowNumber: Int) -> SelectionOverlayView? {
+        // 第一次采样时指针可能已经跨屏，原生按下事件确定的起点优先。
+        views.first(where: \.isCreatingSelection) ?? views.first { $0.window?.windowNumber == windowNumber }
+    }
+
+    private func watchRemoteDrag() {
+        // 只在远控框选期间读取本机左键状态。唤起截图前已按住的左键必须先松开。
+        var wasPressed = CGEventSource.buttonState(.hidSystemState, button: .left)
+        var target: SelectionOverlayView?
+        var anchor: CGPoint?
+        let timer = Timer(timeInterval: 1.0 / 60, repeats: true) { [weak self] timer in
+            guard let self, self.session != nil, !self.isPreparingHandoff else { timer.invalidate(); return }
+            let pressed = CGEventSource.buttonState(.hidSystemState, button: .left)
+            guard pressed || wasPressed else { return }
+            let point = NSEvent.mouseLocation
+            if !wasPressed {
+                // 只在按下时命中一次。跨屏拖动期间始终沿用起点所在的视图。
+                let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+                target = Self.remoteDragTarget(in: self.overlayViews, windowNumber: number)
+                anchor = self.overlayViews.allSatisfy(\.canStartRemoteSelection) ? point : nil
+            }
+            wasPressed = pressed
+            guard let view = target, let window = view.window, window.isVisible else { return }
+            func local(_ p: CGPoint) -> CGPoint { view.convert(window.convertPoint(fromScreen: p), from: nil) }
+            view.sampleRemoteDrag(from: anchor.map(local), to: local(point), pressed: pressed)
+            if !pressed { target = nil }
+        }
+        remoteDragTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     /// 后台检测图像边界，补足窗口和辅助功能没提供的区域。
@@ -318,6 +359,8 @@ final class CaptureCoordinator {
     }
 
     private func dismissOverlays(restoreRemoteFocus: Bool = true) {
+        remoteDragTimer?.invalidate()
+        remoteDragTimer = nil
         overlayViews.forEach { $0.stopBorderAnimation() }
         for window in overlayWindows {
             window.animationBehavior = .none

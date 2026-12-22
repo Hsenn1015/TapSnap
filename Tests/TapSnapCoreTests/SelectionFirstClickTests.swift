@@ -95,6 +95,71 @@ final class SelectionFirstClickTests: XCTestCase {
         XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
     }
 
+    func testRemoteDragWithoutAppKitEventsUsesOriginalAnchorAndFinishesOnce() throws {
+        let (window, view) = makeOverlay(activatesApp: true)
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        let start = CGPoint(x: 80, y: 90)
+        let end = CGPoint(x: 240, y: 190)
+        var finishes: [CGRect?] = []
+        view.confirmsOnRelease = true
+        view.onFinish = { finishes.append($0) }
+        view.sampleRemoteDrag(from: start, to: end, pressed: true)
+        XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
+        XCTAssertTrue(finishes.isEmpty)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: end, window: window))
+        view.sampleRemoteDrag(from: start, to: CGPoint(x: 260, y: 200), pressed: false)
+        view.mouseUp(with: try mouse(.leftMouseUp, at: end, window: window))
+        XCTAssertEqual(finishes, [CGRect(x: 80, y: 90, width: 180, height: 110)])
+    }
+
+    func testRemoteSamplesIgnoreClicksAndRespectExistingSelection() throws {
+        let (window, view) = makeOverlay(activatesApp: true)
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        let start = CGPoint(x: 80, y: 90)
+        let end = CGPoint(x: 240, y: 190)
+        view.windowRegions = [view.bounds]
+        view.sampleRemoteDrag(from: start, to: CGPoint(x: 82, y: 91), pressed: true)
+        view.sampleRemoteDrag(from: start, to: end, pressed: false)
+        view.sampleRemoteDrag(from: nil, to: end, pressed: true)
+        XCTAssertNil(border.selectionRect)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: start, window: window))
+        view.sampleRemoteDrag(from: nil, to: end, pressed: true)
+        view.sampleRemoteDrag(from: nil, to: end, pressed: false)
+        let rect = CGRect(x: 80, y: 90, width: 160, height: 100)
+        XCTAssertEqual(border.selectionRect, rect)
+        XCTAssertFalse(view.canStartRemoteSelection)
+        view.sampleRemoteDrag(from: end, to: .zero, pressed: true)
+        view.sampleRemoteDrag(from: end, to: .zero, pressed: false)
+        XCTAssertEqual(border.selectionRect, rect)
+    }
+
+    func testRemoteDragStaysOnOriginalViewAcrossDisplays() throws {
+        let (window, view) = makeOverlay(activatesApp: true)
+        let (otherWindow, otherView) = makeOverlay(activatesApp: true)
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        defer { otherView.stopBorderAnimation(); otherWindow.contentView = nil; otherWindow.close() }
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        let start = CGPoint(x: 25, y: 80)
+        let end = CGPoint(x: -85, y: 120)
+        view.desktopDragBounds = CGRect(x: -400, y: 0, width: 800, height: 300)
+        var finishes = 0
+        view.onSelectionChange = { _, _, dragging in if !dragging { finishes += 1 } }
+        let views = [otherView, view]
+        let number = otherWindow.windowNumber
+        XCTAssertTrue(CaptureCoordinator.remoteDragTarget(in: views, windowNumber: number) === otherView)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: start, window: window))
+        otherView.synchronizeSelection(nil, showToolbar: false, dragging: true)
+        let target = try XCTUnwrap(CaptureCoordinator.remoteDragTarget(in: views, windowNumber: number))
+        XCTAssertTrue(target === view)
+        target.sampleRemoteDrag(from: nil, to: end, pressed: true)
+        target.sampleRemoteDrag(from: nil, to: end, pressed: false)
+        view.mouseUp(with: try mouse(.leftMouseUp, at: end, window: window))
+        XCTAssertEqual(border.selectionRect, CGRect(x: -85, y: 80, width: 110, height: 40))
+        XCTAssertEqual(finishes, 1)
+    }
+
     func testFirstClickSnapsToSmallestDetectedRegion() throws {
         let (window, view) = makeOverlay()
         defer { window.contentView = nil; window.close() }

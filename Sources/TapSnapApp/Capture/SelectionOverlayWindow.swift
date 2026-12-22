@@ -160,7 +160,7 @@ final class SelectionOverlayView: NSView {
 
     private enum Mode {
         case idle
-        case creating(anchor: CGPoint)
+        case creating(anchor: CGPoint, recovered: Bool)
         case moving(start: CGPoint, rect: CGRect)
         case resizing(handle: Handle, rect: CGRect)
     }
@@ -407,8 +407,36 @@ final class SelectionOverlayView: NSView {
 
     // MARK: - 鼠标
 
+    var canStartRemoteSelection: Bool {
+        pendingAction == nil && !selectsWindows && selection == nil && !isDragging && !synchronizedDrag
+    }
+
+    var isCreatingSelection: Bool {
+        if case .creating = mode { return true }
+        return false
+    }
+
+    // 远控程序可能截走整段左键事件。只补实际拖动，绝不把采样当成单击或工具栏操作。
+    func sampleRemoteDrag(from anchor: CGPoint?, to point: CGPoint, pressed: Bool) {
+        guard pendingAction == nil else { return }
+        if pressed, canStartRemoteSelection, let anchor, bounds.contains(anchor), anchor.distance(to: point) >= 4 {
+            if window?.isVisible == true {
+                window?.makeKey()
+                window?.makeFirstResponder(self)
+            }
+            cursor = anchor
+            dragDistance = 0
+            beginSelection(at: anchor, recovered: true)
+        }
+        guard isCreatingSelection else { return }
+        if !pressed { endDrag(at: point) }
+        else if cursor != point { updateDrag(at: point) }
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard pendingAction == nil else { return }
+        // 已通过左键状态恢复的拖动，迟到的按下事件不能重设起点。
+        if case .creating(_, recovered: true) = mode { return }
         hideQuickToolbarTip()
         let point = convert(event.locationInWindow, from: nil)
         cursor = point
@@ -456,10 +484,14 @@ final class SelectionOverlayView: NSView {
             }
         }
 
+        beginSelection(at: point)
+    }
+
+    private func beginSelection(at point: CGPoint, recovered: Bool = false) {
         // 锁住按下时看到的范围，后台识别结果不会在松手前改掉目标。
         pressedSnap = snapPreview.flatMap { $0.contains(point) ? $0 : nil } ?? snapTarget(at: point)
         clearSnapPreview()
-        mode = .creating(anchor: point)
+        mode = .creating(anchor: point, recovered: recovered)
         selection = CGRect(origin: point, size: .zero)
         updateCursor(at: point)
         needsDisplay = true
@@ -473,11 +505,15 @@ final class SelectionOverlayView: NSView {
             return
         }
         guard !selectsWindows else { return }
+        updateDrag(at: point)
+    }
+
+    private func updateDrag(at point: CGPoint) {
         cursor = point
         dragDistance = max(dragDistance, point.distance(to: startPoint(of: mode) ?? point))
 
         switch mode {
-        case .creating(let anchor):
+        case .creating(let anchor, _):
             selection = Self.rect(from: anchor, to: point).intersection(dragBounds)
         case .moving(let start, let rect):
             selection = Self.clamp(rect.offsetBy(dx: point.x - start.x, dy: point.y - start.y), to: dragBounds)
@@ -505,6 +541,10 @@ final class SelectionOverlayView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard pendingAction == nil else { return }
         let point = convert(event.locationInWindow, from: nil)
+        endDrag(at: point)
+    }
+
+    private func endDrag(at point: CGPoint) {
         cursor = point
         if let pressed = pressedBarButton {
             pressedBarButton = nil
@@ -516,9 +556,9 @@ final class SelectionOverlayView: NSView {
             }
             return
         }
-        guard !selectsWindows else { return }
+        guard !selectsWindows, isDragging else { return }
         var completedQuickCreate = false
-        if case .creating(let anchor) = mode {
+        if case .creating(let anchor, _) = mode {
             if max(dragDistance, anchor.distance(to: point)) < 4 {
                 selection = pressedSnap
             } else {
@@ -842,7 +882,7 @@ final class SelectionOverlayView: NSView {
 
     private func startPoint(of mode: Mode) -> CGPoint? {
         switch mode {
-        case .creating(let anchor): return anchor
+        case .creating(let anchor, _): return anchor
         case .moving(let start, _): return start
         case .resizing: return nil
         case .idle: return nil
