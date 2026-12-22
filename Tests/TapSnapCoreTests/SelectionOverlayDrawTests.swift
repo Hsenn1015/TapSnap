@@ -3,6 +3,7 @@ import CoreGraphics
 import XCTest
 import TapSnapConfig
 import TapSnapScreen
+import TapSnapSystem
 @testable import TapSnapApp
 
 /// 选区覆盖层的绘制回归测试。
@@ -131,6 +132,56 @@ final class SelectionOverlayDrawTests: XCTestCase {
         view.showsFrozenSelection = false
         let live = render(view, width: 200, height: 150)
         XCTAssertEqual(try XCTUnwrap(live.colorAt(x: 95, y: 75)).alphaComponent, 0, accuracy: 0.01)
+    }
+
+    func testRemoteSelectionSharesOnlyControlsWhileDraggingAndAfterRelease() throws {
+        _ = NSApplication.shared
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let screen = ScreenDescriptor(id: 1, frame: bounds, visibleFrame: bounds, scale: 1,
+                                      isMain: true, localizedName: "Test")
+        let window = SelectionOverlayWindow(screen: screen, sharesSelectionControls: true)
+        window.isReleasedWhenClosed = false
+        let view = SelectionOverlayView(frame: bounds)
+        view.screenImage = makeScreenImage(width: 800, height: 600)
+        view.showsFrozenSelection = true
+        view.onQuickAction = { _, _ in }
+        window.contentView = view
+        defer { view.stopBorderAnimation(); window.close() }
+        XCTAssertEqual(window.sharingType, .readOnly)
+        XCTAssertFalse(ScreenCaptureProtection.needsRebuildForCapture(window))
+        let background = try XCTUnwrap(window.frozenPanel)
+        XCTAssertNil(background.parent, "采集器可能将子窗口合并进共享窗口")
+        XCTAssertEqual(background.sharingType, .none)
+        XCTAssertTrue(background.ignoresMouseEvents)
+        XCTAssertEqual(background.frame, window.frame)
+
+        let start = CGPoint(x: 100, y: 180), end = CGPoint(x: 480, y: 420)
+        view.sampleRemoteDrag(from: start, to: start, pressed: true)
+        view.sampleRemoteDrag(from: start, to: end, pressed: true)
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        XCTAssertEqual(border.selectionRect, CGRect(x: 100, y: 180, width: 380, height: 240))
+        XCTAssertNil(view.quickToolbarLayout())
+
+        func pixel(_ layer: NSView, _ point: CGPoint) throws -> NSColor {
+            let rep = try XCTUnwrap(layer.bitmapImageRepForCachingDisplay(in: layer.bounds))
+            layer.cacheDisplay(in: layer.bounds, to: rep)
+            let x = Int(point.x * CGFloat(rep.pixelsWide) / layer.bounds.width)
+            let y = Int((layer.bounds.height - point.y) * CGFloat(rep.pixelsHigh) / layer.bounds.height)
+            return try XCTUnwrap(rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB))
+        }
+        let center = CGPoint(x: 280, y: 300)
+        XCTAssertLessThan(try pixel(view, center).alphaComponent, 0.02)
+        XCTAssertGreaterThan(try pixel(XCTUnwrap(background.contentView), center).blueComponent, 0.8)
+        // 光标右下方为放大镜所在区域。允许共享的层只应有半透明遮罩。
+        let outside = try pixel(view, CGPoint(x: 540, y: 360))
+        XCTAssertEqual(outside.alphaComponent, 0.35, accuracy: 0.02)
+        XCTAssertLessThan(outside.blueComponent, 0.02)
+        view.sampleRemoteDrag(from: start, to: end, pressed: false)
+        let bar = try XCTUnwrap(view.quickToolbarLayout())
+        XCTAssertTrue(view.subviews.contains { !$0.isHidden && $0.frame == bar.background && $0.window === window })
+        XCTAssertTrue(view.hitTest(center) === view)
+        window.orderOut(nil)
+        XCTAssertFalse(background.isVisible)
     }
 
     func testDrawWithMagnifierSettingsOffDoesNotCrash() throws {

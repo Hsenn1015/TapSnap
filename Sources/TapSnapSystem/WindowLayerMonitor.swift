@@ -95,6 +95,7 @@ public final class WindowLayerMonitor {
 /// 通过 `NSWindow.sharingType` 控制窗口是否允许被截屏或录屏捕获。
 public enum ScreenCaptureProtection {
     @MainActor private static let trackedWindows = NSHashTable<NSWindow>.weakObjects()
+    @MainActor private static let sharedSelectionControls = NSHashTable<NSWindow>.weakObjects()
     @MainActor private static let pinWindows = NSHashTable<NSWindow>.weakObjects()
     /// 记录曾经被设为 `.none` 的窗口：macOS WindowServer 会单向锁定此类窗口，
     /// 即使后续把 `sharingType` 改回 `.readOnly`，也需要重建窗口才能重新被截屏捕获。
@@ -110,6 +111,12 @@ public enum ScreenCaptureProtection {
     }
 
     public static func unprotect(_ window: NSWindow) {
+        window.sharingType = .readOnly
+    }
+
+    /// 远控可见的选区控件不随演示模式切换，TapSnap 自己抓屏时仍要排除。
+    @MainActor public static func shareSelectionControls(_ window: NSWindow) {
+        sharedSelectionControls.add(window)
         window.sharingType = .readOnly
     }
 
@@ -131,7 +138,7 @@ public enum ScreenCaptureProtection {
 
     /// ScreenCaptureKit filters window IDs independently of the legacy sharing type.
     @MainActor public static func excludedWindowIDs(includingPins: Bool) -> [CGWindowID] {
-        trackedWindows.allObjects.compactMap { window in
+        (trackedWindows.allObjects + sharedSelectionControls.allObjects).compactMap { window in
             guard window.isVisible, window.windowNumber > 0,
                   !includingPins || !pinWindows.contains(window) else { return nil }
             return CGWindowID(window.windowNumber)

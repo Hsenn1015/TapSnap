@@ -11,11 +11,15 @@ import TapSnapTheme
 
 /// 截图覆盖层的老式无边框面板。
 ///
-/// 每块屏幕有一个全屏覆盖窗口，显示冻结画面并接收选区交互。
+/// 每块屏幕有一个交互窗口。远控时把含截图像素的部分单独放在受保护的底层。
 final class SelectionOverlayWindow: NSPanel {
-    init(screen: ScreenDescriptor, activatesApp: Bool = false) {
+    let frozenPanel: NSPanel?
+
+    init(screen: ScreenDescriptor, activatesApp: Bool = false, sharesSelectionControls: Bool = false) {
         let desktopTop = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
         let frame = screen.appKitFrame(primaryDisplayHeight: desktopTop)
+        frozenPanel = sharesSelectionControls ? NSPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
+                                                       backing: .buffered, defer: false) : nil
         super.init(
             contentRect: frame,
             styleMask: activatesApp ? [.borderless] : [.borderless, .nonactivatingPanel],
@@ -33,9 +37,36 @@ final class SelectionOverlayWindow: NSPanel {
         ignoresMouseEvents = false
         // 覆盖层铺在别人的窗口上，App 失活也不能收起来。
         hidesOnDeactivate = false
-        // 默认不让覆盖层本身被截进图里；开启演示模式后允许被录屏/截屏捕获。
-        ScreenCaptureProtection.apply(to: self)
         setFrame(frame, display: false)
+        if let frozenPanel {
+            ScreenCaptureProtection.shareSelectionControls(self)
+            ScreenCaptureProtection.apply(to: frozenPanel)
+            frozenPanel.isOpaque = false
+            frozenPanel.backgroundColor = .clear
+            frozenPanel.level = level
+            frozenPanel.collectionBehavior = collectionBehavior
+            frozenPanel.hasShadow = false
+            frozenPanel.animationBehavior = .none
+            frozenPanel.hidesOnDeactivate = false
+            frozenPanel.ignoresMouseEvents = true
+            let backdrop = SelectionFrozenView(frame: CGRect(origin: .zero, size: frame.size))
+            backdrop.owner = self
+            frozenPanel.contentView = backdrop
+            frozenPanel.setFrame(frame, display: false)
+        } else {
+            ScreenCaptureProtection.apply(to: self)
+        }
+    }
+
+    override func makeKeyAndOrderFront(_ sender: Any?) {
+        super.makeKeyAndOrderFront(sender)
+        // 部分采集器会自动合并子窗口，不能把受保护的底图挂成共享窗口的子窗口。
+        frozenPanel?.order(.below, relativeTo: windowNumber)
+    }
+
+    override func orderOut(_ sender: Any?) {
+        frozenPanel?.orderOut(nil)
+        super.orderOut(sender)
     }
 
     override var canBecomeKey: Bool { true }
@@ -44,6 +75,16 @@ final class SelectionOverlayWindow: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .leftMouseDown { (contentView as? SelectionOverlayView)?.hideQuickToolbarTip() }
         super.sendEvent(event)
+    }
+}
+
+private final class SelectionFrozenView: NSView {
+    weak var owner: SelectionOverlayWindow?
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let overlay = owner?.contentView as? SelectionOverlayView,
+              let context = NSGraphicsContext.current?.cgContext else { return }
+        overlay.drawFrozenImage(in: context)
     }
 }
 
@@ -891,11 +932,26 @@ final class SelectionOverlayView: NSView {
 
     // MARK: - 绘制
 
+    private var frozenPanel: NSPanel? { (window as? SelectionOverlayWindow)?.frozenPanel }
+
+    fileprivate func drawFrozenImage(in context: CGContext) {
+        guard let screenImage else { return }
+        context.interpolationQuality = .high
+        context.draw(screenImage, in: bounds)
+        if isDragging { drawMagnifier(in: context, at: cursor) }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         guard let context = NSGraphicsContext.current?.cgContext else { return }
         controlsView.needsDisplay = true
 
-        if let screenImage {
+        if let frozenPanel {
+            frozenPanel.contentView?.needsDisplay = true
+            // 保留极低的不透明度，避免透明选区把移动和双击透传给桌面。
+            context.clear(dirtyRect)
+            context.setFillColor(NSColor.black.withAlphaComponent(0.01).cgColor)
+            context.fill(dirtyRect)
+        } else if let screenImage {
             context.interpolationQuality = .high
             context.draw(screenImage, in: bounds)
         }
@@ -938,15 +994,10 @@ final class SelectionOverlayView: NSView {
             }
             return
         }
-        guard let selection, selection.width > 0, selection.height > 0 else {
-            if isDragging { drawMagnifier(in: context, at: cursor) }
-            return
-        }
-
-        if showsSizeLabel, selection.intersects(bounds) {
+        if let selection, selection.width > 0, selection.height > 0, showsSizeLabel, selection.intersects(bounds) {
             sizeLabel(selection, context: context)
         }
-        if isDragging {
+        if isDragging, frozenPanel == nil {
             drawMagnifier(in: context, at: cursor)
         }
     }

@@ -169,9 +169,17 @@ final class CaptureCoordinator {
             Self.shouldActivateOverlay(for: outcome, bundleID: app?.bundleIdentifier, executableURL: app?.executableURL)
         }
         previousRemoteApp = activatesApp ? front : nil
-        let captureSettings = environment.config.settings.capture
+        let settings = environment.config.settings
+        let captureSettings = settings.capture
+        // 被控端的前台和指针下方通常都是普通应用。后台远控只影响框选可见性，不接管焦点或鼠标。
+        let sharesSelectionControls = outcome.showsFrozenSelection && session?.mode == .region &&
+            !forcePrivacy && !settings.privacy.enabled && !captureSettings.allowSelfCapture &&
+            (remoteSelection || NSWorkspace.shared.runningApplications.contains { app in
+                Self.shouldActivateOverlay(for: outcome, bundleID: app.bundleIdentifier, executableURL: app.executableURL)
+            })
         for screen in screens {
-            let window = SelectionOverlayWindow(screen: screen, activatesApp: activatesApp)
+            let window = SelectionOverlayWindow(screen: screen, activatesApp: activatesApp,
+                                                sharesSelectionControls: sharesSelectionControls)
             let view = SelectionOverlayView(frame: CGRect(origin: .zero, size: screen.frame.size))
             view.screenImage = session?.frame(for: screen)?.image
             view.showsFrozenSelection = outcome.showsFrozenSelection
