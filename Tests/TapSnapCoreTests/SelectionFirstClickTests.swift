@@ -5,12 +5,12 @@ import TapSnapScreen
 
 @MainActor
 final class SelectionFirstClickTests: XCTestCase {
-    private func makeOverlay() -> (SelectionOverlayWindow, SelectionOverlayView) {
+    private func makeOverlay(activatesApp: Bool = false) -> (SelectionOverlayWindow, SelectionOverlayView) {
         _ = NSApplication.shared
         let bounds = CGRect(x: 0, y: 0, width: 400, height: 300)
         let screen = ScreenDescriptor(id: 1, frame: bounds, visibleFrame: bounds,
                                       scale: 1, isMain: true, localizedName: "Test")
-        let window = SelectionOverlayWindow(screen: screen)
+        let window = SelectionOverlayWindow(screen: screen, activatesApp: activatesApp)
         window.isReleasedWhenClosed = false
         let view = SelectionOverlayView(frame: bounds)
         window.contentView = view
@@ -27,6 +27,7 @@ final class SelectionFirstClickTests: XCTestCase {
     func testNonKeyOverlayAcceptsFirstPressAtHitView() throws {
         let (window, view) = makeOverlay()
         defer { window.contentView = nil; window.close() }
+        XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(window.isKeyWindow)
         XCTAssertFalse(window.isVisible)
         let point = CGPoint(x: 80, y: 90)
@@ -35,6 +36,23 @@ final class SelectionFirstClickTests: XCTestCase {
         XCTAssertTrue(hit.acceptsFirstMouse(for: try mouse(.leftMouseDown, at: point, window: window)),
                       "未激活覆盖层的首击必须交给选区视图，不能只用于激活窗口")
         XCTAssertTrue(hit.needsPanelToBecomeKey, "点击的屏幕需要接收 Enter/Esc，而不是留给另一块屏幕")
+    }
+
+    func testRemoteCaptureCanTakeFocusWithoutChangingOrdinaryCapture() {
+        XCTAssertTrue(CaptureCoordinator.shouldActivateOverlay(for: .edit, bundleID: "com.netease.uuremote"))
+        let helper = URL(fileURLWithPath: "/Applications/UURemote.app/Contents/Helpers/Window")
+        XCTAssertTrue(CaptureCoordinator.shouldActivateOverlay(for: .pin, bundleID: nil, executableURL: helper))
+        XCTAssertTrue(CaptureCoordinator.shouldActivateOverlay(for: .quickCapture, bundleID: "com.youqu.todesk.mac"))
+        XCTAssertTrue(CaptureCoordinator.shouldActivateOverlay(for: .edit, bundleID: "com.carriez.rustdesk"))
+        XCTAssertFalse(CaptureCoordinator.shouldActivateOverlay(for: .edit, bundleID: "com.apple.finder"))
+        XCTAssertFalse(CaptureCoordinator.shouldActivateOverlay(for: .quickOCR, bundleID: "com.netease.uuremote"))
+        XCTAssertFalse(CaptureCoordinator.shouldActivateOverlay(for: .longShot, bundleID: nil, executableURL: helper))
+        XCTAssertFalse(CaptureCoordinator.shouldActivateOverlay(for: .edit, bundleID: nil))
+        let (window, _) = makeOverlay(activatesApp: true)
+        defer { window.contentView = nil; window.close() }
+        XCTAssertFalse(window.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(window.canBecomeKey)
+        XCTAssertFalse(window.ignoresMouseEvents)
     }
 
     func testFirstDragAndEnterAtHitViewConfirmSelection() throws {
@@ -59,6 +77,22 @@ final class SelectionFirstClickTests: XCTestCase {
         window.firstResponder?.keyDown(with: enter)
         XCTAssertEqual(confirmed, rect)
         XCTAssertFalse(window.isVisible, "测试不显示窗口或向系统发送输入")
+    }
+
+    func testMoveBetweenPressAndReleasePreviewsDragButHoverDoesNotSelect() throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        let start = CGPoint(x: 80, y: 90)
+        let end = CGPoint(x: 240, y: 190)
+        view.mouseMoved(with: try mouse(.mouseMoved, at: start, window: window))
+        XCTAssertNil(border.selectionRect)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: start, window: window))
+        view.mouseMoved(with: try mouse(.mouseMoved, at: end, window: window))
+        XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
+        view.mouseUp(with: try mouse(.leftMouseUp, at: end, window: window))
+        view.mouseMoved(with: try mouse(.mouseMoved, at: .zero, window: window))
+        XCTAssertEqual(border.selectionRect, CGRect(x: 80, y: 90, width: 160, height: 100))
     }
 
     func testFirstClickSnapsToSmallestDetectedRegion() throws {

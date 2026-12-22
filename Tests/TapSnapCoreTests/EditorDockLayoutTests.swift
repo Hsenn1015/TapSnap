@@ -343,7 +343,8 @@ final class EditorDockLayoutTests: XCTestCase {
             visibleFrame: CGRect(x: 0, y: 40, width: 1440, height: 830)
         )
         defer { controller.close() }
-        XCTAssertEqual(canvasWindow.styleMask, [.borderless])
+        XCTAssertEqual(canvasWindow.styleMask, [.borderless, .nonactivatingPanel])
+        XCTAssertFalse(canvasWindow.hidesOnDeactivate)
         XCTAssertEqual(canvasWindow.frame, pinRect)
         XCTAssertTrue(canvasWindow.canBecomeKey)
         XCTAssertFalse(canvasWindow.isMovable)

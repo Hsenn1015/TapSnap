@@ -1,4 +1,5 @@
 import AppKit
+import TapSnapScreen
 import XCTest
 @testable import TapSnapApp
 
@@ -37,7 +38,7 @@ final class RecordingControlBarTests: XCTestCase {
     }
 
     @MainActor
-    func testRecordingBarHidesWithoutBlockingClicksAndReturnsOnHoverOrPause() {
+    func testRecordingBarKeepsTimerVisibleAndReturnsOnHoverOrPause() {
         _ = NSApplication.shared
         let model = RecordControlBarModel()
         let panel = RecordController.makeControlBar(for: display, displayFrame: display, visibleFrame: visible,
@@ -45,29 +46,69 @@ final class RecordingControlBarTests: XCTestCase {
         let original = panel.frame
         let near = CGPoint(x: original.midX, y: original.midY)
         let away = CGPoint(x: original.midX, y: original.maxY + 150)
-        func check(_ elapsed: TimeInterval, at pointer: CGPoint, dragging: Bool = false, hidden: Bool,
+        func check(_ elapsed: TimeInterval, at pointer: CGPoint, dragging: Bool = false, compact: Bool,
                    line: UInt = #line) {
             model.elapsed = elapsed
             model.updateVisibility(pointer: pointer, mouseDown: dragging)
-            XCTAssertEqual(panel.ignoresMouseEvents, hidden, line: line)
-            XCTAssertEqual(panel.alphaValue, hidden ? 0 : 1, line: line)
+            XCTAssertEqual(model.isCompact, compact, line: line)
+            XCTAssertEqual(panel.ignoresMouseEvents, compact, line: line)
+            XCTAssertEqual(panel.alphaValue, 1, line: line)
             XCTAssertEqual(panel.frame, original, line: line)
         }
         model.isBusy = false
-        check(0, at: away, hidden: false)
-        check(1.6, at: away, hidden: true)
-        check(2, at: near, dragging: true, hidden: true)
-        check(2.4, at: near, dragging: true, hidden: true)
-        check(3, at: near, hidden: true)
-        check(3.3, at: near, hidden: false)
-        check(3.6, at: away, hidden: false)
-        check(5, at: away, hidden: true)
+        check(0, at: away, compact: false)
+        check(1.6, at: away, compact: true)
+        XCTAssertEqual(model.elapsedText, "00:01")
+        let clearSide = CGPoint(x: original.minX + 20, y: original.midY)
+        check(1.65, at: clearSide, compact: true)
+        check(1.95, at: clearSide, compact: true)
+        check(2, at: near, dragging: true, compact: true)
+        check(2.4, at: near, dragging: true, compact: true)
+        XCTAssertEqual(model.elapsedText, "00:02")
+        check(3, at: near, compact: true)
+        check(3.3, at: near, compact: false)
+        check(3.6, at: away, compact: false)
+        check(5, at: away, compact: true)
         model.isPaused = true
-        check(5, at: away, hidden: false)
+        check(5, at: away, compact: false)
         model.isPaused = false
-        check(7, at: away, hidden: true)
+        check(7, at: away, compact: true)
         model.isBusy = true
-        check(7, at: away, hidden: false)
+        check(7, at: away, compact: false)
+    }
+
+    @MainActor
+    func testRecordingBorderNeverDrawsInsideCapturedPixelsAtDisplayEdges() throws {
+        _ = NSApplication.shared
+        let bounds = CGRect(x: 0, y: 0, width: 320, height: 200)
+        let screen = ScreenDescriptor(id: 1, frame: bounds, visibleFrame: bounds,
+                                      scale: 2, isMain: true, localizedName: "Test")
+        for rect in [bounds, CGRect(x: 0, y: 0, width: 170, height: 80),
+                     CGRect(x: 0.25, y: 0.25, width: 101.25, height: 77.5),
+                     CGRect(x: 100, y: 70, width: 220, height: 130)] {
+            let overlay = RecordingRegionOverlay(rect: rect, screen: screen, borderConfiguration: .init())
+            defer { overlay.close() }
+            let border = try XCTUnwrap(overlay.contentView as? SelectionBorderView)
+            border.stopAnimating()
+            let layer = try XCTUnwrap(border.layer)
+            layer.sublayers?.forEach { $0.displayIfNeeded() }
+            let context = try XCTUnwrap(CGContext(data: nil, width: 640, height: 400, bitsPerComponent: 8,
+                bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            context.scaleBy(x: 2, y: 2)
+            layer.render(in: context)
+            let data = try XCTUnwrap(context.data)
+            let pixels = rect.applying(CGAffineTransform(scaleX: 2, y: 2)).integral
+            var inside = 0, outside = 0
+            for y in 0..<context.height {
+                let row = data.advanced(by: y * context.bytesPerRow)
+                for x in 0..<context.width where row.load(fromByteOffset: x * 4 + 3, as: UInt8.self) != 0 {
+                    if pixels.contains(CGPoint(x: x, y: y)) { inside += 1 }
+                    else { outside += 1 }
+                }
+            }
+            XCTAssertEqual(inside, 0, "录制区内不应出现框线或光晕 \(rect)")
+            if rect != bounds { XCTAssertGreaterThan(outside, 0, "选区外仍应有边界提示") }
+        }
     }
 
     @MainActor
@@ -95,6 +136,14 @@ final class RecordingControlBarTests: XCTestCase {
         try assertDrawnControlBarIsCentered(in: panel, at: centerX, expectsClearSides: true)
         XCTAssertEqual(panel.frame, initialFrame)
 
+        let windowID = panel.windowNumber
+        model.updateVisibility(pointer: .zero, mouseDown: false)
+        try await Task.sleep(for: .milliseconds(100))
+        try assertDrawnControlBarIsCentered(in: panel, at: centerX, expectsClearSides: true, compact: true)
+        XCTAssertEqual(panel.frame, initialFrame)
+        XCTAssertEqual(panel.windowNumber, windowID)
+
+        model.stopTimer()
         model.isBusy = true
         model.busyText = "正在重录…"
         try await Task.sleep(for: .milliseconds(100))
@@ -104,6 +153,7 @@ final class RecordingControlBarTests: XCTestCase {
 
     @MainActor
     private func assertDrawnControlBarIsCentered(in panel: NSPanel, at centerX: CGFloat, expectsClearSides: Bool = false,
+                                                 compact: Bool = false,
                                                  file: StaticString = #filePath, line: UInt = #line) throws {
         let view = try XCTUnwrap(panel.contentView, file: file, line: line)
         view.layoutSubtreeIfNeeded()
@@ -127,6 +177,10 @@ final class RecordingControlBarTests: XCTestCase {
         }
         let left = try XCTUnwrap(opaquePixels.first, file: file, line: line)
         let right = try XCTUnwrap(opaquePixels.last, file: file, line: line)
+        if compact {
+            let width = CGFloat(right - left + 1) * view.bounds.width / CGFloat(bitmap.pixelsWide)
+            XCTAssertEqual(width, RecordControlBarModel.compactSize.width, accuracy: 2, file: file, line: line)
+        }
         let localX = (CGFloat(left + right) + 1) / 2 * view.bounds.width / CGFloat(bitmap.pixelsWide)
         XCTAssertEqual(panel.frame.minX + localX, centerX, accuracy: 1, file: file, line: line)
     }

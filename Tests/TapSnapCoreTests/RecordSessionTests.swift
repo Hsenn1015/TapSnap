@@ -156,6 +156,9 @@ final class RecordSessionTests: XCTestCase {
         let host = try XCTUnwrap(panel.contentViewController as? NSHostingController<RecordControlBarView>)
         let model = host.rootView.model
         defer { model.onCancel?() }
+        let hudIDs = [try XCTUnwrap(controller.borderWindowID), CGWindowID(panel.windowNumber)]
+        XCTAssertTrue(streams[0].excludedApplication)
+        XCTAssertEqual(streams[0].excludedWindowIDs, hudIDs)
         let originalFrame = panel.frame
         for _ in 0..<100 where model.isBusy { try await Task.sleep(for: .milliseconds(10)) }
         now += 7
@@ -167,8 +170,11 @@ final class RecordSessionTests: XCTestCase {
         XCTAssertEqual(model.elapsed, 7)
         XCTAssertTrue(environment.isUpdateInteractionBusy)
 
+        config.update { $0.capture.allowSelfCapture = true }
         try XCTUnwrap(model.onRestart)()
         await fulfillment(of: [restart], timeout: 2)
+        XCTAssertFalse(streams[1].excludedApplication)
+        XCTAssertEqual(streams[1].excludedWindowIDs, hudIDs)
         XCTAssertTrue(model.isBusy)
         XCTAssertTrue(environment.isUpdateInteractionBusy)
         XCTAssertFalse(model.isPaused)

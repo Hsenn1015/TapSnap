@@ -40,6 +40,7 @@ final class CaptureCoordinator {
         case record
 
         var isLongShot: Bool { self == .longShot || self == .horizontalLongShot }
+        var showsFrozenSelection: Bool { self == .edit || self == .pin || self == .quickCapture }
     }
 
     private let environment: AppEnvironment
@@ -47,6 +48,7 @@ final class CaptureCoordinator {
     private var session: ScreenshotSession?
     private var overlayWindows: [SelectionOverlayWindow] = []
     private var overlayViews: [SelectionOverlayView] = []
+    private var previousRemoteApp: NSRunningApplication?
     private var sessionWindows: [VisibleWindow] = []
     private var isPreparingHandoff = false
     private var shutterSound: NSSound?
@@ -132,6 +134,15 @@ final class CaptureCoordinator {
         environment.toast.error("截图失败：\(error.localizedDescription)")
     }
 
+    static func shouldActivateOverlay(for outcome: Outcome, bundleID: String?, executableURL: URL? = nil) -> Bool {
+        guard outcome.showsFrozenSelection else { return false }
+        switch bundleID {
+        case "com.netease.uuremote", "com.youqu.todesk.mac", "com.carriez.rustdesk": return true
+        // UU 的远控窗口也可能由应用包内的子进程持有。
+        default: return executableURL?.pathComponents.contains("UURemote.app") == true
+        }
+    }
+
     private func presentOverlays() {
         guard let id = session?.id else { return }
         let screens = session?.frames.map(\.screen) ?? []
@@ -144,12 +155,17 @@ final class CaptureCoordinator {
         // 在覆盖层出现前记住真实窗口顺序，界面检测慢时也能立即给出窗口选区。
         let windows = Self.visibleWindows(excludingCurrentApplication: outcome.isLongShot)
         sessionWindows = windows
+        // 远控窗口在前台时可能仍独占鼠标。冻结画面后再让框选层接管输入。
+        let front = NSWorkspace.shared.frontmostApplication
+        let activatesApp = Self.shouldActivateOverlay(for: outcome, bundleID: front?.bundleIdentifier,
+                                                    executableURL: front?.executableURL)
+        previousRemoteApp = activatesApp ? front : nil
         let captureSettings = environment.config.settings.capture
         for screen in screens {
-            let window = SelectionOverlayWindow(screen: screen)
+            let window = SelectionOverlayWindow(screen: screen, activatesApp: activatesApp)
             let view = SelectionOverlayView(frame: CGRect(origin: .zero, size: screen.frame.size))
             view.screenImage = session?.frame(for: screen)?.image
-            view.showsFrozenSelection = outcome == .edit || outcome == .pin || outcome == .quickCapture
+            view.showsFrozenSelection = outcome.showsFrozenSelection
             view.selectsWindows = session?.mode == .window
             if screens.count > 1, !view.selectsWindows, !outcome.isLongShot, outcome != .record,
                let desktop = Geometry.boundingBox(of: screens.map(\.frame)) {
@@ -272,6 +288,7 @@ final class CaptureCoordinator {
             view.previewSnap(at: view.convert(window.mouseLocationOutsideOfEventStream, from: nil))
         }
 
+        if activatesApp { NSApp.activate() }
         if session?.mode != .window { detectSnapRegions() }
     }
 
@@ -300,8 +317,7 @@ final class CaptureCoordinator {
         }
     }
 
-    private func dismissOverlays(afterPin: Bool = false) {
-        _ = afterPin
+    private func dismissOverlays(restoreRemoteFocus: Bool = true) {
         overlayViews.forEach { $0.stopBorderAnimation() }
         for window in overlayWindows {
             window.animationBehavior = .none
@@ -309,6 +325,11 @@ final class CaptureCoordinator {
         }
         overlayWindows.removeAll()
         overlayViews.removeAll()
+        if restoreRemoteFocus, let app = previousRemoteApp, !app.isTerminated, NSRunningApplication.current.isActive {
+            NSApp.yieldActivation(to: app)
+            app.activate()
+        }
+        previousRemoteApp = nil
     }
 
     /// 从普通截图切换到长截图时，首帧必须与后续 SCStream 帧保持一致，始终排除本应用自身窗口（包括演示模式下刚退场的框选层）。
@@ -418,7 +439,11 @@ final class CaptureCoordinator {
         let opensInPlaceEditor = outcome == .edit || reviewedAction != nil
 
         // 原位贴图、原位标注及其隐私复查窗口先就位，再撤掉上方的框选层，避免画面闪烁与位置跳变。
-        if outcome != .pin && !opensInPlaceEditor { dismissOverlays() }
+        if outcome != .pin && !opensInPlaceEditor {
+            let returnsToSource = outcome == .copy || outcome == .quickCapture || outcome == .quickComplete
+                || outcome == .record || outcome.isLongShot
+            dismissOverlays(restoreRemoteFocus: returnsToSource)
+        }
         // 最近选区落盘和快门音不阻塞截图交接。
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -442,7 +467,7 @@ final class CaptureCoordinator {
                                    forcePrivacy: forcePrivacy, reviewedAction: reviewedAction,
                                    initialAction: reviewedAction == nil ? initialAction : nil,
                                    inPlace: true, restoring: document)
-            dismissOverlays(afterPin: true)
+            dismissOverlays(restoreRemoteFocus: false)
             return
         }
         switch outcome {
@@ -464,7 +489,7 @@ final class CaptureCoordinator {
             }
         case .pin:
             environment.pinGroups.show(cropped, from: document.sourceTopLeft, scale: document.scale) {
-                self.dismissOverlays(afterPin: true)
+                self.dismissOverlays(restoreRemoteFocus: false)
             }
             if environment.config.settings.capture.autoCopyToClipboard {
                 environment.pinTransfer.copy(cropped, scale: document.scale, sourceTopLeft: document.sourceTopLeft,

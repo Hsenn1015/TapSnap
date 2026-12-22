@@ -102,12 +102,11 @@ final class RecordController {
                     mouseScrollStyle: settings.mouseScrollStyle,
                     mouseEffectPalette: settings.mouseEffectPalette,
                     mouseEffectScale: settings.mouseEffectScale,
-                    excludesCurrentApplication: !allowSelfCapture,
-                    excludedWindowIDs: allowSelfCapture ? hudWindowIDs : [],
                     outputURL: output)
                 configuration.outputURL = output
                 configuration.excludesCurrentApplication = !allowSelfCapture
-                configuration.excludedWindowIDs = allowSelfCapture ? hudWindowIDs : []
+                // 系统缺少窗口所属进程信息时，仍可按窗口编号排除录制边框和控制条。
+                configuration.excludedWindowIDs = hudWindowIDs
                 let recording = makeSession(configuration)
                 session = recording
                 recording.onStateChange = { [weak self] state in

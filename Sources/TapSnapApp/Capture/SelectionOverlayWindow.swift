@@ -13,12 +13,12 @@ import TapSnapTheme
 ///
 /// 每块屏幕有一个全屏覆盖窗口，显示冻结画面并接收选区交互。
 final class SelectionOverlayWindow: NSPanel {
-    init(screen: ScreenDescriptor) {
+    init(screen: ScreenDescriptor, activatesApp: Bool = false) {
         let desktopTop = NSScreen.screens.first?.frame.maxY ?? CGDisplayBounds(CGMainDisplayID()).height
         let frame = screen.appKitFrame(primaryDisplayHeight: desktopTop)
         super.init(
             contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel],
+            styleMask: activatesApp ? [.borderless] : [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
@@ -268,6 +268,11 @@ final class SelectionOverlayView: NSView {
 
     override func mouseMoved(with event: NSEvent) {
         guard pendingAction == nil else { return }
+        // 已收到按下但后续只有普通移动事件时，仍按拖动更新选框。
+        if event.type == .mouseMoved, isDragging {
+            mouseDragged(with: event)
+            return
+        }
         let point = convert(event.locationInWindow, from: nil)
         cursor = point
         pointerInsideView = bounds.contains(point)

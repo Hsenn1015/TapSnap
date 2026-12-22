@@ -1,20 +1,25 @@
 import AppKit
 import TapSnapConfig
 import TapSnapCore
+import TapSnapScreen
 import XCTest
 @testable import TapSnapApp
 
 @MainActor
 final class InlineTextEditorTests: XCTestCase {
-    private func fixture() throws -> (EditController, EditItemLayerView, NSWindow) {
+    private func makeController() throws -> EditController {
         _ = NSApplication.shared
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         let config = ConfigStore(fileURL: directory.appendingPathComponent("settings.json"))
         let bitmap = try XCTUnwrap(CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8,
             bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
-        let controller = EditController(environment: AppEnvironment(config: config), image: try XCTUnwrap(bitmap.makeImage()),
-                                        scale: 1, style: EditItemStyle())
+        return EditController(environment: AppEnvironment(config: config), image: try XCTUnwrap(bitmap.makeImage()),
+                              scale: 1, style: EditItemStyle())
+    }
+
+    private func fixture() throws -> (EditController, EditItemLayerView, NSWindow) {
+        let controller = try makeController()
         let view = EditItemLayerView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
         view.controller = controller
         let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
@@ -37,6 +42,38 @@ final class InlineTextEditorTests: XCTestCase {
         try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
             windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
             isARepeat: false, keyCode: code))
+    }
+
+    func testTextToolFromSelectionRoutesTypingToCanvasInsteadOfFloatingToolbar() throws {
+        let controller = try makeController()
+        guard let screen = ScreenLayout.current().first else { throw XCTSkip("窗口焦点测试需要 WindowServer") }
+        controller.perform(.text)
+        let (window, toolbar) = controller.makeInPlaceWindows(
+            canvasFrame: CGRect(x: 200, y: 200, width: 400, height: 300),
+            visibleFrame: screen.visibleFrame)
+        defer { controller.close() }
+        window.alphaValue = 0
+        toolbar.alphaValue = 0
+        // 复现框选层退场后悬浮工具栏仍持有键盘焦点的状态。
+        window.orderFrontRegardless()
+        toolbar.makeKeyAndOrderFront(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(NSApp.keyWindow === toolbar)
+        let view = try XCTUnwrap(controller.canvasViewport?.canvas.subviews.compactMap { $0 as? EditItemLayerView }.first)
+        let point = CGPoint(x: 40, y: 50)
+        try mouse(.leftMouseDown, point: point, view: view)
+        try mouse(.leftMouseUp, point: point, view: view)
+        // 只检查 window.firstResponder 会漏掉应用仍把键盘事件交给工具栏的情况。
+        let target = try XCTUnwrap(NSApp.keyWindow)
+        XCTAssertTrue(target === window)
+        let editor = try XCTUnwrap(target.firstResponder as? InlineTextEditorView)
+        NSApp.sendEvent(try key(11, text: "b", window: target))
+        editor.setMarkedText("zhong", selectedRange: NSRange(location: 5, length: 0), replacementRange: editor.selectedRange())
+        editor.insertText("中", replacementRange: editor.markedRange())
+        XCTAssertEqual(controller.textEditingItem?.text, "b中")
+        NSApp.sendEvent(try key(36, text: "\r", modifiers: .command, window: target))
+        XCTAssertEqual((controller.document.items.first as? TextItem)?.text, "b中")
     }
 
     func testCanvasClickStartsNativeEditorAndReturnAddsLineWithoutDialog() throws {

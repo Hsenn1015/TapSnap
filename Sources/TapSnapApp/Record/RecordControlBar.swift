@@ -13,6 +13,10 @@ final class RecordControlBarModel: ObservableObject {
     @Published var isBusy = true
     @Published var isFinishing = false
     @Published var busyText = "正在开始…"
+    @Published private(set) var isCompact = false {
+        didSet { panel?.ignoresMouseEvents = isCompact }
+    }
+    static let compactSize = CGSize(width: 88, height: 30)
 
     var onPauseToggle: (() -> Void)?
     var onRestart: (() -> Void)?
@@ -47,26 +51,27 @@ final class RecordControlBarModel: ObservableObject {
         lastInteraction = elapsed
         hoverBegan = nil
         restingPointer = NSEvent.mouseLocation
-        panel?.alphaValue = 1
-        panel?.ignoresMouseEvents = false
+        isCompact = false
     }
 
     func updateVisibility(pointer: CGPoint, mouseDown: Bool) {
         guard let panel else { return }
         // 点击开始或继续后，停在原处的指针不应让控制条一直显示。
         if pointer != restingPointer { restingPointer = nil }
-        let near = restingPointer == nil && panel.frame.insetBy(dx: -8, dy: -8).contains(pointer)
+        let frame = panel.frame
+        let target = isCompact ? CGRect(x: frame.midX - Self.compactSize.width / 2,
+                                        y: frame.midY - Self.compactSize.height / 2,
+                                        width: Self.compactSize.width, height: Self.compactSize.height) : frame
+        let near = restingPointer == nil && target.insetBy(dx: -8, dy: -8).contains(pointer)
         if !near || mouseDown { hoverBegan = nil }
         else if hoverBegan == nil { hoverBegan = elapsed }
-        // 短暂经过和拖动穿过隐藏的控制条时，让鼠标继续操作下方应用。
+        // 短暂经过和拖动穿过计时条时，让鼠标继续操作下方应用。
         let hovering = hoverBegan.map { elapsed - $0 >= 0.2 } ?? false
-        if isPaused || isBusy || (near && (!panel.ignoresMouseEvents || hovering)) {
+        if isPaused || isBusy || (near && (!isCompact || hovering)) {
             lastInteraction = elapsed
         }
-        let hidden = elapsed - lastInteraction >= 1.5
-        guard panel.ignoresMouseEvents != hidden else { return }
-        panel.ignoresMouseEvents = hidden
-        panel.alphaValue = hidden ? 0 : 1
+        let compact = elapsed - lastInteraction >= 1.5
+        if isCompact != compact { isCompact = compact }
     }
 
     var elapsedText: String {
@@ -98,28 +103,31 @@ struct RecordControlBarView: View {
                 .font(.system(size: 13, weight: .medium).monospacedDigit())
                 .foregroundStyle(theme.token(.foreground))
 
-            Rectangle()
-                .fill(theme.token(.border))
-                .frame(width: 1, height: 16)
+            if !model.isCompact {
+                Rectangle()
+                    .fill(theme.token(.border))
+                    .frame(width: 1, height: 16)
 
-            IconButton(icon: model.isPaused ? .confirm : .record, theme: theme, isEnabled: !model.isBusy) {
-                model.onPauseToggle?()
-            }
-            .help(model.isPaused ? "继续录制" : "暂停录制")
-            IconButton(icon: .restart, theme: theme, isEnabled: !model.isBusy) {
-                model.onRestart?()
-            }
-            .help("重新录制 · 清空本次录制，从当前选区重新开始")
-            IconButton(icon: .close, theme: theme, isEnabled: !model.isFinishing) { model.onCancel?() }
-                .help("取消录制")
+                IconButton(icon: model.isPaused ? .confirm : .record, theme: theme, isEnabled: !model.isBusy) {
+                    model.onPauseToggle?()
+                }
+                .help(model.isPaused ? "继续录制" : "暂停录制")
+                IconButton(icon: .restart, theme: theme, isEnabled: !model.isBusy) {
+                    model.onRestart?()
+                }
+                .help("重新录制 · 清空本次录制，从当前选区重新开始")
+                IconButton(icon: .close, theme: theme, isEnabled: !model.isFinishing) { model.onCancel?() }
+                    .help("取消录制")
 
-            SnapButton("完成", theme: theme, variant: .primary, size: .sm) {
-                model.onFinish?()
+                SnapButton("完成", theme: theme, variant: .primary, size: .sm) {
+                    model.onFinish?()
+                }
+                .disabled(model.isBusy)
             }
-            .disabled(model.isBusy)
         }
         .padding(.horizontal, 10)
-        .frame(height: 44)
+        .frame(width: model.isCompact ? RecordControlBarModel.compactSize.width : nil,
+               height: model.isCompact ? RecordControlBarModel.compactSize.height : 44)
         .background(theme.token(.popover), in: shape)
         .clipShape(shape)
         .overlay {

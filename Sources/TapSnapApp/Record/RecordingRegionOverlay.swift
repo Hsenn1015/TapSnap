@@ -19,8 +19,20 @@ final class RecordingRegionOverlay: NSPanel {
         let frame = screen.appKitFrame(primaryDisplayHeight: desktopTop)
         borderView = SelectionBorderView(frame: CGRect(origin: .zero, size: frame.size))
         borderView.configuration = borderConfiguration
-        borderView.selectionRect = CGRect(x: rect.minX, y: frame.height - rect.maxY,
-                                          width: rect.width, height: rect.height)
+        let selection = CGRect(x: rect.minX, y: frame.height - rect.maxY, width: rect.width, height: rect.height)
+        // 只在录制区域外画提示，贴边时也不让边线、光晕或取整后的半像素进入成片。
+        let opening = selection.insetBy(dx: -1, dy: -1).integral
+        if !opening.contains(borderView.bounds) {
+            borderView.selectionRect = selection
+            let path = CGMutablePath()
+            path.addRect(borderView.bounds)
+            path.addRect(opening.intersection(borderView.bounds))
+            let mask = CAShapeLayer()
+            mask.frame = borderView.bounds
+            mask.path = path
+            mask.fillRule = .evenOdd
+            borderView.layer?.mask = mask
+        }
         super.init(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         isOpaque = false

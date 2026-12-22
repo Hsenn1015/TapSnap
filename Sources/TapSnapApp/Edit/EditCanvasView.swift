@@ -685,7 +685,11 @@ final class EditItemLayerView: NSView {
             }
         }
         inlineTextEditor?.configure(item: item, displayScale: displayScale, initial: isNewEditor)
-        if isNewEditor, let editor = inlineTextEditor { window?.makeFirstResponder(editor) }
+        if isNewEditor, let editor = inlineTextEditor, let window {
+            // 框选层退场时画布的 isKeyWindow 可能已为 true，但应用仍把按键发给悬浮工具栏。
+            if window.isVisible, NSApp.keyWindow !== window { window.makeKey() }
+            window.makeFirstResponder(editor)
+        }
     }
 
     private func finishInlineText(commit: Bool) {

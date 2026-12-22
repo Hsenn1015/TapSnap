@@ -274,13 +274,15 @@ final class EditController: NSObject, ObservableObject, NSWindowDelegate {
     func makeInPlaceWindows(canvasFrame: CGRect, visibleFrame: CGRect) -> (canvas: NSWindow, toolbar: NSPanel) {
         inPlaceVisibleFrame = visibleFrame
         toolbarOffset = nil
+        // 和悬浮工具栏一样，应用尚未激活时也能直接接收键盘输入。
         let canvas = InPlaceEditorWindow(
             contentRect: canvasFrame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         canvas.isOpaque = false
+        canvas.hidesOnDeactivate = false
         canvas.backgroundColor = .clear
         canvas.hasShadow = true
         canvas.level = .floating
@@ -1500,7 +1502,7 @@ extension CGSize {
     }
 }
 
-private final class InPlaceEditorWindow: NSWindow {
+private final class InPlaceEditorWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { true }
 }
