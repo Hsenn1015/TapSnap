@@ -156,6 +156,136 @@ final class QuickOCRAndTextPinTests: XCTestCase {
         }
     }
 
+    private func visiblePin(_ item: PinItem) -> PinPanel? {
+        NSApplication.shared.windows.compactMap { $0 as? PinPanel }.first {
+            $0.isVisible && ($0.contentView as? PinImageView)?.item.id == item.id
+        }
+    }
+
+    func testRemoteSharingRebuildsExistingPinsAndRespectsLocalFilters() async throws {
+        _ = NSApplication.shared
+        guard let screen = NSScreen.main else { throw XCTSkip("需要 macOS WindowServer") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let config = ConfigStore(fileURL: root.appendingPathComponent("settings.json"))
+        let pins = PinGroupManager(config: config, storageDirectory: root.appendingPathComponent("pins"))
+        let env = AppEnvironment(config: config, pinGroups: pins)
+        var remote = false
+        pins.start { remote }
+        defer {
+            remote = false
+            pins.refreshRemoteSharing()
+            pins.closeAll()
+            pins.flushPersistence()
+            ScreenCaptureProtection.setAllowsWindowCapture(false)
+            try? FileManager.default.removeItem(at: root)
+        }
+        let image = try textImage("PIN")
+        let item = pins.show(image, at: screen.visibleFrame.origin, scale: 2, focusNewPin: false)
+        let old = try XCTUnwrap(visiblePin(item))
+        XCTAssertEqual(old.sharingType, .none)
+        pins.setGroup("hidden", visible: false)
+        let hidden = pins.show(image, at: screen.visibleFrame.origin, group: "hidden", focusNewPin: false)
+        let toolbar = NSPanel()
+        ScreenCaptureProtection.apply(to: toolbar)
+        remote = true
+        pins.refreshRemoteSharing()
+        let window = try XCTUnwrap(visiblePin(item))
+        XCTAssertTrue(window !== old)
+        XCTAssertEqual(window.frame, old.frame)
+        XCTAssertFalse(ScreenCaptureProtection.needsRebuildForCapture(window))
+        XCTAssertEqual(window.sharingType, .readOnly)
+        XCTAssertNil(visiblePin(hidden))
+        XCTAssertEqual(toolbar.sharingType, .none)
+        pins.toggleVisibility()
+        XCTAssertNil(visiblePin(item))
+        pins.toggleVisibility()
+        let halo = try XCTUnwrap(window.childWindows?.first as? PinHaloPanel)
+        XCTAssertEqual(halo.sharingType, .readOnly)
+        for include in [false, true, false] {
+            config.update { $0.capture.includesPinsInScreenshots = include }
+            await env.captureCoordinator.withCaptureOptions(for: .edit) { options in
+                for layer in [window as NSWindow, halo] {
+                    XCTAssertEqual(options.excludedWindowIDs.contains(CGWindowID(layer.windowNumber)), !include)
+                }
+            }
+            let ocrOptions = env.ocrCoordinator.fullScreenCaptureOptions
+            for layer in [window as NSWindow, halo] {
+                XCTAssertTrue(ocrOptions.excludedWindowIDs.contains(CGWindowID(layer.windowNumber)))
+                XCTAssertEqual(layer.sharingType, .readOnly)
+            }
+            XCTAssertTrue(visiblePin(item) === window)
+        }
+        config.update { $0.capture.allowSelfCapture = true }
+        config.update { $0.capture.allowSelfCapture = false }
+        XCTAssertEqual(window.sharingType, .readOnly)
+        XCTAssertEqual(toolbar.sharingType, .none)
+        remote = false
+        pins.refreshRemoteSharing()
+        XCTAssertEqual(window.sharingType, .none)
+        XCTAssertEqual(halo.sharingType, .none)
+        XCTAssertTrue(window.isVisible)
+        remote = true
+        pins.refreshRemoteSharing()
+        XCTAssertEqual(try XCTUnwrap(visiblePin(item)).sharingType, .readOnly)
+        XCTAssertNil(visiblePin(hidden))
+        pins.setGroup("hidden", visible: true)
+        let revealed = try XCTUnwrap(visiblePin(hidden))
+        XCTAssertEqual(revealed.sharingType, .readOnly)
+        await ScreenCaptureProtection.withCapturablePins {
+            remote = false
+            pins.refreshRemoteSharing()
+            XCTAssertEqual(revealed.sharingType, .readOnly)
+        }
+        XCTAssertEqual(revealed.sharingType, .none)
+    }
+
+    func testRemoteSharingIncludesStartupRestoreClipboardAndReopenedPins() throws {
+        _ = NSApplication.shared
+        guard NSScreen.main != nil else { throw XCTSkip("需要 macOS WindowServer") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let config = ConfigStore(fileURL: root.appendingPathComponent("settings.json"))
+        let storage = root.appendingPathComponent("pins")
+        let image = try textImage("PIN")
+        let saved = PinGroupManager(config: config, storageDirectory: storage, presentsWindows: false)
+        let item = saved.show(image)
+        saved.flushPersistence()
+        let pins = PinGroupManager(config: config, storageDirectory: storage)
+        let env = AppEnvironment(config: config, pinGroups: pins)
+        let board = NSPasteboard.withUniqueName()
+        var remote = true
+        pins.start { remote }
+        defer {
+            remote = false
+            pins.refreshRemoteSharing()
+            board.releaseGlobally()
+            env.toast.dismissAll()
+            pins.closeAll()
+            pins.flushPersistence()
+            ScreenCaptureProtection.setAllowsWindowCapture(false)
+            try? FileManager.default.removeItem(at: root)
+        }
+        XCTAssertEqual(try XCTUnwrap(visiblePin(item)).sharingType, .readOnly)
+        XCTAssertTrue(env.pinTransfer.copySilently(image, to: board))
+        let picture = try XCTUnwrap(env.pinTransfer.pinFromPasteboard(from: board))
+        XCTAssertEqual(try XCTUnwrap(visiblePin(picture)).sharingType, .readOnly)
+        env.pinTransfer.copy("测试文字", to: board)
+        let text = try XCTUnwrap(env.pinTransfer.pinFromPasteboard(from: board))
+        XCTAssertEqual(try XCTUnwrap(visiblePin(text)).sharingType, .readOnly)
+        pins.close(text.id)
+        XCTAssertNil(visiblePin(text))
+        pins.restoreLastClosed()
+        XCTAssertEqual(try XCTUnwrap(visiblePin(text)).sharingType, .readOnly)
+        XCTAssertTrue(pins.replaceImage(text.id, with: image, scale: 1))
+        config.update { $0.capture.allowSelfCapture = true }
+        remote = false
+        pins.refreshRemoteSharing()
+        XCTAssertEqual(try XCTUnwrap(visiblePin(text)).sharingType, .readOnly)
+        config.update { $0.capture.allowSelfCapture = false }
+        for pin in [item, picture, text] {
+            XCTAssertEqual(try XCTUnwrap(visiblePin(pin)).sharingType, .none)
+        }
+    }
+
     func testPinPixelsInSystemCaptureWhenPermissionAlreadyGranted() async throws {
         guard CGPreflightScreenCaptureAccess(), let screen = NSScreen.screens.first else {
             throw XCTSkip("实屏像素检查需要已有录屏权限和显示器")

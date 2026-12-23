@@ -137,7 +137,16 @@ final class CaptureCoordinator {
     }
 
     static func shouldActivateOverlay(for outcome: Outcome, bundleID: String?, executableURL: URL? = nil) -> Bool {
-        guard outcome.showsFrozenSelection else { return false }
+        outcome.showsFrozenSelection && isRemoteControlApp(bundleID: bundleID, executableURL: executableURL)
+    }
+
+    static func isRemoteControlRunning() -> Bool {
+        NSWorkspace.shared.runningApplications.contains { app in
+            !app.isTerminated && isRemoteControlApp(bundleID: app.bundleIdentifier, executableURL: app.executableURL)
+        }
+    }
+
+    private static func isRemoteControlApp(bundleID: String?, executableURL: URL?) -> Bool {
         switch bundleID {
         case "com.netease.uuremote", "com.youqu.todesk.mac", "com.carriez.rustdesk": return true
         // UU 的远控窗口也可能由应用包内的子进程持有。
@@ -174,9 +183,7 @@ final class CaptureCoordinator {
         // 被控端的前台和指针下方通常都是普通应用。后台远控只影响框选可见性，不接管焦点或鼠标。
         let sharesSelectionControls = outcome.showsFrozenSelection && session?.mode == .region &&
             !forcePrivacy && !settings.privacy.enabled && !captureSettings.allowSelfCapture &&
-            (remoteSelection || NSWorkspace.shared.runningApplications.contains { app in
-                Self.shouldActivateOverlay(for: outcome, bundleID: app.bundleIdentifier, executableURL: app.executableURL)
-            })
+            (remoteSelection || Self.isRemoteControlRunning())
         for screen in screens {
             let window = SelectionOverlayWindow(screen: screen, activatesApp: activatesApp,
                                                 sharesSelectionControls: sharesSelectionControls)

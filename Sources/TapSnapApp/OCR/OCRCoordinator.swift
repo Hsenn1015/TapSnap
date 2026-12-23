@@ -3,6 +3,7 @@ import Foundation
 import TapSnapCore
 import TapSnapOCR
 import TapSnapScreen
+import TapSnapSystem
 import TapSnapToast
 
 /// 文字识别的入口。
@@ -27,13 +28,20 @@ final class OCRCoordinator {
         environment.toast.info("框选文字区域，松手即复制")
     }
 
+    @MainActor
+    var fullScreenCaptureOptions: ScreenCaptureService.Options {
+        var excluded = environment.toastPresenter.windowID.map { [$0] } ?? []
+        if !environment.config.settings.capture.allowSelfCapture {
+            excluded += ScreenCaptureProtection.visiblePinWindowIDs
+        }
+        return .init(excludedWindowIDs: excluded)
+    }
+
     /// 直接识别整屏（菜单「全屏文字识别」）。
     func recognizeFullScreen() {
         Task { @MainActor in
             do {
-                let frames = try await environment.capture.captureAllScreens(options: .init(
-                    excludedWindowIDs: environment.toastPresenter.windowID.map { [$0] } ?? []
-                ))
+                let frames = try await environment.capture.captureAllScreens(options: fullScreenCaptureOptions)
                 guard let frame = frames.first(where: { $0.screen.isMain }) ?? frames.first else {
                     environment.toast.error("没有可识别的屏幕")
                     return

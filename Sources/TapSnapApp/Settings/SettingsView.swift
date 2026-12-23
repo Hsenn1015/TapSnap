@@ -562,7 +562,7 @@ private struct GeneralSettings: View {
             SnapSettingGroup("录屏与演示", theme: theme) {
                 SnapSettingRow(
                     "演示模式（允许录屏）",
-                    subtitle: "允许截屏和录屏捕获贴图、冻结画面和工具栏。关闭时，若 UU 远程、ToDesk 或 RustDesk 正在运行，普通区域截图的选框和底栏仍可被采集",
+                    subtitle: "允许采集贴图、冻结画面和工具栏。关闭时，只要 UU 远程、ToDesk 或 RustDesk 在运行（含后台），其他软件仍可采集所有显示中的贴图，以及普通区域截图的选框和底栏",
                     theme: theme
                 ) {
                     SnapToggle(

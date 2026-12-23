@@ -103,6 +103,10 @@ public enum ScreenCaptureProtection {
     @MainActor private static var pinSnapshotCount = 0
     @MainActor public private(set) static var allowsWindowCapture = false
 
+    @MainActor public static var sharesPinsRemotely = false {
+        didSet { for window in pinWindows.allObjects { refresh(window) } }
+    }
+
     public static func protect(_ window: NSWindow) {
         window.sharingType = .none
         if Thread.isMainThread {
@@ -125,10 +129,14 @@ public enum ScreenCaptureProtection {
         MainActor.assumeIsolated {
             trackedWindows.add(window)
             if isPin { pinWindows.add(window) }
-            let capturable = allowsWindowCapture || (isPin && pinSnapshotCount > 0)
-            window.sharingType = capturable ? .readOnly : .none
-            if !capturable { everProtectedWindows.add(window) }
+            refresh(window)
         }
+    }
+
+    @MainActor private static func refresh(_ window: NSWindow) {
+        let capturable = allowsWindowCapture || ((sharesPinsRemotely || pinSnapshotCount > 0) && pinWindows.contains(window))
+        window.sharingType = capturable ? .readOnly : .none
+        if !capturable { everProtectedWindows.add(window) }
     }
 
     /// 窗口是否曾被禁止截屏（因而需要在允许捕获前重建新窗口实例）。
@@ -152,11 +160,8 @@ public enum ScreenCaptureProtection {
         }
         defer {
             pinSnapshotCount -= 1
-            if pinSnapshotCount == 0 && !allowsWindowCapture {
-                for window in pinWindows.allObjects {
-                    window.sharingType = .none
-                    everProtectedWindows.add(window)
-                }
+            if pinSnapshotCount == 0 {
+                for window in pinWindows.allObjects { refresh(window) }
             }
         }
         return try await capture()
@@ -169,10 +174,6 @@ public enum ScreenCaptureProtection {
     /// 切换演示模式并实时刷新所有已打开的受保护窗口。
     @MainActor public static func setAllowsWindowCapture(_ allowed: Bool) {
         allowsWindowCapture = allowed
-        for window in trackedWindows.allObjects {
-            let capturable = allowed || (pinSnapshotCount > 0 && pinWindows.contains(window))
-            window.sharingType = capturable ? .readOnly : .none
-            if !capturable { everProtectedWindows.add(window) }
-        }
+        for window in trackedWindows.allObjects { refresh(window) }
     }
 }

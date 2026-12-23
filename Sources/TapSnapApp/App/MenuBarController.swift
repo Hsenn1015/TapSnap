@@ -321,7 +321,7 @@ final class MenuBarController: NSObject, NSMenuDelegate, NSMenuItemValidation {
     @objc private func toggleDemoMode() {
         let next = !environment.config.settings.capture.allowSelfCapture
         environment.config.update { $0.capture.allowSelfCapture = next }
-        environment.toast.info(next ? "已开启演示模式：允许截屏/录屏捕获 TapSnap 窗口" : "已关闭演示模式：已恢复隐藏浮窗保护")
+        environment.toast.info(next ? "已开启演示模式：允许截屏/录屏捕获 TapSnap 窗口" : "已关闭演示模式")
     }
     @MainActor @objc private func toggleLaunchAtLogin() {
         let target = !LaunchAtLogin.shared.isEnabled

@@ -36,7 +36,7 @@ final class PinPanel: NSPanel, NSWindowDelegate {
         animationBehavior = .none
         // NSPanel 默认随 App 失活隐藏；贴图必须一直贴着，不然切个 App 就没了。
         hidesOnDeactivate = false
-        // 默认贴图自身不出现在截图结果里；开启演示模式后允许被截屏/录屏捕获。
+        // 外部采集权限与 TapSnap 自身截图是否包含贴图分别控制。
         ScreenCaptureProtection.apply(to: self, isPin: true)
         if self.frame != frame { setFrame(frame, display: false) }
         delegate = self

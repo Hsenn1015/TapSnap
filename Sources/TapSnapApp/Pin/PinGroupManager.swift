@@ -99,6 +99,8 @@ final class PinGroupManager: ObservableObject {
     private let byteLimit: Int
     private var pinSettings: TapSnapConfig.Settings.Pin
     private var observation: AnyCancellable?
+    private var runningAppsObservation: AnyCancellable?
+    private var remoteControlRunning: () -> Bool = { false }
     private let fullScreenMonitor = WindowLayerMonitor()
     private var isOtherAppFullScreen = false
     private var started = false
@@ -130,22 +132,38 @@ final class PinGroupManager: ObservableObject {
     }
 
     /// 应用完成初始化后恢复窗口；测试和数据读取不会意外显示贴图。
-    func start() {
+    @MainActor
+    func start(remoteControlRunning: @escaping () -> Bool = CaptureCoordinator.isRemoteControlRunning) {
         guard !started else { return }
         started = true
         if presentsWindows {
+            self.remoteControlRunning = remoteControlRunning
+            // UU 主进程退出后可能还有后台助手，单靠应用退出通知会漏掉最后一个进程。
+            runningAppsObservation = NSWorkspace.shared.publisher(for: \.runningApplications, options: [.new])
+                .sink { [weak self] _ in
+                    Task { @MainActor in self?.refreshRemoteSharing() }
+                }
+            refreshRemoteSharing()
             for index in items.indices {
                 items[index].frame = Self.visibleFrame(items[index].frame, screens: NSScreen.screens.map(\.visibleFrame))
                 items[index].scale = CGFloat(items[index].image.width) / items[index].frame.width
                 present(items[index])
             }
-            refreshVisibility()
             fullScreenMonitor.onChange = { [weak self] change in
                 self?.isOtherAppFullScreen = change.isFullScreen
                 self?.refreshVisibility()
             }
             updateFullScreenMonitoring()
+            refreshVisibility()
         }
+    }
+
+    @MainActor
+    func refreshRemoteSharing() {
+        let running = remoteControlRunning()
+        guard running != ScreenCaptureProtection.sharesPinsRemotely else { return }
+        ScreenCaptureProtection.sharesPinsRemotely = running
+        if running { rebuildPanelsForCaptureProtection() }
     }
 
     func flushPersistence() {
@@ -154,11 +172,12 @@ final class PinGroupManager: ObservableObject {
         archive.flush()
     }
 
-    /// macOS 对已设为 `.none` 的窗口会单向锁定共享策略；开启演示模式或截图包含贴图时无感重建已打开的贴图窗口以立即生效。
+    /// macOS 对已设为 `.none` 的窗口会单向锁定共享策略；允许采集时重建曾受保护的贴图窗口。
     @MainActor
     func rebuildPanelsForCaptureProtection() {
         commitAllInteractiveZooms(persistNow: false)
         guard presentsWindows, !panels.isEmpty else { return }
+        let keyPin = panels.first { $0.value.isKeyWindow }?.key
         var rebuilt = false
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0
@@ -178,7 +197,13 @@ final class PinGroupManager: ObservableObject {
                 rebuilt = true
             }
         }
-        if rebuilt { CATransaction.flush() }
+        if rebuilt {
+            if let keyPin, let panel = panels[keyPin], panel.isVisible, !panel.ignoresMouseEvents {
+                panel.makeKey()
+                panel.makeFirstResponder(panel.contentView)
+            }
+            CATransaction.flush()
+        }
     }
 
     private func updateFullScreenMonitoring() {
