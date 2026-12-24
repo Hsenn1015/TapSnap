@@ -24,6 +24,14 @@ final class SelectionFirstClickTests: XCTestCase {
                                          eventNumber: 1, clickCount: 1, pressure: 1))
     }
 
+    private func waitForPreview(_ rect: CGRect, in view: SelectionOverlayView,
+                                file: StaticString = #filePath, line: UInt = #line) async throws {
+        for _ in 0..<50 where view.snapPreview != rect {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(view.snapPreview, rect, file: file, line: line)
+    }
+
     func testNonKeyOverlayAcceptsFirstPressAtHitView() throws {
         let (window, view) = makeOverlay()
         defer { window.contentView = nil; window.close() }
@@ -258,6 +266,118 @@ final class SelectionFirstClickTests: XCTestCase {
         XCTAssertNil(SelectionSnap.target(at: CGPoint(x: 60, y: 60), in: bounds, windows: [front], detected: []))
     }
 
+    func testWindowEdgeJitterKeepsPreviewAndClickUntilPointerMovesAcross() throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let front = CGRect(x: 100, y: 80, width: 200, height: 150)
+        let back = CGRect(x: 25, y: 30, width: 300, height: 230)
+        view.windowRegions = [front, back]
+
+        for x: CGFloat in [75, 99, 101, 98, 102] {
+            view.previewSnap(at: CGPoint(x: x, y: 120))
+            XCTAssertEqual(view.snapPreview, back)
+        }
+        for x: CGFloat in [115, 101, 99] {
+            view.previewSnap(at: CGPoint(x: x, y: 120))
+            XCTAssertEqual(view.snapPreview, front)
+        }
+        let point = CGPoint(x: 99, y: 120)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: point, window: window))
+        view.mouseUp(with: try mouse(.leftMouseUp, at: point, window: window))
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        XCTAssertEqual(border.selectionRect, front)
+    }
+
+    func testGapBetweenWindowsDoesNotPreviewFullScreen() {
+        let view = SelectionOverlayView(frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+        view.windowRegions = [CGRect(x: 0, y: 0, width: 180, height: 300),
+                              CGRect(x: 220, y: 0, width: 180, height: 300)]
+        view.previewSnap(at: CGPoint(x: 170, y: 120))
+        view.previewSnap(at: CGPoint(x: 200, y: 120))
+        XCTAssertNil(view.snapPreview)
+    }
+
+    func testHoveringOverCoveredControlSwitchesToFrontWindow() async throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let front = CGRect(x: 100, y: 80, width: 200, height: 150)
+        let control = CGRect(x: 60, y: 100, width: 110, height: 50)
+        view.windowRegions = [front, view.bounds]
+        view.accessibilitySnapHierarchyLookup = { point in front.contains(point) ? [] : [control] }
+        for x: CGFloat in [120, 172] {
+            view.previewSnap(at: CGPoint(x: 80, y: 125))
+            try await waitForPreview(control, in: view)
+            view.previewSnap(at: CGPoint(x: x, y: 125))
+            XCTAssertEqual(view.snapPreview, front)
+        }
+    }
+
+    func testSmallCrossingSettlesOnFrontWindowDespitePendingLookupBehindIt() async throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let front = CGRect(x: 100, y: 80, width: 200, height: 150)
+        let control = CGRect(x: 60, y: 100, width: 150, height: 50)
+        view.windowRegions = [front, view.bounds]
+        view.accessibilitySnapHierarchyLookup = { point in front.contains(point) ? [] : [control] }
+        view.previewSnap(at: CGPoint(x: 99, y: 125))
+        view.previewSnap(at: CGPoint(x: 101, y: 125))
+        XCTAssertEqual(view.snapPreview, view.bounds)
+        try await waitForPreview(front, in: view)
+    }
+
+    func testDetectedRegionsRefineOnlyAfterHoverAndResistEdgeJitter() async throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let outer = view.bounds.insetBy(dx: 20, dy: 20)
+        let left = CGRect(x: 60, y: 100, width: 100, height: 50)
+        let right = left.offsetBy(dx: 100, dy: 0)
+        view.windowRegions = [outer]
+        view.previewSnap(at: CGPoint(x: 100, y: 120))
+        view.snapRegions = [left, right].map { SelectionSnapRegion(bounds: $0, confidence: 1) }
+        view.previewSnap(at: CGPoint(x: 200, y: 120))
+        XCTAssertEqual(view.snapPreview, outer, "移动过程中不应逐个闪过内部区域")
+        try await waitForPreview(right, in: view)
+        view.previewSnap(at: CGPoint(x: 159, y: 120))
+        XCTAssertEqual(view.snapPreview, right)
+        try await waitForPreview(left, in: view)
+    }
+
+    func testHoverCanRefineInsideAnAlreadyDetectedPanel() async throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let panel = CGRect(x: 50, y: 40, width: 300, height: 200)
+        let button = CGRect(x: 140, y: 100, width: 90, height: 40)
+        view.windowRegions = [view.bounds]
+        view.snapRegions = [SelectionSnapRegion(bounds: panel, confidence: 1)]
+        view.accessibilitySnapHierarchyLookup = { button.contains($0) ? [button] : [] }
+        view.previewSnap(at: CGPoint(x: 80, y: 120))
+        try await waitForPreview(panel, in: view)
+        view.previewSnap(at: CGPoint(x: 180, y: 120))
+        XCTAssertEqual(view.snapPreview, panel)
+        try await waitForPreview(button, in: view)
+    }
+
+    func testWheelSelectionSurvivesLateDetection() throws {
+        let (window, view) = makeOverlay()
+        defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
+        let point = CGPoint(x: 160, y: 120)
+        view.windowRegions = [view.bounds.insetBy(dx: 20, dy: 20)]
+        view.previewSnap(at: point)
+        let wheel = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1,
+                                          wheel1: 1, wheel2: 0, wheel3: 0))
+        wheel.location = CGPoint(x: point.x, y: CGDisplayBounds(CGMainDisplayID()).height - point.y)
+        view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: wheel)))
+        XCTAssertEqual(view.snapPreview, view.bounds)
+        view.snapRegions = [SelectionSnapRegion(bounds: CGRect(x: 110, y: 100, width: 100, height: 40), confidence: 1)]
+        XCTAssertEqual(view.snapPreview, view.bounds)
+        let click = CGPoint(x: point.x + 12, y: point.y)
+        view.previewSnap(at: click)
+        view.mouseDown(with: try mouse(.leftMouseDown, at: click, window: window))
+        view.mouseUp(with: try mouse(.leftMouseUp, at: click, window: window))
+        let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)
+        XCTAssertEqual(border.selectionRect, view.bounds)
+    }
+
     func testSemanticHoverRefinesThePreviewBeforeClick() async throws {
         let (window, view) = makeOverlay()
         defer { view.stopBorderAnimation(); window.contentView = nil; window.close() }
@@ -267,10 +387,7 @@ final class SelectionFirstClickTests: XCTestCase {
         view.accessibilitySnapLookup = { _ in control }
 
         view.mouseMoved(with: try mouse(.mouseMoved, at: point, window: window))
-        for _ in 0..<50 where view.snapPreview != control {
-            try await Task.sleep(for: .milliseconds(20))
-        }
-        XCTAssertEqual(view.snapPreview, control)
+        try await waitForPreview(control, in: view)
         view.mouseDown(with: try mouse(.leftMouseDown, at: point, window: window))
         view.mouseUp(with: try mouse(.leftMouseUp, at: point, window: window))
         let border = try XCTUnwrap(view.subviews.compactMap { $0 as? SelectionBorderView }.first)

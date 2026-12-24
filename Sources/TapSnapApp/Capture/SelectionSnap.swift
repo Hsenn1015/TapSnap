@@ -70,7 +70,7 @@ enum SelectionSnap {
         return clamped
     }
 
-    private static func nearEqual(_ a: CGRect, _ b: CGRect) -> Bool {
+    static func nearEqual(_ a: CGRect, _ b: CGRect) -> Bool {
         abs(a.minX - b.minX) <= 4 && abs(a.minY - b.minY) <= 4 &&
         abs(a.maxX - b.maxX) <= 4 && abs(a.maxY - b.maxY) <= 4
     }

@@ -129,8 +129,8 @@ final class SelectionOverlayView: NSView {
     /// 普通截图和直接贴图显示即将输出的那一帧；滚动及录制等选区继续透出实时桌面。
     var showsFrozenSelection = false
 
-    /// 后台检测出来的界面元素框（视图坐标）。
-    var snapRegions: [SelectionSnapRegion] = [] { didSet { refreshSnapPreview() } }
+    /// 后台检测的元素框在停稳或滚轮切换时读取，晚到的结果不改动当前预览。
+    var snapRegions: [SelectionSnapRegion] = []
     var accessibilitySnapLookup: (@Sendable (CGPoint) -> CGRect?)?
     var accessibilitySnapHierarchyLookup: (@Sendable (CGPoint) -> [CGRect])?
     var onCopyColor: ((String) -> Void)?
@@ -173,11 +173,10 @@ final class SelectionOverlayView: NSView {
     private var pointerInsideView = false
     private var lockedWindowSelection = false
     private var mouseTracking: NSTrackingArea?
+    private static let snapEdgeTolerance: CGFloat = 5
     private var snapPointer: CGPoint?
-    private var accessibilitySnap: CGRect?
+    private var snapWindow: CGRect?
     private var accessibilityHierarchy: [CGRect] = []
-    private var snapHierarchy: [CGRect] = []
-    private var snapHierarchyIndex: Int = -1
     private var wheelSnapAnchor: CGPoint?
     private var snapLookupPoint: CGPoint?
     private var snapLookupTask: Task<Void, Never>?
@@ -366,67 +365,54 @@ final class SelectionOverlayView: NSView {
             clearSnapPreview()
             return
         }
-        if let anchor = wheelSnapAnchor, let currentPreview = snapPreview {
-            if currentPreview.contains(point), anchor.distance(to: point) <= 24 {
+        let window = Self.windowRegion(at: point, regions: windowRegions, bounds: bounds)
+        if let anchor = wheelSnapAnchor {
+            if snapWindow == window, snapPreview?.contains(point) == true, anchor.distance(to: point) <= 24 {
+                snapPointer = point
                 return
             }
-            wheelSnapAnchor = nil
+            clearSnapPreview()
         }
         snapPointer = point
-        if accessibilitySnap?.contains(point) != true {
-            accessibilitySnap = nil
+
+        // 移动时先预览窗口。轻微越界先保留原框，停稳后仍可选到只露出窄边的窗口。
+        if !shouldHoldSnap(at: point, entering: window) {
+            snapWindow = window
+            snapPreview = window
             accessibilityHierarchy = []
         }
-        refreshSnapPreview()
-        let hasLookup = accessibilitySnapHierarchyLookup != nil || accessibilitySnapLookup != nil
-        guard accessibilitySnap == nil, hasLookup,
-              snapLookupPoint.map({ $0.distance(to: point) > 3 }) ?? true else { return }
+        if let anchor = snapLookupPoint, anchor.distance(to: point) <= 3,
+           snapPreview?.contains(anchor) == snapPreview?.contains(point),
+           Self.windowRegion(at: anchor, regions: windowRegions, bounds: bounds) == window { return }
 
         snapLookupPoint = point
         let hierarchyLookup = accessibilitySnapHierarchyLookup
         let singleLookup = accessibilitySnapLookup
         snapLookupTask?.cancel()
         snapLookupTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(70))
-            guard !Task.isCancelled else { return }
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let point = self?.snapPointer else { return }
             let frames: [CGRect] = await Task.detached(priority: .userInitiated) {
                 if let hierarchyLookup { return hierarchyLookup(point) }
                 if let singleLookup, let frame = singleLookup(point) { return [frame] }
                 return []
             }.value
-            guard !Task.isCancelled, let self, self.wheelSnapAnchor == nil, let pointer = self.snapPointer,
-                  let frame = frames.first, frame.contains(pointer) else { return }
-            self.accessibilityHierarchy = frames
-            self.accessibilitySnap = frame
-            self.refreshSnapPreview()
+            guard !Task.isCancelled, let self, let pointer = self.snapPointer else { return }
+            self.snapLookupTask = nil
+            self.snapWindow = window
+            self.accessibilityHierarchy = frames.filter { $0.contains(pointer) }
+            self.snapPreview = self.accessibilityHierarchy.first ?? self.snapTarget(at: pointer)
         }
     }
 
-    private func refreshSnapPreview() {
-        guard let point = snapPointer else { return }
-        let chain = SelectionSnap.hierarchy(
-            at: point,
-            in: bounds,
-            windows: windowRegions,
-            detected: snapRegions,
-            accessibilityFrames: accessibilityHierarchy
-        )
-        snapHierarchy = chain
-        if wheelSnapAnchor != nil, snapHierarchyIndex >= 0, snapHierarchyIndex < chain.count {
-            snapPreview = chain[snapHierarchyIndex]
-            return
+    private func shouldHoldSnap(at point: CGPoint, entering window: CGRect?) -> Bool {
+        let margin = Self.snapEdgeTolerance
+        guard let preview = snapPreview, preview.insetBy(dx: -margin, dy: -margin).contains(point) else { return false }
+        // 进入叠在上面的窗口时，指针仍在后窗范围内，要看前窗的内边缘。
+        if let window, window != snapWindow, snapWindow?.contains(point) == true {
+            return !window.insetBy(dx: margin, dy: margin).contains(point)
         }
-        let target = accessibilitySnap ?? snapTarget(at: point)
-        if let target, let matchIndex = chain.firstIndex(where: {
-            abs($0.minX - target.minX) <= 4 && abs($0.minY - target.minY) <= 4 &&
-            abs($0.maxX - target.maxX) <= 4 && abs($0.maxY - target.maxY) <= 4
-        }) {
-            snapHierarchyIndex = matchIndex
-            snapPreview = chain[matchIndex]
-        } else {
-            snapHierarchyIndex = chain.isEmpty ? -1 : 0
-            snapPreview = target ?? chain.first
-        }
+        return true
     }
 
     private func snapTarget(at point: CGPoint) -> CGRect? {
@@ -438,10 +424,8 @@ final class SelectionOverlayView: NSView {
         snapLookupTask = nil
         snapLookupPoint = nil
         snapPointer = nil
-        accessibilitySnap = nil
+        snapWindow = nil
         accessibilityHierarchy = []
-        snapHierarchy = []
-        snapHierarchyIndex = -1
         wheelSnapAnchor = nil
         snapPreview = nil
     }
@@ -530,7 +514,13 @@ final class SelectionOverlayView: NSView {
 
     private func beginSelection(at point: CGPoint, recovered: Bool = false) {
         // 锁住按下时看到的范围，后台识别结果不会在松手前改掉目标。
-        pressedSnap = snapPreview.flatMap { $0.contains(point) ? $0 : nil } ?? snapTarget(at: point)
+        if let preview = snapPreview, let pointer = snapPointer,
+           pointer.distance(to: point) <= Self.snapEdgeTolerance ||
+           (preview.contains(point) && snapWindow == Self.windowRegion(at: point, regions: windowRegions, bounds: bounds)) {
+            pressedSnap = preview
+        } else {
+            pressedSnap = snapTarget(at: point)
+        }
         clearSnapPreview()
         mode = .creating(anchor: point, recovered: recovered)
         selection = CGRect(origin: point, size: .zero)
@@ -669,15 +659,20 @@ final class SelectionOverlayView: NSView {
             return
         }
 
-        if snapHierarchy.isEmpty {
-            snapPointer = point
-            refreshSnapPreview()
-        }
-        guard !snapHierarchy.isEmpty else { return }
-        let nextIndex = SelectionSnap.step(index: snapHierarchyIndex, count: snapHierarchy.count, deltaY: delta)
-        snapHierarchyIndex = nextIndex
+        // 按当前选框重新定位层级，迟到的识别结果插入新层时不能改掉手选范围。
+        let window = Self.windowRegion(at: point, regions: windowRegions, bounds: bounds)
+        if snapWindow != window { clearSnapPreview() }
+        let chain = SelectionSnap.hierarchy(at: point, in: bounds, windows: windowRegions, detected: snapRegions,
+                                            accessibilityFrames: accessibilityHierarchy)
+        guard !chain.isEmpty else { return }
+        let index = snapPreview.flatMap { current in chain.firstIndex { SelectionSnap.nearEqual($0, current) } } ?? 0
+        let nextIndex = SelectionSnap.step(index: index, count: chain.count, deltaY: delta)
+        snapLookupTask?.cancel()
+        snapLookupTask = nil
+        snapPointer = point
+        snapWindow = window
         wheelSnapAnchor = point
-        snapPreview = snapHierarchy[nextIndex]
+        snapPreview = chain[nextIndex]
         needsDisplay = true
     }
 
